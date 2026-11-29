@@ -1,9 +1,21 @@
 { config, lib, pkgs, ... }:
+let
+  # Bugun Pazar degilse cikis 1: systemd birimi "skipped" sayar (hata degil).
+  sundayOnly = pkgs.writeShellScript "sunday-only"
+    ''[ "$(${pkgs.coreutils}/bin/date +%u)" = 7 ]'';
+in
 {
+  # PAZAR KURALI (29 Kasim 2026): haftalik/aylik isler Pazar evde calisir.
+  # "weekly" systemd'de Pazartesi 00:00 demek; bilgisayar o saatte kapali
+  # oldugu icin Persistent=true kacirilan isi Pazartesi ILK acilista, yani
+  # okul bilgisayarinda calistiriyordu. Simdi: Pazar ogleden sonra; Pazar
+  # gec acilirsa ayni gun yine calisir (Persistent), ama Pazartesi'ye
+  # sarkan is sundayOnly kosuluyla ATLANIR (birim "skipped", hata degil),
+  # bir sonraki Pazar yapilir.
   # AMAC: ClamAV gercek-zamanli koruma (sadece risk giris noktalari:
   # Downloads, Desktop, USB). Oyun/Steam klasorleri izlenmez.
   # Haftalik tarama home'u tarar (clamd uzerinden, hizli). Lynis haftalik log.
-  # Aylik: Nix store butunluk dogrulamasi.
+  # Aylik: Nix store butunluk dogrulamasi. Hepsi Pazar (asagidaki PAZAR KURALI).
   # fangfrisch: resmi ClamAV imzalarina ek, topluluk imza kaynaklari.
 
   environment.systemPackages = with pkgs; [ clamav lynis ];
@@ -14,8 +26,9 @@
     daemon.enable = true;
     clamonacc.enable = true;
     daemon.settings = {
-      # 16 thread'in yarisi: tarama sirasinda sistem akici kalir
-      MaxThreads = 8;
+      # i5-13420H: 12 is parcacigi (4P+HT, 4E). Yarisi: tarama sirasinda
+      # sistem akici kalir. (Eski yorum 16 diyordu, deger 8'di = 2/3.)
+      MaxThreads = 6;
       MaxQueue = 200;
 
       MaxFileSize = "4000M";
@@ -67,36 +80,47 @@
     '';
     serviceConfig = {
       Type = "oneshot";
+      ExecCondition = sundayOnly;
       Nice = 19;
       IOSchedulingClass = "idle";
     };
   };
   systemd.timers.clamav-weekly-scan = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnCalendar = "weekly"; Persistent = true; };
+    timerConfig = { OnCalendar = "Sun 14:00"; Persistent = true; };
   };
 
   systemd.services.lynis-audit = {
     description = "Haftalik Lynis guvenlik denetimi (sadece log)";
     script = "${pkgs.lynis}/bin/lynis audit system --quiet || true";
-    serviceConfig = { Type = "oneshot"; Nice = 19; };
-  };
-  systemd.timers.lynis-audit = {
-    wantedBy = [ "timers.target" ];
-    timerConfig = { OnCalendar = "weekly"; Persistent = true; };
-  };
-
-  systemd.services.nix-store-verify = {
-    description = "Aylik Nix store butunluk dogrulamasi (sadece log)";
-    script = "${config.nix.package}/bin/nix-store --verify --check-contents || true";
     serviceConfig = {
       Type = "oneshot";
+      ExecCondition = sundayOnly;
       Nice = 19;
       IOSchedulingClass = "idle";
     };
   };
+  systemd.timers.lynis-audit = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = { OnCalendar = "Sun 14:30"; Persistent = true; };
+  };
+
+  systemd.services.nix-store-verify = {
+    description = "Aylik Nix store butunluk dogrulamasi (ayin ilk Pazari, sadece log)";
+    script = "${config.nix.package}/bin/nix-store --verify --check-contents || true";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecCondition = sundayOnly;
+      Nice = 19;
+      IOSchedulingClass = "idle";
+      # Butun /nix/store'u okur: onbellek GB'larca sisebilir. Tavanin
+      # ustundeki onbellek once bosaltilir (gercek kullanim kucuk).
+      MemoryHigh = "1G";
+    };
+  };
   systemd.timers.nix-store-verify = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnCalendar = "monthly"; Persistent = true; };
+    # Ayin ilk Pazari (1-7 arasindaki Pazar)
+    timerConfig = { OnCalendar = "Sun *-*-01..07 15:30"; Persistent = true; };
   };
 }

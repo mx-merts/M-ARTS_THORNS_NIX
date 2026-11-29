@@ -27,6 +27,10 @@ in
         Restart = "on-failure";
         RestartSec = 10;
         Nice = 10;
+        # 29 Kasim 2026: 0 GB gercek kullanim, 2.3 GB dosya onbellegi (okudugu
+        # loglar). Zararsiz ama sistem izleyicilerde "2.3 GB" diye gorunuyor;
+        # tavanin ustundeki onbellek once bosaltilir.
+        MemoryHigh = "512M";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ReadWritePaths = [ "/var/lib/spine" ];

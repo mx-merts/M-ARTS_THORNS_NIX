@@ -13,8 +13,8 @@
 #   - If the rebuild fails: counter is not consumed, no push
 #   - Enter = No on all y/N prompts (safe default); Enter on the target menu
 #     = stay in the config you booted (safe default)
-#   - The lock (/run/thorns-rebuild.lock) is shared with thorns-upgrade:
-#     only one of them may touch /boot or flake.lock at a time. Held until exit.
+#   - The lock (/run/thorns-rebuild.lock): only one rebuild may touch /boot
+#     or flake.lock at a time. Held until exit.
 #   - GRUB is ALWAYS installed from the BASE config ("nixos-rebuild boot"), so
 #     the main menu keeps every entry (NixOS, PRIME, NVIDIA-DESKTOP). The
 #     chosen target is then activated live with "switch-to-configuration test",
@@ -217,16 +217,17 @@ fi
 CONFIRM="given"
 
 # ── Rebuild lock ─────────────────────────────────────────────────────────────
-# Shared with thorns-upgrade (modules/core/auto-upgrade.nix). Guarantees that
-# nothing else mutates /boot or flake.lock between the AIDE pre-check and the
-# post-rebuild re-baseline (the 2026-10-25 race). /run is tmpfs: no stale locks.
+# Guarantees that no second rebuild mutates /boot or flake.lock between the
+# AIDE pre-check and the post-rebuild re-baseline (the 2026-10-25 race, back
+# when an automatic weekly upgrade existed; removed 29 Nov 2026: updates are
+# only done here, by hand). /run is tmpfs: no stale locks.
 exec 9>"$LOCK_FILE"
 if flock -n 9; then
   LOCK_RESULT="acquired"
 else
   echo ""
   echo "=============== REBUILD LOCK BUSY ==============="
-  echo "thorns-upgrade or another rebuild is running right now."
+  echo "Another rebuild is running right now."
   if ask "Wait up to 10 minutes for the lock?"; then
     if flock -w 600 9; then
       LOCK_RESULT="acquired after wait"
@@ -301,7 +302,7 @@ flake_update() {
   [ "$ok" = 1 ]
 }
 
-# Runs inside the rebuild lock (flake.lock is shared with thorns-upgrade).
+# Runs inside the rebuild lock.
 # Enter = skip: the rebuild uses exactly the versions already in flake.lock.
 echo ""
 echo "=============== 2/6 UPDATE (optional) ==============="

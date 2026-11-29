@@ -34,7 +34,6 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | KDE'ye özel ayarlar | `modules/desktop/kde.nix` |
 | Kullanıcı ayarları | `modules/users/m-arts.nix` |
 | Önyükleyici / çekirdek | `modules/core/boot.nix` |
-| Otomatik haftalık güncelleme | `modules/core/auto-upgrade.nix` |
 | Ağ / makine adı (hostname) | `modules/core/networking.nix` |
 | Saat dilimi / dil / klavye | `modules/core/locale.nix` |
 | Makineye özel ayar | `hosts/portable/default.nix` içinde `specialisation` |
@@ -48,7 +47,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | `rebuild.sh` | Etkileşimli rebuild betiği |
 | `push.sh` | Değişiklikleri GitHub'a yedekleyen betik |
 | `hosts/portable/` | Bu makinenin profili ve donanım taraması |
-| `modules/core/` | Sistemin iskeleti (`boot`, `nix-settings`, `locale`, `networking`, `auto-upgrade`) |
+| `modules/core/` | Sistemin iskeleti (`boot`, `nix-settings`, `locale`, `networking`) |
 | `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, gizlilik ve TCP ayarları, SKIN |
 | `modules/hardware/` | Fiziksel donanım (ses, Bluetooth, çevre birimleri, sensörler, Excalibur sürücüsü, NERV) |
 | `modules/hardware/gpu/` | NVIDIA girdileri: ortak ayarlar (`nvidia-common`), yeni kartlar (`nvidia`), eski kartlar (`nvidia-legacy`), bu laptop (`prime`) |
@@ -193,14 +192,19 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 | Ne | Ne zaman | Not |
 | --- | --- | --- |
-| `thorns-upgrade` (nixpkgs güncellemesi) | Pazar 04:00 | Yeni sistemi sadece bir sonraki açılış için hazırlar, çalışan oturuma dokunmaz. Bilgisayar o saatte kapalıysa açılınca çalışır. `flake.lock` son 24 saatte güncellendiyse (elle güncellemeli rebuild) hiçbir şey yapmaz |
+| Güncelleme | Sadece elle | `rebuild.sh` güncelleme sorusunda `y`. Otomatik haftalık güncelleme 29 Kasım 2026'da kaldırıldı: açılışta kaçırılan güncellemeyi başlatıp kullanırken RAM'i dolduruyordu |
 | fangfrisch (ek ClamAV imzaları) | Saatlik | |
-| AIDE kontrolü | Günlük | |
-| ClamAV `/home` taraması | Haftalık (pazartesi) | Bilgisayar kapalıysa açıldıktan birkaç dakika sonra çalışır; sadece log tutar |
-| Lynis denetimi | Haftalık | Sadece log tutar |
-| Nix store bütünlük kontrolü | Aylık | |
+| AIDE kontrolü | Günlük | Hafif: sadece `/boot` ve birkaç kalıcılık noktası |
+| ClamAV `/home` taraması | Pazar 14:00 | Sadece log tutar |
+| Lynis denetimi | Pazar 14:30 | Sadece log tutar |
+| Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler |
+| Nix store bütünlük kontrolü | Ayın ilk Pazarı 15:30 | Bütün `/nix/store`'u okur |
 | SKIN bekçisi (`skin-watch`) | Sürekli (3 sn) | Kill switch kurallarını durumla eşit tutar, SEVER / ROT zamanlayıcısını işletir, tüneli ve DNS'i izler |
 | NERV açılış taraması (`nerv-boot`) | Her açılış | Sürücüsü eksik parçaları bağlar, girişte uygun GRUB girdisini bildirir |
+
+**Pazar kuralı:** haftalık ve aylık işler Pazar evde çalışır. Pazar saatinde bilgisayar kapalıysa ve aynı gün sonra açılırsa iş yine yapılır; Pazartesi'ye sarkarsa **atlanır** (birim "skipped" görünür, hata değil) ve bir sonraki Pazar yapılır. Böylece okul bilgisayarında hiçbir bakım işi çalışmaz.
+
+**Kaynak önceliği:** bakım işlerinin hepsi en düşük CPU ve disk önceliğinde çalışır (`Nice=19`, IO `idle`); dosya okuyanların önbelleğine tavan var (`MemoryHigh`). Derlemeler ve indirmeler (`nix-daemon`) `batch` CPU ve `idle` disk önceliğinde: rebuild sırasında oyun ve tarayıcı akıcı kalır. Sistem günlüğü en fazla 500 MB.
 
 ## Bilinen tuzaklar ve çözümleri
 
@@ -213,7 +217,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 - **DNS, `Domains=~.`'ye rağmen modeme de gidiyordu:** NetworkManager her kartı resolved'da DNS "varsayılan yolu" yapıyor (`resolvectl status`: `Default Route: yes`, modemin DNS sunucularıyla). resolved da sorguları dnscrypt'in (127.0.0.1) yanında modemin şifresiz DNS'ine gönderiyordu; kill switch açıkken tutuluyor (`skin-ks ... UID=153 DPT=53`), kapalıyken (ör. Proton'a geçerken) sızıyordu. SKIN 0.0.8'den beri DNS SEAL iken kartların varsayılan yolu kapalı (`resolvectl default-route <arayüz> false`); bekçi NetworkManager'ın geri açmasını 3 sn içinde düzeltir.
 - **Açılışta WARP takılıyor, kill switch interneti tutuyor:** `warp-svc` ağ gelmeden başlayınca "Connection failed to start error=NoNetwork" deyip takılı kalabiliyordu (`warp-cli` cevap vermiyor). `warp.nix`: WARP artık `network-online.target`'tan sonra başlar; SKIN 0.0.9'dan beri bekçi WARP 30 sn bağlanmazsa onu bir kez kesip yeniden bağlar (`TUNNEL KICKED`). Elle: `sudo SKIN ROT` → `sudo SKIN SEAL`.
 - **GitHub istek sınırı (WARP üzerinden):** WARP'ın paylaşılan IP'si GitHub API sınırına takılabiliyor (`API rate limit exceeded ... using cached version`). `nix flake update` bu durumda önbellekteki sürümle devam edebilir; güncelleme beklenen sürümü getirmediyse sebep bu olabilir.
-- **Rebuild `thorns-upgrade` yüzünden takılıyor:** rebuild zamanlayıcıları yeniden başlatınca `Persistent=true`, kaçırılan pazar çalışmasını hemen başlatıyordu; geçiş bu oneshot servisin bitmesini, servis de `rebuild.sh`'in tuttuğu kilidi bekliyordu (kilitlenme). Servis artık `restartIfChanged = false` ile rebuild'de yeniden başlatılmaz. Yine takılırsa başka bir terminalde: `sudo systemctl stop thorns-upgrade.service`.
+- **Haftalık işler okul bilgisayarında çalışıyordu:** systemd'de `weekly` Pazartesi 00:00 demek; bilgisayar o saatte kapalı olduğu için `Persistent=true` kaçırılan işi Pazartesi ilk açılışta (okulda) çalıştırıyordu. Bakım işleri artık Pazar öğleden sonra; Pazartesi'ye sarkan iş `ExecCondition` ile atlanır. Zamanlamaları görmek için: `systemctl list-timers`.
 - **Proton'da Stealth / Smart görünmüyor:** Proton protocols, NetworkManager eklentisi `nm-protun` ister; nixpkgs eklentiyi pakete koyar ama kaydetmez. `vpn.nix`: `networking.networkmanager.plugins = [ pkgs.python3Packages.proton-vpn-api-core ];` Ardından uygulamada **Use Proton protocols** işaretlenir.
 - **Proton protocols `wg show`'da görünmez:** bağlantı kernel WireGuard değil, kullanıcı alanında çalışan bir tun aygıtı (`proton0`). SKIN 0.0.5'ten beri kill switch sunucu adresini etkin VPN bağlantısının ayarlarından (`nmcli -g vpn.data`, `"endpoint"`) okur; 0.0.6'dan beri adres yeniden bağlanma arasında düşmesin diye 2 dk hatırlanır. Kill switch'in neyi tuttuğu: `sudo journalctl -k -g skin-ks`.
 

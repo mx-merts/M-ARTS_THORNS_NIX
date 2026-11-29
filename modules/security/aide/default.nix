@@ -20,7 +20,7 @@ let
     ] ++ selections ++ [ "" ]));
 
   # /boot changes on every rebuild, so it is checked BEFORE a rebuild and
-  # re-baselined after it (see rebuild.sh and thorns-upgrade).
+  # re-baselined after it (see rebuild.sh).
   bootConf = mkConf "boot" [
     "/boot Norm"
     "!/boot/grub/grubenv$"
@@ -74,6 +74,7 @@ in
       SuccessExitStatus = [ 1 ];
       Nice = 19;
       IOSchedulingClass = "idle";
+      MemoryHigh = "1G";  # dosya okurken onbellek sisirmesin
     };
   };
 

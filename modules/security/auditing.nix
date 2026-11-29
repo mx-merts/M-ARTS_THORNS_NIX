@@ -16,6 +16,10 @@ in
   # for a few high-signal targets. Blocks nothing, changes no behavior.
   # The log (/var/log/audit/audit.log) is read by SPINE.
 
+  # journald (sistem gunlugu) en fazla 500 MB yer kaplasin; eskiler silinir.
+  # SPINE ve SKIN canli olaylari okur, aylarca geriye gerek yok.
+  services.journald.settings.Journal.SystemMaxUse = "500M";
+
   security.auditd.enable = true;
   security.audit = {
     enable = true;

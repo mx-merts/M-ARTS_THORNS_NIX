@@ -8,7 +8,6 @@
     ../../modules/core/nix-settings.nix
     ../../modules/core/locale.nix
     ../../modules/core/networking.nix
-    ../../modules/core/auto-upgrade.nix
 
     ../../modules/network/dns.nix
     ../../modules/network/vpn.nix

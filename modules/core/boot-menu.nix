@@ -3,7 +3,7 @@ let
   cfg = config.thorns.bootMenu;
   grub = config.boot.loader.grub;
 
-  # rebuild.sh "T-<sayi>", thorns-upgrade "AUTO-<tarih>" verir, ":-:-:" ile
+  # rebuild.sh "T-<sayi>" verir (eski otomatik guncelleme "AUTO-<tarih>"), ":-:-:" ile
   # sarili (NIXOS_LABEL_VERSION, --impure gerekir). Elle rebuild: bos.
   rawLabel = builtins.getEnv "NIXOS_LABEL_VERSION";
   bare = lib.removeSuffix ":-:-:" (lib.removePrefix ":-:-:" rawLabel);
