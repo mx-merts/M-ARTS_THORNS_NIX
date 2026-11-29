@@ -21,4 +21,13 @@ in
     intelBusId = bus.intel;
     nvidiaBusId = bus.nvidia;
   };
+
+  # PS/2 fare girisi (i8042 AUX) bu laptopta bos: touchpad I2C'de (SYN1B8B,
+  # Synaptics). Cekirdek yine de orada fare arar; bazi acilislarda 15 sn
+  # zaman asimi bekleyip "psmouse serio1: Failed to enable mouse" diyerek
+  # vazgeciyordu ve NVIDIA modulunun yuklenmesi (dolayisiyla butun acilis)
+  # o kadar gecikiyordu (29 Kasim 2026: modules-load 17.9 sn). Sadece PRIME:
+  # touchpad'i PS/2 olan eski bir laptopta bu ayar touchpad'i kapatirdi.
+  # Klavye (i8042 KBD portu) etkilenmez.
+  boot.kernelParams = [ "i8042.noaux" ];
 }
