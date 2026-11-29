@@ -58,6 +58,27 @@ in
       };
     };
 
+    # Takilma bekcisi: giristen 45 sn sonra, sonra 2 dakikada bir STUCK parca
+    # arar (link var, paket gonderilmis, hic alinmamis: 29 Kasim 2026'da
+    # RTL8168h ethernet boyle acildi). Her takilmayi BIR KEZ bildirir, kendisi
+    # duzeltmez: cozum komutu bildirimde (sudo NERV ETH 1 RESET). Sadece
+    # sysfs okur, root gerekmez.
+    systemd.user.services.nerv-watch = {
+      description = "NERV stuck-part watch";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${nerv}/bin/NERV WATCH";
+      };
+    };
+    systemd.user.timers.nerv-watch = {
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      timerConfig = {
+        OnActiveSec = "45s";
+        OnUnitActiveSec = "2min";
+      };
+    };
+
     # Giris bildirimleri: SPINE'dan bagimsiz, kendi kanali.
     systemd.user.services.nerv-notify = {
       description = "NERV login notifications";

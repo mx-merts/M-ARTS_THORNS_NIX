@@ -282,6 +282,15 @@ fn rfkill_state(rf: &Path) -> (bool, bool) {
     (sys::read_at(rf, "soft").as_deref() == Some("1"), sys::read_at(rf, "hard").as_deref() == Some("1"))
 }
 
+/// A link that has sent packets but never received one: the card's receive
+/// side is dead (29 Nov 2026: RTL8168h / r8169 came up like this on some
+/// boots, rx_packets stayed 0 while DHCP requests went out; unbind + rebind
+/// fixed it). A healthy link receives broadcasts within seconds, so "linked,
+/// at least 5 sent, 0 received" is unambiguous. Fresh links are skipped.
+pub fn rx_dead(linked: bool, rx: Option<u64>, tx: Option<u64>) -> bool {
+    linked && rx == Some(0) && tx.is_some_and(|t| t >= 5)
+}
+
 fn nm_connection(iface: &str) -> Option<String> {
     let out = sys::run("nmcli", &["-g", "GENERAL.CONNECTION", "device", "show", iface], 3).ok()?;
     let c = out.trim();
@@ -357,8 +366,19 @@ pub fn network(ctx: &mut Ctx, out: &mut Vec<Device>) {
                 None => "DOWN".into(),
             };
         }
+        let stats = e.join("statistics");
+        let (rx, tx) = (sys::num_at(&stats, "rx_packets"), sys::num_at(&stats, "tx_packets"));
+        let linked = if wifi { up } else { sys::read_at(&e, "carrier").as_deref() == Some("1") };
+        if d.state == State::On && rx_dead(linked, rx, tx) {
+            d.state = State::Stuck;
+            d.note = "STUCK · LINK UP, NOTHING RECEIVED".into();
+            d.reason = Some(format!("{} packets sent, 0 received: the card's receive side is dead. Fix: RESET", tx.unwrap_or(0)));
+        }
         d.add("INTERFACE", iface.clone());
         d.add("MAC", sys::read_at(&e, "address").unwrap_or_default());
+        if let (Some(rx), Some(tx)) = (rx, tx) {
+            d.add("PACKETS", format!("{rx} received · {tx} sent"));
+        }
         d.add("CONNECTION", conn.unwrap_or_default());
         out.push(d);
     }
@@ -1025,6 +1045,16 @@ pub fn batteries(out: &mut Vec<Device>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rx_dead_needs_link_traffic_out_and_nothing_in() {
+        assert!(rx_dead(true, Some(0), Some(29)));
+        assert!(!rx_dead(true, Some(5060), Some(6006))); // healthy
+        assert!(!rx_dead(true, Some(0), Some(2))); // link just came up
+        assert!(!rx_dead(false, Some(0), Some(29))); // no cable
+        assert!(!rx_dead(true, None, None)); // no counters
+    }
+
     use super::*;
 
     #[test]

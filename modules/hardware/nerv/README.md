@@ -1,4 +1,4 @@
-# NERV-0.0.2 — Hardware Nervous System
+# NERV-0.0.3 — Hardware Nervous System
 
 > THORNS'un sinir sistemi. Sistemin takıldığı her bilgisayarda donanımı tarar, eksik sürücüleri bağlar, hangi GRUB girdisinin uygun olduğunu söyler ve parçaları terminalden açıp kapatmanı sağlar. SPINE güvenliği izler; NERV donanımı.
 
@@ -21,6 +21,7 @@ NERV GPU 2 INFO               # bir parçanın ayrıntıları
 sudo NERV BT 1 ENABLE         # aç (bağlanmamışsa sürücüsünü bağla)
 sudo NERV CAM 1 DISABLE       # kapat
 sudo NERV WF 1 RESET          # sürücüyü ayırıp yeniden bağla
+sudo NERV ETH 1 RESET         # takılan (⚠ STUCK) ethernet kartını kurtar
 sudo NERV CONSOLE             # NERV ▸ istemi; NERV yazmadan komut gir
 NERV HELP
 ```
@@ -69,6 +70,7 @@ Bağlanmamış (`✖`) bir parçada `ENABLE`, sürücüsünü yüklemeyi ve bağ
 | `◐` | Sürücüsü eksikti, NERV açılışta bağladı |
 | `✖` | Görüldü ama bağlanamadı (nedeni `INFO`'da ve raporun altında) |
 | `⊘` | Sürücüsü `hardening.nix` tarafından engellendi |
+| `⚠` | **STUCK:** bağlı ama çalışmıyor. Şimdilik ağ kartları: link var, paket gönderilmiş, hiç alınmamış. Çözüm `RESET` (komutu raporun altında ve bildirimde) |
 
 ## Ekran kartı önerisi
 
@@ -92,6 +94,9 @@ Kendi kanalı var (SPINE'dan bağımsız). Gönderdikleri:
 - `2 DEVICES SEEN BUT NOT BOUND` — bağlanamayan parçalar (ekranda kalır)
 - `1 DEVICE BOUND AT BOOT` — açılışta NERV'in bağladıkları
 - `FINGERPRINT READER DETECTED` — parmak izi okuyucu varsa
+- `ETHERNET 1 STUCK` — `link up, nothing received ── sudo NERV ETH 1 RESET` (ekranda kalır)
+
+**Takılma bekçisi (`nerv-watch`, 0.0.3):** girişten 45 sn sonra, sonra 2 dakikada bir takılan parça arar. Her takılmayı **bir kez** bildirir; parça düzelip yeniden takılırsa yeniden bildirir. Kendisi düzeltmez, düzeltme komutunu verir: kontrol sende. Sadece okur (sysfs), root gerekmez. Neden var: 29 Kasım 2026'da RTL8168h ethernet (`r8169`) bazı açılışlarda alma tarafı ölü başladı. Link 1 Gbps, DHCP istekleri gidiyor, `rx_packets` 0 kalıyordu. Sürücüyü ayırıp yeniden bağlamak düzeltti. Elle denemek: `NERV WATCH --DRY`.
 
 Ne göndereceğini görmek için: `NERV NOTIFY --DRY`.
 

@@ -90,7 +90,7 @@ impl Paint {
             State::On => Role::Good,
             State::Off | State::Blocked => Role::Off,
             State::BoundByNerv => Role::Nerv,
-            State::NotBound => Role::Bad,
+            State::NotBound | State::Stuck => Role::Bad,
         }
     }
 
@@ -164,6 +164,7 @@ pub fn header(paint: &Paint, scan: &Scan) -> Vec<String> {
     let total = scan.devices.len();
     let nerv = scan.devices.iter().filter(|d| d.state == State::BoundByNerv).count();
     let bad = scan.devices.iter().filter(|d| d.state == State::NotBound).count();
+    let stuck = scan.devices.iter().filter(|d| d.state == State::Stuck).count();
     let when = match &scan.boot.time {
         Some(t) => format!("BOOT {t}"),
         None => "LIVE (boot scan has not run)".into(),
@@ -174,6 +175,9 @@ pub fn header(paint: &Paint, scan: &Scan) -> Vec<String> {
     }
     if bad > 0 {
         scan_line += &format!(" {} {}", paint.c(Role::Dim, "·"), paint.c(Role::Bad, &format!("{bad} NOT BOUND")));
+    }
+    if stuck > 0 {
+        scan_line += &format!(" {} {}", paint.c(Role::Dim, "·"), paint.c(Role::Bad, &format!("{stuck} STUCK")));
     }
     let left = |k: &str, v: &str| format!(" {}  {}", paint.c(Role::Dim, &format!("{k:<7}")), pad(v, 40));
     vec![
@@ -192,10 +196,12 @@ pub fn issues(scan: &Scan) -> Vec<String> {
     let mut out = Vec::new();
     for part in Part::ALL {
         for (i, d) in scan.of(part).iter().enumerate() {
+            let tag = part.short().unwrap_or(part.name());
             if d.state == State::NotBound {
-                let tag = part.short().unwrap_or(part.name());
                 let reason = d.reason.clone().unwrap_or_else(|| d.note.clone());
                 out.push(format!("{tag} {}  {} ── {reason}", i + 1, d.name));
+            } else if d.state == State::Stuck {
+                out.push(format!("{tag} {}  {} ── STUCK: sudo NERV {tag} {} RESET", i + 1, d.name, i + 1));
             }
         }
     }

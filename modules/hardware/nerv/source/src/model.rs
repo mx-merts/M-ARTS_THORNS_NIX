@@ -92,6 +92,9 @@ pub enum State {
     NotBound,
     /// Its driver is blacklisted on purpose (hardening.nix).
     Blocked,
+    /// Bound and linked, but not working: a network card with a link that
+    /// has sent packets and received none (fixed by RESET).
+    Stuck,
 }
 
 impl State {
@@ -102,6 +105,7 @@ impl State {
             State::BoundByNerv => "◐",
             State::NotBound => "✖",
             State::Blocked => "⊘",
+            State::Stuck => "⚠",
         }
     }
 }
