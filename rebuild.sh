@@ -38,6 +38,8 @@ LOCK_RESULT="not acquired"
 SPEC_RESULT="-"
 TARGET_RESULT="-"
 UPDATE_RESULT="not run"
+WARP_RESULT="-"
+WARP_PAUSED=0
 
 # Update bookkeeping: LOCK_BACKUP holds the pre-update flake.lock while an
 # update is pending; UPDATE_KEPT=1 once a generation built from it is in GRUB.
@@ -60,8 +62,23 @@ revert_update() {
   LOCK_BACKUP=""
 }
 
+# Bring WARP + the kill switch back if the update paused them. Called from
+# summary(), which every exit path runs (success, failure, Ctrl+C).
+warp_restore() {
+  [ "$WARP_PAUSED" = 1 ] || return 0
+  WARP_PAUSED=0
+  echo ""
+  echo "--- restoring WARP + kill switch ---"
+  if SKIN SEAL TUN KS; then
+    WARP_RESULT="paused for the update, restored"
+  else
+    WARP_RESULT="paused, RESTORE FAILED: run 'sudo SKIN SEAL'"
+  fi
+}
+
 summary() {
   revert_update
+  warp_restore
   echo ""
   echo "================= REBUILD SUMMARY ================="
   printf "%-16s: %s\n" "git add -A" "done"
@@ -70,6 +87,7 @@ summary() {
   printf "%-16s: %s\n" "booted" "$SPEC_RESULT"
   printf "%-16s: %s\n" "switch target" "$TARGET_RESULT"
   printf "%-16s: %s\n" "update" "$UPDATE_RESULT"
+  printf "%-16s: %s\n" "WARP" "$WARP_RESULT"
   printf "%-16s: %s\n" "dry rebuild" "$DRY_RESULT"
   printf "%-16s: %s\n" "real rebuild" "$REBUILD_RESULT"
   printf "%-16s: %s\n" "GRUB label" "$GRUB_LABEL"
@@ -310,6 +328,27 @@ echo "y     : update ALL flake inputs (nixpkgs, nix-flatpak, serpantinum,"
 echo "        excalibur-wmi...) + Flatpak apps, then build with the new versions."
 echo "Enter : skip, build with the current versions (nothing is downloaded)."
 if ask "Update packages before building?"; then
+  # Optional: downloads over WARP are slow (new connections stall for seconds;
+  # 29 Nov 2026: crates.io 4.5 s per file, a 773-package update timed out).
+  # Nix checks the hash of every download, so skipping the tunnel costs only
+  # privacy of WHICH hosts are contacted (cache.nixos.org, github, crates.io).
+  # Enter = keep WARP. Restored automatically at the end (warp_restore).
+  if warp-cli --accept-tos status 2>/dev/null | grep -q "Connected"; then
+    echo ""
+    echo "WARP is on. Big downloads over WARP are slow; every download is"
+    echo "hash-checked by Nix either way. Paused WARP + kill switch come back"
+    echo "automatically at the end (also on failure or Ctrl+C)."
+    if ask "Pause WARP + kill switch during the update and build?"; then
+      if SKIN SEVER TUN KS; then
+        WARP_PAUSED=1
+        WARP_RESULT="paused for the update"
+      else
+        WARP_RESULT="pause FAILED, stayed on WARP"
+      fi
+    else
+      WARP_RESULT="kept on (user)"
+    fi
+  fi
   LOCK_BACKUP="$(mktemp /run/thorns-flake.lock.XXXXXX)"
   cp -f /etc/nixos/flake.lock "$LOCK_BACKUP"
   echo ""

@@ -58,6 +58,21 @@ in
     fangfrisch.enable = true;
   };
 
+  # Acilis: nixpkgs'in modulu clamd'yi imza guncellemesinin (freshclam) BITMESINE
+  # siraliyor; freshclam acilista internetten indirme yapiyor (29 Kasim 2026
+  # olcumu: 22 sn) ve multi-user.target clamd'yi bekledigi icin acilis ~30 sn
+  # uzuyordu. Artik clamd diskteki MEVCUT imzalarla hemen baslar, freshclam
+  # arka planda yine calisir (wants korunuyor); yeni imzalari clamd SelfCheck
+  # ile (10 dk) kendisi yukler. Hic imza yokken (ilk kurulum) clamd baslayamaz:
+  # 30 sn'de bir yeniden dener, freshclam bitince ayaga kalkar.
+  systemd.services.clamav-daemon = {
+    after = lib.mkForce [ ];
+    serviceConfig = {
+      Restart = "on-failure";
+      RestartSec = "30s";
+    };
+  };
+
   
     # Yanlis alarm listesi (.ign2): buradaki imza ADLARI tum taramalarda yok sayilir.
     # Sadece dogrulanmis yanlis alarmlar eklenir; her satira neden + tarih yazilir.
