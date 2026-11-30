@@ -1,0 +1,20 @@
+[package]
+name = "cell"
+version = "0.1.0"
+edition = "2021"
+authors = ["M-ARTS"]
+description = "CELL - isolated cells for THORNS (rootless podman, BARE/WALL membranes, channels)"
+license = "CC-BY-NC-SA-4.0"
+repository = "https://github.com/mx-merts/M-ARTS_THORNS_NIX"
+
+[[bin]]
+name = "CELL"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

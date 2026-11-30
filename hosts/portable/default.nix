@@ -47,7 +47,7 @@
     ../../modules/services/flatpak.nix
 
     ../../modules/virtualisation/vm.nix
-    ../../modules/virtualisation/cell.nix
+    ../../modules/virtualisation/cell
 
     ../../modules/programs/base.nix
     ../../modules/programs/shell.nix
@@ -78,6 +78,8 @@
   programs.nocer.enable = true;
   programs.spine.enable = true;
   programs.nerv.enable = true;
+  # CELL: izole hucreler (rootless podman, BARE/WALL), bkz. CELL README
+  programs.cell.enable = true;
   # Ev agi git'e yazilmaz: evde bir kez "sudo SKIN TRUST" (bkz. SKIN README)
   programs.skin.enable = true;
 
