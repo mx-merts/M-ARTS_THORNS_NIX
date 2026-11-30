@@ -47,6 +47,7 @@
     ../../modules/services/flatpak.nix
 
     ../../modules/virtualisation/vm.nix
+    ../../modules/virtualisation/cell.nix
 
     ../../modules/programs/base.nix
     ../../modules/programs/shell.nix
