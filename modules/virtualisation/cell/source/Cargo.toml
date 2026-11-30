@@ -1,6 +1,6 @@
 [package]
 name = "cell"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 authors = ["M-ARTS"]
 description = "CELL - isolated cells for THORNS (rootless podman, BARE/WALL membranes, channels)"

@@ -302,10 +302,23 @@ pub fn reset(cell: &Cell, name: &str, wipe_home: bool) -> Result<(), String> {
         let _ = podman::unshare(&["rm", "-rf", "--", &t]);
         return Err(e);
     }
+    // Degis-tokus podman unshare icinde: dosyalar alt-kimliklere ait ve kok
+    // klasorun izinleri ne olursa olsun hucrenin root'u (DAC_OVERRIDE)
+    // tasiyabilir. (fs::rename m-arts olarak "Permission denied" verdi ve
+    // hucreyi kok klasorsuz birakti; 30 Kasim, pent.)
+    // Sira: eski -> .old-root, yeni -> root; ikinci adim olmazsa eski geri.
     let root = cell.root().to_string_lossy().to_string();
-    podman::unshare(&["rm", "-rf", "--", &root])?;
-    fs::rename(tmp.join("root"), cell.root()).map_err(|e| format!("restore: {e}"))?;
-    let _ = fs::remove_dir(&tmp);
+    let old = cell.dir.join(".old-root").to_string_lossy().to_string();
+    let new = tmp.join("root").to_string_lossy().to_string();
+    podman::unshare(&["rm", "-rf", "--", &old])?;
+    if cell.root().exists() {
+        podman::unshare(&["mv", "-T", "--", &root, &old])?;
+    }
+    if let Err(e) = podman::unshare(&["mv", "-T", "--", &new, &root]) {
+        let _ = podman::unshare(&["mv", "-T", "--", &old, &root]);
+        return Err(format!("{e}: old system kept"));
+    }
+    let _ = podman::unshare(&["rm", "-rf", "--", &old, &t]);
     if wipe_home {
         podman::unshare(&["rm", "-rf", "--", &cell.home().to_string_lossy()])?;
         fs::create_dir_all(cell.home()).map_err(|e| format!("mkdir: {e}"))?;
