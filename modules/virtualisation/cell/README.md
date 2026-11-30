@@ -1,4 +1,4 @@
-# CELL 0.2.0
+# CELL 0.2.1
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -78,6 +78,13 @@ yazınca komut yerine aynı adlı klasöre giriyordu.
   bağlantı olarak kopyalar (takip etmez). FEED var olan bir dosyanın üstüne yazmaz.
 - BLACKARCH, `strap.sh`'ın SHA1 özetini gösterir; blackarch.org ile karşılaştırıp
   onaylamadan hiçbir şey kurulmaz.
+- Her hücreye kendine ait **rastgele** bir `/etc/machine-id` verilir (THORNS'unki
+  kopyalanmaz); `etc/` hücre dışına işaret ediyorsa hiçbir şey yazılmaz.
+- Yetkiler: `CHOWN DAC_OVERRIDE FOWNER SETUID SETGID SETFCAP SYS_CHROOT`, gerisi kapalı,
+  `no-new-privileges` açık. `SETFCAP` pacman'ın dosya yetki etiketlerini yazabilmesi
+  için; hücre içinde yetki kazandırmaz.
+- AUR bilinçli olarak yok: CELL'e sadece imzalı depolardan (Arch, BlackArch) paket
+  girer. Topluluk paketleri → VM.
 
 ## Sınırlar
 

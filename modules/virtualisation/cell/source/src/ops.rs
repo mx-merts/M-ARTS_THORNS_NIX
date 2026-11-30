@@ -32,6 +32,7 @@ pub fn launch_args(cell: &Cell, mode: &Mode, tty: bool) -> Result<Vec<String>, S
     if !cell.root().is_dir() {
         return Err(format!("{} has no root filesystem ({})", cell.cfg.name, cell.root().display()));
     }
+    ensure_machine_id(&cell.root())?;
     if cell.cfg.has(Channel::Usb) {
         host.usb = choose_usb(tty)?;
     }
@@ -56,6 +57,46 @@ fn choose_usb(tty: bool) -> Result<Option<PathBuf>, String> {
         Some(_) => Ok(None),
         None => Err("cancelled".into()),
     }
+}
+
+/// Imajda /etc/machine-id yok: systemd araclari "uninitialized /etc/" der.
+/// Hucreye kendine ait RASTGELE bir kimlik yazilir (THORNS'unki kopyalanmaz).
+/// Hucre uyurken cagrilir; etc/ veya dosya hucre disina isaret ediyorsa
+/// (sembolik baglanti) hicbir sey yazilmaz.
+pub fn ensure_machine_id(root: &Path) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let etc = root.join("etc");
+    if !inside(&etc, root) || fs::symlink_metadata(&etc).map(|m| !m.is_dir()).unwrap_or(true) {
+        return Ok(());
+    }
+    let f = etc.join("machine-id");
+    match fs::symlink_metadata(&f) {
+        Ok(m) if !m.file_type().is_file() => return Ok(()),
+        Ok(_) => {
+            let cur = fs::read_to_string(&f).unwrap_or_default();
+            let cur = cur.trim();
+            if cur.len() == 32 && cur.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(());
+            }
+            // Bos / "uninitialized": salt okunur olabilir, once kaldir.
+            fs::remove_file(&f).map_err(|e| format!("machine-id: {e}"))?;
+        }
+        Err(_) => {}
+    }
+    let mut b = [0u8; 16];
+    fs::File::open("/dev/urandom").and_then(|mut r| r.read_exact(&mut b)).map_err(|e| format!("urandom: {e}"))?;
+    let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    // O_NOFOLLOW: arada baglantiya donusmus olsa bile takip edilmez.
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o444)
+        .custom_flags(0o400000)
+        .open(&f)
+        .map_err(|e| format!("machine-id: {e}"))?;
+    out.write_all(format!("{id}\n").as_bytes()).map_err(|e| format!("machine-id: {e}"))
 }
 
 pub fn require_asleep(cell: &Cell, what: &str) -> Result<(), String> {
@@ -95,7 +136,7 @@ pub fn snap_take(cell: &Cell, name: &str) -> Result<(), String> {
     let dir = cell.dir.to_string_lossy().to_string();
     let t = tmp.to_string_lossy().to_string();
     println!("  {} snapshot '{name}' of {} ...", cyan("SNAP"), cell.cfg.name);
-    let r = podman::unshare(&["tar", "--zstd", "-C", &dir, "-cf", &t, "root"]);
+    let r = podman::unshare(&["tar", "--zstd", "--warning=no-file-ignored", "-C", &dir, "-cf", &t, "root"]);
     if let Err(e) = r {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -503,6 +544,36 @@ mod tests {
     fn dates() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20787), (2026, 11, 30));
+    }
+
+    #[test]
+    fn machine_id() {
+        let d = std::env::temp_dir().join(format!("cell-mid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc")).unwrap();
+        ensure_machine_id(&d).unwrap();
+        let a = fs::read_to_string(d.join("etc/machine-id")).unwrap();
+        assert_eq!(a.trim().len(), 32);
+        ensure_machine_id(&d).unwrap();
+        assert_eq!(fs::read_to_string(d.join("etc/machine-id")).unwrap(), a, "kept");
+        // salt okunur, bos dosya yenilenir
+        fs::remove_file(d.join("etc/machine-id")).unwrap();
+        fs::write(d.join("etc/machine-id"), "uninitialized\n").unwrap();
+        let mut p = fs::metadata(d.join("etc/machine-id")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut p, 0o444);
+        fs::set_permissions(d.join("etc/machine-id"), p).unwrap();
+        ensure_machine_id(&d).unwrap();
+        assert_eq!(fs::read_to_string(d.join("etc/machine-id")).unwrap().trim().len(), 32);
+        // etc/ hucre disina isaret ediyorsa dokunulmaz
+        let e = std::env::temp_dir().join(format!("cell-mid-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&e);
+        fs::create_dir_all(e.join("r")).unwrap();
+        fs::create_dir_all(e.join("host")).unwrap();
+        std::os::unix::fs::symlink(e.join("host"), e.join("r/etc")).unwrap();
+        ensure_machine_id(&e.join("r")).unwrap();
+        assert!(!e.join("host/machine-id").exists());
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&e);
     }
 
     #[test]

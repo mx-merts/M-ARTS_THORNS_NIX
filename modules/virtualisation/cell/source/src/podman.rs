@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// pacman'in calismasi icin gereken en az yetki; gerisi --cap-drop=ALL.
-const CAPS: &str = "CHOWN,DAC_OVERRIDE,FOWNER,SETUID,SETGID,SYS_CHROOT";
+// SETFCAP: pacman, newuidmap gibi dosyalara (hucrenin kendi kimlik alaninda
+// gecerli) yetki etiketi yazabilsin; no-new-privileges acik oldugu icin
+// bu etiketler hucrede yetki kazandirmaz. Podman da varsayilan olarak verir.
+const CAPS: &str = "CHOWN,DAC_OVERRIDE,FOWNER,SETUID,SETGID,SETFCAP,SYS_CHROOT";
 
 /// Hucrenin gorebilecegi host kaynaklari (testlerde elle verilir).
 pub struct Host {
