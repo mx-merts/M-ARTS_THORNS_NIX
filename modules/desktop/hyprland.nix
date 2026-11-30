@@ -97,7 +97,16 @@ in
   environment.systemPackages = with pkgs; [
     waybar               # üst bar
     fuzzel               # uygulama başlatıcı
-    mako                 # bildirimler
+    # mako, D-Bus etkinlestirme dosyasi OLMADAN: paket "bildirim servisi
+    # isteyen olursa beni baslat" diyen bir D-Bus dosyasi getiriyor. KDE'de
+    # oturum acilirken SKIN/SPINE/NERV bildirimleri Plasma'dan once gelince
+    # D-Bus mako'yu baslatiyor ve Plasma bildirimleri devralamiyordu (30 Kasim
+    # 2026, okul bilgisayari). Hyprland'de mako exec-once ile acikca basliyor.
+    (symlinkJoin {
+      name = "mako-no-dbus-activation";
+      paths = [ mako ];
+      postBuild = "rm -rf $out/share/dbus-1";
+    })
     hyprpolkitagent      # polkit penceresi
     wl-clipboard         # wl-copy / wl-paste
     grim slurp           # ekran görüntüsü

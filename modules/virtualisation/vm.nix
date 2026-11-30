@@ -35,6 +35,20 @@
     onBoot = "ignore";
   };
 
+  # Gizli bilgi (secret) sifreleme anahtari TASINABILIR olsun: libvirt 12.x
+  # ilk acilista /var/lib/libvirt/secrets/secrets-encryption-key uretir ve
+  # systemd-creds ile sifreler. Varsayilan (auto) makinenin TPM cipine
+  # MUHURLER: laptopta uretilen anahtar okul bilgisayarinda acilamadi,
+  # libvirtd hic baslamadi (status=243/CREDENTIALS, 30 Kasim 2026).
+  # --with-key=host: sadece SSD'deki /var/lib/systemd/credential.secret ile
+  # sifreler, her makinede acilir. TPM korumasi zaten anlamsiz: disk sifresiz
+  # (LUKS yok) ve libvirt'te saklanan bir secret yok.
+  # Sadece anahtar YOKSA calisir; eskisini degistirmek: README "Bilinen tuzaklar".
+  systemd.services.virt-secret-init-encryption.serviceConfig.ExecStart = [
+    ""
+    "${pkgs.bash}/bin/sh -c '${pkgs.coreutils}/bin/dd if=/dev/random status=none bs=32 count=1 | ${config.systemd.package}/bin/systemd-creds encrypt --with-key=host --name=secrets-encryption-key - /var/lib/libvirt/secrets/secrets-encryption-key'"
+  ];
+
   # Pencereli yonetici (VirtualBox benzeri). qemu:///system'e kendisi baglanir.
   programs.virt-manager.enable = true;
 

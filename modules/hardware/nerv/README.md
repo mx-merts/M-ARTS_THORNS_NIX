@@ -1,4 +1,4 @@
-# NERV-0.0.3 — Hardware Nervous System
+# NERV-0.0.4 — Hardware Nervous System
 
 > THORNS'un sinir sistemi. Sistemin takıldığı her bilgisayarda donanımı tarar, eksik sürücüleri bağlar, hangi GRUB girdisinin uygun olduğunu söyler ve parçaları terminalden açıp kapatmanı sağlar. SPINE güvenliği izler; NERV donanımı.
 
@@ -97,6 +97,8 @@ Kendi kanalı var (SPINE'dan bağımsız). Gönderdikleri:
 - `ETHERNET 1 STUCK` — `link up, nothing received ── sudo NERV ETH 1 RESET` (ekranda kalır)
 
 **Takılma bekçisi (`nerv-watch`, 0.0.3):** girişten 45 sn sonra, sonra 2 dakikada bir takılan parça arar. Her takılmayı **bir kez** bildirir; parça düzelip yeniden takılırsa yeniden bildirir. Kendisi düzeltmez, düzeltme komutunu verir: kontrol sende. Sadece okur (sysfs), root gerekmez. Neden var: 29 Kasım 2026'da RTL8168h ethernet (`r8169`) bazı açılışlarda alma tarafı ölü başladı. Link 1 Gbps, DHCP istekleri gidiyor, `rx_packets` 0 kalıyordu. Sürücüyü ayırıp yeniden bağlamak düzeltti. Elle denemek: `NERV WATCH --DRY`.
+
+**SOF ses kartları (0.0.4):** Intel'in yeni ses sürücüsü (SOF, `sof-audio-pci-*`) ses kartını PCI aygıtının kendisine değil, altındaki bir makine sürücüsüne bağlar (`…/0000:00:1f.3/skl_hda_dsp_generic/sound/card0`). 0.0.3 sadece doğrudan bağlı kartı arıyordu ve çalışan sesi `NO SOUND CARD` diye gösteriyordu (ThinkCentre M920s, 30 Kasım 2026). Artık PCI aygıtının altındaki kartlar da sayılıyor. Aynı gün ikinci bir açılışta kart gerçekten oluşmadı: LKRG tam o sırada yükleniyordu ve ses çiplerinin sürücüleri yüklenemedi (bkz. ana README, "LKRG ve modül yükleme yarışı"). `sudo NERV AUD 1 RESET` kartı geri getirdi; NERV artık bu durumda düzeltme olarak RESET'i önerir.
 
 Ne göndereceğini görmek için: `NERV NOTIFY --DRY`.
 

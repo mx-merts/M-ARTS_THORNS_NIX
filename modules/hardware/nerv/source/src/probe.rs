@@ -213,18 +213,27 @@ fn sound_cards() -> Vec<Card> {
         .collect()
 }
 
+/// Is this sound card made by this PCI device? HDA cards hang straight off the
+/// PCI device; SOF cards hang off a machine-driver child of it
+/// (".../0000:00:1f.3/skl_hda_dsp_generic/sound/card0", ThinkCentre M920s,
+/// 30 Nov 2026). Path::starts_with compares whole components, so 1f.3 does
+/// not match 1f.30.
+fn card_of(card_dev: &Path, pci: &Path) -> bool {
+    card_dev.starts_with(pci)
+}
+
 pub fn audio(ctx: &mut Ctx, out: &mut Vec<Device>) {
     let cards = sound_cards();
     for pci in ctx.pci.iter().filter(|d| d.base_class() == 0x04 && matches!(d.sub_class() & 0xff, 0x01 | 0x03)) {
         let mut d = ctx.pci_device(Part::Audio, pci);
-        let mine: Vec<&Card> = cards.iter().filter(|c| c.dev == pci.path).collect();
+        let mine: Vec<&Card> = cards.iter().filter(|c| card_of(&c.dev, &pci.path)).collect();
         if d.driver.is_some() {
             d.control = Control::ResetOnly(pci.path.clone());
             if mine.is_empty() {
                 d.state = State::NotBound;
                 d.note = "NO SOUND CARD".into();
                 d.reason = Some(format!(
-                    "driver {} loaded but made no sound card: firmware or SOF topology missing? (journalctl -k | grep -i sof)",
+                    "driver {} loaded but made no sound card. Fix: RESET (still nothing: journalctl -k | grep -iE 'sof|codec')",
                     d.driver.clone().unwrap_or_default()
                 ));
             } else {
@@ -1064,6 +1073,15 @@ mod tests {
         assert!(usb_kind(Some(&both), "USB Receiver") == Kind::Receiver);
         assert!(usb_kind(Some(&both), "K400 Plus Wireless Keyboard") == Kind::Keyboard);
         assert!(usb_kind(None, "Dell KB216 Wired Keyboard") == Kind::Keyboard);
+    }
+
+    #[test]
+    fn finds_hda_and_sof_cards() {
+        let pci = Path::new("/sys/devices/pci0000:00/0000:00:1f.3");
+        assert!(card_of(pci, pci)); // snd_hda_intel
+        assert!(card_of(&pci.join("skl_hda_dsp_generic"), pci)); // SOF
+        assert!(!card_of(Path::new("/sys/devices/pci0000:00/0000:00:1f.30"), pci));
+        assert!(!card_of(Path::new("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-3"), pci));
     }
 
     #[test]

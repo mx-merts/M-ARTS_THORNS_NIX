@@ -43,18 +43,33 @@ in
   # log moduna doner). Sorun yoksa asagidaki *_enforce=0 degerleri kaldirilir.
 
   boot.extraModulePackages = [ lkrg ];
-  # LKRG systemd-modules-load ile ayni anda yuklenince, o an yuklenen diger
-  # moduller (nvidia_uvm, kvm_intel...) "Interrupted system call" ile dusuyordu.
-  # Bu yuzden diger moduller bittikten SONRA yukleniyor (upstream lkrg.service gibi).
+  # LKRG kendini kurarken (~1 sn) cekirdege yeni modul yuklenemiyor: o an
+  # yuklenen moduller dusuyor. Iki kez yasandi:
+  #   - systemd-modules-load ile ayni anda: nvidia_uvm, kvm_intel
+  #     "Interrupted system call"
+  #   - okul bilgisayari (ThinkCentre M920s, 30 Kasim 2026): SOF ses
+  #     surucusu ses ciplerinin surucularini tam LKRG kurulurken istedi
+  #     (6.34-7.46 sn), ikisi de "codec probe error -2" ile dustu, ses karti
+  #     hic olusmadi. Duzeltmek: "sudo NERV AUD 1 RESET".
+  # "udev-trigger'dan sonra" yetmiyordu: trigger olaylari SIRAYA koyar,
+  # islenmesini beklemez; SOF gibi suruculer de ise arka planda devam eder.
+  # Cozum: LKRG acilistan 30 sn sonra, udev kuyrugu bosalinca yuklenir.
+  # Zamanlayici acilisi/girisi geciktirmez (multi-user.target onu beklemez).
+  # Bedeli: ilk 30 sn LKRG yok; o sirada sadece sistem servisleri calisiyor.
   systemd.services.lkrg-load = {
-    description = "Load LKRG after other kernel modules";
-    wantedBy = [ "multi-user.target" ];
+    description = "Load LKRG after the other kernel modules";
     after = [ "systemd-modules-load.service" "systemd-udev-trigger.service" ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
+      ExecStartPre = "-${config.systemd.package}/bin/udevadm settle --timeout=30";
       ExecStart = "${pkgs.kmod}/bin/modprobe lkrg";
     };
+  };
+  systemd.timers.lkrg-load = {
+    description = "Load LKRG 30 s after boot";
+    wantedBy = [ "timers.target" ];
+    timerConfig.OnBootSec = "30s";
   };
   boot.extraModprobeConfig = ''
     options lkrg kint_enforce=0 pint_enforce=0 pcfi_enforce=0 smep_enforce=0 smap_enforce=0 umh_validate=0
