@@ -36,5 +36,43 @@ in
     # hucreler kullanicinin kontrolunde.
 
     environment.systemPackages = [ cell ];
+
+    # AUD / MIC kanallari: hucreye ana PipeWire soketi DEGIL, pw-container'in
+    # actigi kisitli soket verilir (pipewire.access=restricted). Kisitli
+    # istemcinin varsayilani "rx her seye" ve bu yetmez: adapter fabrikasiyla
+    # sunucuda dogrudan ALSA mikrofon / v4l2 kamera dugumu acabilir. Bu yuzden
+    # IZIN LISTESI: varsayilan hicbir sey; sadece cekirdek, akis acmaya yarayan
+    # client-node fabrikasi, hoparlorler (+ MIC'te mikrofonlar) gorunur.
+    # Baglanti kontrolu PipeWire cekirdeginde: goremedigin dugume baglanamazsin.
+    # Monitor portlari (calan sesi dinleme) her iki profilde de gizli.
+    # pipewire.sec.* etiketlerini istemci degistiremez (impl-client.c).
+    services.pipewire.wireplumber.extraConfig."90-cell-access" =
+      let
+        rule = m: p: { matches = [ m ]; actions.set-permissions = p; };
+        aud = [
+          (rule { "factory.name" = "client-node"; } "rx")
+          (rule { "media.class" = "Audio/Sink"; } "rx")
+          (rule { "port.direction" = "in"; "port.monitor" = "!true"; } "r")
+          (rule { "metadata.name" = "default"; } "r")
+        ];
+        mic = [
+          (rule { "media.class" = "Audio/Source"; } "rx")
+          (rule { "media.class" = "Audio/Source/Virtual"; } "rx")
+          (rule { "port.direction" = "out"; "port.monitor" = "!true"; } "r")
+        ];
+        pm = name: rules: {
+          inherit name rules;
+          default_permissions = "-";
+          core_permissions = "rx";
+        };
+        use = id: name: {
+          matches = [ { "pipewire.access" = "restricted"; "pipewire.sec.app-id" = id; } ];
+          actions.update-props.permission_manager_name = name;
+        };
+      in
+      {
+        "access.permission-managers" = [ (pm "cell-aud" aud) (pm "cell-mic" (aud ++ mic)) ];
+        "access.rules" = [ (use "cell.aud" "cell-aud") (use "cell.mic" "cell-mic") ];
+      };
   };
 }
