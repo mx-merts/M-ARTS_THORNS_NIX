@@ -87,8 +87,8 @@ impl Channel {
         match self {
             Channel::Net => "internet access (SKIN rules apply)",
             Channel::Win => "windows (Wayland + clipboard)",
-            Channel::Aud => "audio playback",
-            Channel::Mic => "microphone",
+            Channel::Aud => "speakers (restricted PipeWire, no recording)",
+            Channel::Mic => "microphone (restricted PipeWire)",
             Channel::Cam => "camera",
             Channel::Gpu => "hardware acceleration (/dev/dri)",
             Channel::Shr => "shared folder (~/Cells/<cell> <-> /mnt/share)",
@@ -109,9 +109,11 @@ impl Channel {
             (Channel::Net, _) | (Channel::Shr, _) => Ok(()),
             (Channel::Win, Membrane::Bare) | (Channel::Gpu, Membrane::Bare) => Ok(()),
             (Channel::Cam, Membrane::Bare) | (Channel::Usb, Membrane::Bare) => Ok(()),
+            (Channel::Aud, Membrane::Bare) | (Channel::Mic, Membrane::Bare) => Ok(()),
+            (Channel::Aud, Membrane::Wall) | (Channel::Mic, Membrane::Wall) => Err("BARE only (no sockets into the microVM)"),
             (Channel::Win, Membrane::Wall) | (Channel::Gpu, Membrane::Wall) => Err("BARE only for now"),
             (Channel::Cam, Membrane::Wall) | (Channel::Usb, Membrane::Wall) => Err("BARE only"),
-            _ => Err("not in 0.1 yet"),
+            _ => Err("not available yet"),
         }
     }
 }
@@ -284,7 +286,9 @@ mod tests {
         assert!(Channel::Win.available(Membrane::Bare).is_ok());
         assert!(Channel::Win.available(Membrane::Wall).is_err());
         assert!(Channel::Net.available(Membrane::Wall).is_ok());
-        assert!(Channel::Aud.available(Membrane::Bare).is_err());
+        assert!(Channel::Aud.available(Membrane::Bare).is_ok());
+        assert!(Channel::Mic.available(Membrane::Wall).is_err());
+        assert!(Channel::Bus.available(Membrane::Bare).is_err());
         assert!(Channel::Usb.available(Membrane::Bare).is_ok());
         assert!(Channel::Cam.available(Membrane::Wall).is_err());
     }

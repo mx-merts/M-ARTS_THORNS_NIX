@@ -17,13 +17,95 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AACHEN: &str = "https://ftp.halifax.rwth-aachen.de/blackarch/$repo/os/$arch";
+const ARCH_AACHEN: &str = "https://ftp.halifax.rwth-aachen.de/archlinux/$repo/os/$arch";
 
 pub fn tty() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// podman run argumanlari + bu oturumluk host kaynaklari (USB secimi dahil).
-pub fn launch_args(cell: &Cell, mode: &Mode, tty: bool) -> Result<Vec<String>, String> {
+/// Bir hucre oturumu: podman argumanlari + (AUD/MIC acikken) oturum boyunca
+/// yasayan pw-container. Oturum bitince (Drop) pw-container kapatilir; kisitli
+/// soket onunla birlikte yok olur.
+pub struct Session {
+    pub args: Vec<String>,
+    pw: Option<(std::process::Child, PathBuf)>,
+}
+
+impl Session {
+    /// podman'i calistir, bitmesini bekle, yardimcilari kapat.
+    pub fn wait(self) -> Result<i32, String> {
+        podman::run_wait(self.args.clone())
+    }
+
+    /// Yardimci yoksa bu islemin yerine podman gecer (sinyaller dogrudan
+    /// podman'a); AUD/MIC'te pw-container'i kapatabilmek icin bekler.
+    pub fn exec(self) -> Result<i32, String> {
+        if self.pw.is_none() {
+            return Err(podman::exec(self.args.clone()));
+        }
+        self.wait()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some((mut child, sock)) = self.pw.take() {
+            // SIGTERM: pw-container temiz kapanir ve soketi siler.
+            let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+            let _ = child.wait();
+            let _ = fs::remove_file(sock);
+        }
+    }
+}
+
+/// pw-container'i baslatir ve actigi kisitli soketin yolunu okur. Profil
+/// (pipewire.sec.app-id) WirePlumber'daki izin listesini secer: bkz. default.nix.
+/// stdbuf -oL: pw-container ciktisini satir satir yazsin (boru tamponu).
+fn start_pipewire(id: &str) -> Result<(std::process::Child, PathBuf), String> {
+    use std::io::{BufRead, BufReader};
+    let props = format!("{{ \"pipewire.sec.app-id\": \"{id}\" }}");
+    let mut child = Command::new("stdbuf")
+        .args(["-oL", "pw-container", "-P", &props])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("pw-container: {e}"))?;
+    let out = child.stdout.take().ok_or("pw-container: no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(out).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+    match parse_pw_socket(&line) {
+        Some(p) => Ok((child, p)),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("AUD/MIC: pw-container did not start (got '{}')", line.trim()))
+        }
+    }
+}
+
+/// "new socket: /tmp/pipewire-XXXXXX" -> yol.
+fn parse_pw_socket(line: &str) -> Option<PathBuf> {
+    let p = line.trim().strip_prefix("new socket:")?.trim();
+    (p.starts_with('/') && !p.contains(char::is_whitespace)).then(|| PathBuf::from(p))
+}
+
+/// AUD/MIC kanallarina gore WirePlumber profili.
+pub fn pipewire_profile(aud: bool, mic: bool) -> Option<&'static str> {
+    match (aud, mic) {
+        (true, true) => Some("cell.aud-mic"),
+        (true, false) => Some("cell.aud"),
+        (false, true) => Some("cell.mic"),
+        (false, false) => None,
+    }
+}
+
+/// podman run argumanlari + bu oturumluk host kaynaklari (USB secimi, ses).
+pub fn launch_args(cell: &Cell, mode: &Mode, tty: bool) -> Result<Session, String> {
     let mut host = Host::detect(cell)?;
     if cell.cfg.has(Channel::Shr) {
         fs::create_dir_all(&host.share).map_err(|e| format!("mkdir {}: {e}", host.share.display()))?;
@@ -36,7 +118,30 @@ pub fn launch_args(cell: &Cell, mode: &Mode, tty: bool) -> Result<Vec<String>, S
     if cell.cfg.has(Channel::Usb) {
         host.usb = choose_usb(tty)?;
     }
-    podman::run_args(&cell.cfg, &cell.root(), &cell.home(), &host, mode, tty)
+    let mut pw = None;
+    let profile = pipewire_profile(cell.cfg.has(Channel::Aud), cell.cfg.has(Channel::Mic));
+    if let (Some(id), Membrane::Bare) = (profile, cell.cfg.membrane) {
+        let (child, sock) = start_pipewire(id)?;
+        host.pipewire = Some(sock.clone());
+        pw = Some((child, sock));
+    }
+    // Hata olursa Session dusurulur ve pw-container kapatilir.
+    let mut s = Session { args: Vec::new(), pw };
+    s.args = podman::run_args(&cell.cfg, &cell.root(), &cell.home(), &host, mode, tty)?;
+    Ok(s)
+}
+
+/// Yeni hucrenin ayna listesinin basina Aachen (BlackArch ile ayni yer):
+/// imajdaki tek CDN aynasi yavas kalinca pacman takiliyordu.
+pub fn prefer_mirror(root: &Path) {
+    let f = root.join("etc/pacman.d/mirrorlist");
+    if !inside(&f, root) || fs::symlink_metadata(&f).map(|m| !m.is_file()).unwrap_or(true) {
+        return;
+    }
+    let cur = fs::read_to_string(&f).unwrap_or_default();
+    if !cur.contains(ARCH_AACHEN) {
+        let _ = fs::write(&f, format!("Server = {ARCH_AACHEN}\n{cur}"));
+    }
 }
 
 fn choose_usb(tty: bool) -> Result<Option<PathBuf>, String> {
@@ -451,7 +556,7 @@ pub fn blackarch(cell: &Cell) -> Result<(), String> {
     let t = tty();
     let run = |script: &str| -> Result<i32, String> {
         let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        podman::run_wait(launch_args(cell, &Mode::Cmd(cmd), t)?)
+        launch_args(cell, &Mode::Cmd(cmd), t)?.wait()
     };
     println!("{} downloading strap.sh into {} ...", cyan("BLACKARCH"), cell.cfg.name);
     if run("cd /root && curl -fsSLO https://blackarch.org/strap.sh && sha1sum strap.sh")? != 0 {
@@ -544,6 +649,31 @@ mod tests {
     fn dates() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20787), (2026, 11, 30));
+    }
+
+    #[test]
+    fn pipewire_bits() {
+        assert_eq!(parse_pw_socket("new socket: /tmp/pipewire-AbC123\n"), Some(PathBuf::from("/tmp/pipewire-AbC123")));
+        assert_eq!(parse_pw_socket("error: no security context"), None);
+        assert_eq!(parse_pw_socket("new socket: relative"), None);
+        assert_eq!(pipewire_profile(true, false), Some("cell.aud"));
+        assert_eq!(pipewire_profile(true, true), Some("cell.aud-mic"));
+        assert_eq!(pipewire_profile(false, true), Some("cell.mic"));
+        assert_eq!(pipewire_profile(false, false), None);
+    }
+
+    #[test]
+    fn mirror_first() {
+        let d = std::env::temp_dir().join(format!("cell-mirror-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/pacman.d")).unwrap();
+        fs::write(d.join("etc/pacman.d/mirrorlist"), "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n").unwrap();
+        prefer_mirror(&d);
+        prefer_mirror(&d);
+        let s = fs::read_to_string(d.join("etc/pacman.d/mirrorlist")).unwrap();
+        assert!(s.starts_with("Server = https://ftp.halifax.rwth-aachen.de/archlinux/"));
+        assert_eq!(s.matches("aachen").count(), 1);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

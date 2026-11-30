@@ -1,4 +1,4 @@
-# CELL 0.2.1
+# CELL 0.3.0
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -42,10 +42,59 @@ Menüler: ↑↓ (ya da j/k), rakam = o satıra atla, Space = işaretle, Enter, 
 | `SHR` `~/Cells/<hücre>` ↔ `/mnt/share` | ✅ | ✅ |
 | `CAM` `/dev/video*` | ✅ | — |
 | `USB` tek aygıt, her uyanışta sorulur | ✅ | — |
-| `AUD` `MIC` `BUS` | sonraki sürüm | |
+| `AUD` hoparlör (kayıt yapamaz) | ✅ | — |
+| `MIC` mikrofon | ✅ | — |
+| `BUS` bildirim + dosya seçici | sonraki sürüm | |
 
-X11 kanalı yok (bilinçli). Java GUI'ler (Burp, ZAP, Ghidra) ve ham paket /
-Wi-Fi araçları THORNS'ta (nixpkgs) çalıştırılır.
+### Ses (AUD / MIC)
+
+Hücreye THORNS'un PipeWire soketi **verilmez**. Her uyanışta `pw-container`
+kısıtlı bir soket açar (`pipewire.access=restricted`), hücre kapanınca soket de
+kapanır. Pulse soketi hiç verilmez (CVE-2026-5674).
+
+Kısıtlı istemcinin PipeWire varsayılanı "her şeyi gör" (`rx`): `adapter`
+fabrikasıyla sunucuda doğrudan mikrofon / kamera düğümü açabilir. Bu yüzden
+WirePlumber'da **izin listesi** var (`default.nix`, `90-cell-access`):
+
+| Profil | Görünen |
+|---|---|
+| `cell.aud` | `client-node`, hoparlörler, giriş portları |
+| `cell.mic` | `client-node`, mikrofonlar, çıkış portları |
+| `cell.aud-mic` | ikisi |
+
+Monitor portları (çalan sesi dinleme) hiçbir profilde yok. Bağlantı kontrolü
+PipeWire çekirdeğinde: göremediğin düğüme bağlanamazsın. `pipewire.sec.*`
+etiketlerini istemci değiştiremez. 30 Kasım 2026'da doğrulandı: AUD ile kayıt
+boş (44 bayt), MIC ile dolu; `adapter` fabrikası "unknown factory".
+
+Hücrede `pipewire-pulse` kuruluysa (`pacman -S pipewire-pulse`) PulseAudio
+konuşan uygulamalar için hücre içinde otomatik başlar.
+
+### X11 / Java GUI (Burp, ZAP, Ghidra)
+
+THORNS'un X sunucusu hücreye verilmez. Hücrede `xwayland-satellite` kuruluysa
+WIN açıkken hücrenin **kendi** X sunucusu (`DISPLAY=:0`) otomatik başlar ve
+pencereleri Wayland'e çevirir; X11 hücrenin içinde kalır:
+
+```
+CELL <hücre> RUN pacman -S --needed xwayland-satellite
+CELL <hücre> RUN burpsuite        # BlackArch hücresinde
+```
+
+### WALL'da ağ
+
+| | BARE (pasta) | WALL (krun TSI) |
+|---|---|---|
+| TCP / HTTPS | ✅ | ✅ |
+| DNS | ✅ | ✅ (TCP'ye zorlanır: `use-vc`) |
+| ping / ICMP | ✅ | ❌ |
+| Ham paket (`nmap -sS`, scapy) | ❌ | ❌ |
+| SKIN kuralları (kill switch, WARP) | ✅ | ✅ |
+
+İki zarda da trafik THORNS'ta m-arts (UID 1000) soketlerinden çıkar; SKIN'in
+`out` zinciri aynen uygulanır.
+
+Ham paket / Wi-Fi monitör modu araçları THORNS'ta (nixpkgs) ya da VM'de.
 
 ## Diskte
 
@@ -62,7 +111,8 @@ Her `WAKE` / `RUN`, hücrenin klasöründen (`podman run --rootfs`) o anki
 kanallarla taze bir konteyner başlatır: kanal değiştirmek anında olur, `pacman`
 ile kurulanlar klasörde kalır.
 
-`CELL NEW` hücreyi oluşturduktan sonra (NET açıksa) bir kez `pacman -Syu`
+`CELL NEW` ayna listesinin başına Aachen'i koyar (imajdaki CDN aynası
+yavaş kalabiliyor), hücreyi oluşturduktan sonra (NET açıksa) bir kez `pacman -Syu`
 çalıştırır (imajda paket veritabanı yoktur) ve `clean` anlık görüntüsünü alır:
 `CELL <hücre> RESET clean` ile her zaman ilk temiz hale dönülür.
 `BLACKARCH` bitince `blackarch` anlık görüntüsü alınır.
@@ -89,6 +139,7 @@ yazınca komut yerine aynı adlı klasöre giriyordu.
 ## Sınırlar
 
 - WALL hücresine ikinci kabuk açılamaz (microVM'e `exec` yok); uyanıkken `RUN` de yok.
+- WALL'a soket geçmez: WIN, AUD, MIC, GPU, CAM, USB sadece BARE'de.
 - BARE THORNS çekirdeğini paylaşır: çekirdek açığına karşı korumaz. Şüpheli dosya → VM.
 - Ham paket (nmap `-sS`, scapy), Wi-Fi monitör modu hücrede çalışmaz → THORNS / VM.
 - Taban imaj şimdilik `docker.io/library/archlinux:latest` (imza/digest doğrulaması sonraki sürümde).

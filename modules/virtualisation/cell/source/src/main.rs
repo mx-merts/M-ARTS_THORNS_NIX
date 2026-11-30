@@ -106,7 +106,7 @@ fn help() {
   CELL HELP
 
   Membranes: BARE (crun, shares the THORNS kernel)  WALL (krun microVM, own kernel)
-  Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (0.2: NET WIN GPU SHR CAM USB)
+  Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (BARE: all but BUS; WALL: NET SHR)
   SNAP/RESET/SPLIT/FEED/EJECT need the cell asleep.
   Cells live in ~/.local/share/cell/<name>; SHR folder is ~/Cells/<name>.",
         bold("CELL")
@@ -286,6 +286,7 @@ fn new(args: &[String]) -> Result<i32, String> {
         let _ = podman::remove_dir(&cell.dir);
         return Err(e);
     }
+    ops::prefer_mirror(&cell.root());
     cell.save()?;
     // Imajda paket veritabani yok: ilk guncelleme (ag aciksa). Basarisiz olsa
     // da hucre kalir; elle: CELL <ad> RUN pacman -Syu
@@ -293,7 +294,7 @@ fn new(args: &[String]) -> Result<i32, String> {
         println!("  first update (pacman -Syu) ...");
         let cmd = ["pacman", "-Syu", "--noconfirm"].iter().map(|s| s.to_string()).collect();
         let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        let ok = ops::launch_args(&cell, &podman::Mode::Cmd(cmd), tty).and_then(podman::run_wait).map(|c| c == 0);
+        let ok = ops::launch_args(&cell, &podman::Mode::Cmd(cmd), tty).and_then(|s| s.wait()).map(|c| c == 0);
         if !matches!(ok, Ok(true)) {
             println!("  {}", yellow(&format!("first update failed; later: CELL {name} RUN pacman -Syu")));
         }
@@ -342,7 +343,7 @@ fn wake(cell: Option<Cell>) -> Result<i32, String> {
         }
     }
 
-    let args = ops::launch_args(&cell, &podman::Mode::Shell, true)?;
+    let session = ops::launch_args(&cell, &podman::Mode::Shell, true)?;
     println!(
         "{} {} awake ({}, {}) · open: {}",
         green("CELL:"),
@@ -351,7 +352,7 @@ fn wake(cell: Option<Cell>) -> Result<i32, String> {
         cell.cfg.resources(),
         cell.cfg.channel_list()
     );
-    Err(podman::exec(args))
+    session.exec()
 }
 
 fn sleep(cell: Option<Cell>) -> Result<i32, String> {
@@ -378,8 +379,7 @@ fn run_cmd(cell: Cell, cmd: &[String]) -> Result<i32, String> {
         a.extend(cmd.iter().cloned());
         return podman::run_wait(a);
     }
-    let args = ops::launch_args(&cell, &podman::Mode::Cmd(cmd.to_vec()), tty)?;
-    podman::run_wait(args)
+    ops::launch_args(&cell, &podman::Mode::Cmd(cmd.to_vec()), tty)?.wait()
 }
 
 fn set_channels(mut cell: Cell, words: &[String], open: bool) -> Result<i32, String> {

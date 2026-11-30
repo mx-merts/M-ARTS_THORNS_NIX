@@ -49,13 +49,18 @@ in
     services.pipewire.wireplumber.extraConfig."90-cell-access" =
       let
         rule = m: p: { matches = [ m ]; actions.set-permissions = p; };
-        aud = [
+        # Her profilde: akis acmak (client-node) + varsayilan cihaz bilgisi.
+        base = [
           (rule { "factory.name" = "client-node"; } "rx")
-          (rule { "media.class" = "Audio/Sink"; } "rx")
-          (rule { "port.direction" = "in"; "port.monitor" = "!true"; } "r")
           (rule { "metadata.name" = "default"; } "r")
         ];
-        mic = [
+        # Hoparlor: cikis cihazlari ve giris portlari (monitor portlari haric).
+        out = [
+          (rule { "media.class" = "Audio/Sink"; } "rx")
+          (rule { "port.direction" = "in"; "port.monitor" = "!true"; } "r")
+        ];
+        # Mikrofon: giris cihazlari ve cikis portlari (monitor portlari haric).
+        inp = [
           (rule { "media.class" = "Audio/Source"; } "rx")
           (rule { "media.class" = "Audio/Source/Virtual"; } "rx")
           (rule { "port.direction" = "out"; "port.monitor" = "!true"; } "r")
@@ -65,14 +70,20 @@ in
           default_permissions = "-";
           core_permissions = "rx";
         };
-        use = id: name: {
+        # Profil, pw-container'in -P ile verdigi pipewire.sec.app-id ile secilir
+        # (CELL: AUD -> cell.aud, MIC -> cell.mic, ikisi -> cell.aud-mic).
+        use = id: {
           matches = [ { "pipewire.access" = "restricted"; "pipewire.sec.app-id" = id; } ];
-          actions.update-props.permission_manager_name = name;
+          actions.update-props.permission_manager_name = id;
         };
       in
       {
-        "access.permission-managers" = [ (pm "cell-aud" aud) (pm "cell-mic" (aud ++ mic)) ];
-        "access.rules" = [ (use "cell.aud" "cell-aud") (use "cell.mic" "cell-mic") ];
+        "access.permission-managers" = [
+          (pm "cell.aud" (base ++ out))
+          (pm "cell.mic" (base ++ inp))
+          (pm "cell.aud-mic" (base ++ out ++ inp))
+        ];
+        "access.rules" = map use [ "cell.aud" "cell.mic" "cell.aud-mic" ];
       };
   };
 }

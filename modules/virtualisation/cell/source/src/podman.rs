@@ -23,6 +23,12 @@ pub struct Host {
     pub cameras: Vec<PathBuf>,
     /// USB kanali acikken bu oturum icin secilen aygit (yoksa verilmez).
     pub usb: Option<PathBuf>,
+    /// AUD/MIC: bu oturum icin pw-container'in actigi KISITLI PipeWire soketi.
+    pub pipewire: Option<PathBuf>,
+    /// Hucrede xwayland-satellite kurulu mu (WIN ile X11 uygulamalari, Java GUI).
+    pub xsat: bool,
+    /// Hucrede pipewire-pulse kurulu mu (PulseAudio konusan uygulamalar).
+    pub pulse: bool,
 }
 
 impl Host {
@@ -39,6 +45,9 @@ impl Host {
             share: cell.share()?,
             cameras: crate::devices::cameras(),
             usb: None,
+            pipewire: None,
+            xsat: cell.root().join("usr/bin/xwayland-satellite").exists(),
+            pulse: cell.root().join("usr/bin/pipewire-pulse").exists(),
         })
     }
 }
@@ -88,6 +97,9 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
         }
     }
 
+    // Konteyner icinde komuttan once baslatilacak yardimcilar.
+    let mut prelude: Vec<&str> = Vec::new();
+    let mut pw_bound = false;
     for &ch in &cfg.channels {
         if let Err(why) = ch.available(cfg.membrane) {
             return Err(format!("{ch} on {}: {why} (CELL {} SEAL {ch})", cfg.membrane, cfg.name));
@@ -105,6 +117,25 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
                 push(&["-e", "WAYLAND_DISPLAY=wayland-0", "-e", "XDG_RUNTIME_DIR=/tmp"]);
                 push(&["-e", "QT_QPA_PLATFORM=wayland", "-e", "GDK_BACKEND=wayland", "-e", "MOZ_ENABLE_WAYLAND=1"]);
                 push(&["-e", "SDL_VIDEODRIVER=wayland", "-e", "ELECTRON_OZONE_PLATFORM_HINT=wayland"]);
+                // X11 (Java GUI'ler: Burp, ZAP, Ghidra): THORNS'un X sunucusu
+                // degil, hucrenin KENDI X sunucusu (xwayland-satellite), pencereleri
+                // Wayland'e cevirir. X11 hucrenin icinde kalir.
+                if host.xsat {
+                    push(&["-e", "DISPLAY=:0"]);
+                    prelude.push(XSAT);
+                }
+            }
+            Channel::Aud | Channel::Mic => {
+                // Iki kanal ayni soketi paylasir; sadece bir kez bagla.
+                if !pw_bound {
+                    pw_bound = true;
+                    let sock = host.pipewire.as_ref().ok_or("AUD/MIC: no PipeWire socket (pw-container)")?;
+                    push(&["-v", &format!("{}:/tmp/pipewire-0", sock.to_string_lossy())]);
+                    push(&["-e", "XDG_RUNTIME_DIR=/tmp"]);
+                    if host.pulse {
+                        prelude.push(PULSE);
+                    }
+                }
             }
             Channel::Gpu => {
                 if !host.dri {
@@ -137,12 +168,26 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
 
     // --rootfs ile: imaj adinin yerine hucrenin kok klasoru.
     push(&[&root.to_string_lossy()]);
+    if !prelude.is_empty() {
+        let script = format!("{}exec \"$@\"", prelude.concat());
+        push(&["/bin/sh", "-c", &script, "cell"]);
+    }
     match mode {
         Mode::Shell => push(&["/bin/bash", "-l"]),
         Mode::Cmd(cmd) => a.extend(cmd.iter().cloned()),
     }
     Ok(a)
 }
+
+/// Hucre ici X sunucusu: eski kilit/soket temizlenir, soket hazir olana kadar
+/// (en fazla 5 sn) beklenir.
+const XSAT: &str = "rm -f /tmp/.X0-lock /tmp/.X11-unix/X0; \
+xwayland-satellite :0 >/tmp/xwayland-satellite.log 2>&1 & \
+i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; ";
+
+/// PulseAudio konusan uygulamalar icin hucre ici pipewire-pulse: kisitli
+/// sokete baglanir, /tmp/pulse/native sunar.
+const PULSE: &str = "pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 & ";
 
 fn podman() -> Command {
     Command::new("podman")
@@ -254,6 +299,9 @@ mod tests {
             share: PathBuf::from("/h/CELL/t"),
             cameras: vec![PathBuf::from("/dev/video0"), PathBuf::from("/dev/video1")],
             usb: Some(PathBuf::from("/dev/bus/usb/001/007")),
+            pipewire: Some(PathBuf::from("/tmp/pipewire-AbC123")),
+            xsat: false,
+            pulse: false,
         }
     }
 
@@ -295,6 +343,31 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--device", "/dev/dri"]));
         assert!(a.contains(&"/h/CELL/t:/mnt/share".to_string()));
         assert!(a.contains(&"--network=none".to_string()));
+    }
+
+    #[test]
+    fn audio_and_x11() {
+        let mut c = Config::new("t", Membrane::Bare);
+        c.set_channels(&[Channel::Aud, Channel::Mic]);
+        let a = args(&c);
+        assert_eq!(a.iter().filter(|s| s.ends_with(":/tmp/pipewire-0")).count(), 1);
+        assert!(a.windows(2).any(|w| w == ["-v", "/tmp/pipewire-AbC123:/tmp/pipewire-0"]));
+        assert_eq!(a[a.len() - 2..], ["/bin/bash", "-l"], "no prelude without helpers");
+
+        let mut h = host();
+        h.xsat = true;
+        h.pulse = true;
+        c.set_channels(&[Channel::Win, Channel::Aud]);
+        let a = run_args(&c, Path::new("/r"), Path::new("/h"), &h, &Mode::Cmd(vec!["java".into(), "-jar".into(), "x.jar".into()]), false).unwrap();
+        let i = a.iter().position(|s| s == "/r").unwrap();
+        assert_eq!(a[i + 1..i + 2], ["/bin/sh"]);
+        assert!(a[i + 3].contains("xwayland-satellite :0") && a[i + 3].contains("pipewire-pulse") && a[i + 3].ends_with("exec \"$@\""));
+        assert_eq!(a[i + 4..], ["cell", "java", "-jar", "x.jar"]);
+        assert!(a.windows(2).any(|w| w == ["-e", "DISPLAY=:0"]));
+
+        let mut w = Config::new("w", Membrane::Wall);
+        w.set_channels(&[Channel::Aud]);
+        assert!(run_args(&w, Path::new("/r"), Path::new("/h"), &host(), &Mode::Shell, true).is_err());
     }
 
     #[test]
