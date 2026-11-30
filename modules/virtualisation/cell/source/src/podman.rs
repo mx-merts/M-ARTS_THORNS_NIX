@@ -62,7 +62,9 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
     let mut a: Vec<String> = Vec::new();
     let mut push = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
 
-    push(&["run", "--rm"]);
+    // --replace: yarim kalmis (olusmus ama calismayan) ayni adli konteyner
+    // varsa silinir. Uyanik hucre buraya gelmez (once podman ps bakilir).
+    push(&["run", "--rm", "--replace"]);
     if tty {
         push(&["-it"]);
     } else {
@@ -350,6 +352,7 @@ mod tests {
         let mut c = Config::new("t", Membrane::Bare);
         c.set_channels(&[Channel::Aud, Channel::Mic]);
         let a = args(&c);
+        assert_eq!(a[..3], ["run", "--rm", "--replace"]);
         assert_eq!(a.iter().filter(|s| s.ends_with(":/tmp/pipewire-0")).count(), 1);
         assert!(a.windows(2).any(|w| w == ["-v", "/tmp/pipewire-AbC123:/tmp/pipewire-0"]));
         assert_eq!(a[a.len() - 2..], ["/bin/bash", "-l"], "no prelude without helpers");

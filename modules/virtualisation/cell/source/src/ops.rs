@@ -61,11 +61,13 @@ impl Drop for Session {
 /// pw-container'i baslatir ve actigi kisitli soketin yolunu okur. Profil
 /// (pipewire.sec.app-id) WirePlumber'daki izin listesini secer: bkz. default.nix.
 /// stdbuf -oL: pw-container ciktisini satir satir yazsin (boru tamponu).
+/// setpriv --pdeathsig: CELL beklenmedik sekilde olurse (kill, terminal
+/// kapandi) cekirdek pw-container'a SIGTERM gonderir; soket geride kalmaz.
 fn start_pipewire(id: &str) -> Result<(std::process::Child, PathBuf), String> {
     use std::io::{BufRead, BufReader};
     let props = format!("{{ \"pipewire.sec.app-id\": \"{id}\" }}");
-    let mut child = Command::new("stdbuf")
-        .args(["-oL", "pw-container", "-P", &props])
+    let mut child = Command::new("setpriv")
+        .args(["--pdeathsig", "TERM", "--", "stdbuf", "-oL", "pw-container", "-P", &props])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .spawn()

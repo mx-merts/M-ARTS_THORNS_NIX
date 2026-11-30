@@ -1,4 +1,4 @@
-# CELL 0.3.0
+# CELL 0.3.1
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
