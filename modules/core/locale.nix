@@ -8,6 +8,31 @@
   # kalir. Turkiye'de yaz saati yok (2016'dan beri sabit +03), yerel
   # RTC'nin bilinen tek dezavantaji (DST gecisinde cift duzeltme) burada yok.
   time.hardwareClockInLocalTime = true;
+
+  # Yerel RTC'yi acilista GERCEKTEN uygula. systemd ~4.6. sn'de "RTC yerel
+  # saatte, 180 dk duzeltiyorum" diyor, ama RTC surucusu (rtc_cmos) bu
+  # cekirdekte modul: ~5.1. sn'de yuklenince cekirdek saati RTC'den bir daha,
+  # bu sefer UTC sanarak kuruyor (hctosys) ve duzeltmeyi siliyor (okul,
+  # 30 Kasim 2026). Windows RTC'ye yerel saat yazdiysa THORNS 3 saat ileri
+  # basliyordu. Bu servis rtc0 gorunur gorunmez RTC'yi /etc/adjtime'a gore
+  # (LOCAL) yeniden okur. Sadece okur, RTC'ye yazmaz.
+  services.udev.extraRules = ''
+    ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="thorns-rtc-local.service"
+  '';
+  systemd.services.thorns-rtc-local = {
+    description = "Read the RTC as local time (after the RTC driver)";
+    after = [ "dev-rtc0.device" ];
+    before = [ "time-set.target" "systemd-timesyncd.service" ];
+    unitConfig = {
+      DefaultDependencies = false;
+      ConditionPathExists = "/etc/adjtime";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${pkgs.util-linux}/bin/hwclock --hctosys --rtc=/dev/rtc0";
+    };
+  };
   i18n.defaultLocale = "en_US.UTF-8";
   i18n.extraLocaleSettings = {
     LC_ADDRESS = "tr_TR.UTF-8";
