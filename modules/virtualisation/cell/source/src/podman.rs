@@ -49,7 +49,9 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
     }
     let name = crate::store::container_name(&cfg.name);
     push(&["--name", &name, "--hostname", &cfg.name, "--label", &format!("cell={}", cfg.name)]);
-    push(&["--rootfs", &root.to_string_lossy()]);
+    // --rootfs bir bayrak: kok klasor, komuttan hemen once konumsal arguman
+    // olarak verilir (imaj adinin yerine gecer). Asagiya bakin.
+    push(&["--rootfs"]);
     push(&["-v", &format!("{}:/root", home.to_string_lossy())]);
     push(&["--workdir", "/root", "-e", "HOME=/root", "-e", "LANG=C.UTF-8", "-e", &format!("CELL={}", cfg.name)]);
     push(&["--cap-drop=ALL", &format!("--cap-add={CAPS}"), "--security-opt=no-new-privileges"]);
@@ -108,7 +110,8 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
         push(&["--network=none"]);
     }
 
-    // Kok dosya sistemi --rootfs ile verildi; bu konum imaj adi yerine gecer.
+    // --rootfs ile: imaj adinin yerine hucrenin kok klasoru.
+    push(&[&root.to_string_lossy()]);
     match mode {
         Mode::Shell => push(&["/bin/bash", "-l"]),
         Mode::Cmd(cmd) => a.extend(cmd.iter().cloned()),
@@ -225,6 +228,11 @@ mod tests {
         assert!(a.contains(&"--cap-drop=ALL".to_string()));
         assert!(!a.iter().any(|x| x.contains("wayland")));
         assert_eq!(a.last().unwrap(), "-l");
+        // kok klasor tum seceneklerden sonra, komuttan hemen once
+        let i = a.iter().position(|x| x == "/c/t/root").unwrap();
+        assert_eq!(&a[i + 1..], ["/bin/bash", "-l"]);
+        assert!(a[..i].iter().all(|x| x != "/c/t/root"));
+        assert!(a.contains(&"--rootfs".to_string()));
     }
 
     #[test]
@@ -258,7 +266,7 @@ mod tests {
     fn cmd_mode() {
         let c = Config::new("t", Membrane::Bare);
         let a = run_args(&c, Path::new("/r"), Path::new("/h"), &host(), &Mode::Cmd(vec!["nmap".into(), "-sT".into()]), false).unwrap();
-        assert_eq!(&a[a.len() - 2..], ["nmap", "-sT"]);
+        assert_eq!(&a[a.len() - 3..], ["/r", "nmap", "-sT"]);
         assert!(a.contains(&"-i".to_string()));
     }
 }
