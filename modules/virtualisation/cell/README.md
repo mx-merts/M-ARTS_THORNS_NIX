@@ -1,4 +1,4 @@
-# CELL 0.1.1
+# CELL 0.2.0
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -6,19 +6,27 @@ THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hüc
 
 | Zar | Çalışma zamanı | Çekirdek | Ne için |
 |---|---|---|---|
-| `BARE` | crun | THORNS ile ortak | Tam hız, pencere, GPU |
-| `WALL` | krun (KVM microVM) | Kendi çekirdeği | Daha güçlü izolasyon (0.1: terminal + ağ + paylaşım) |
+| `BARE` | crun | THORNS ile ortak | Tam hız, pencere, GPU, aygıtlar |
+| `WALL` | krun (KVM microVM) | Kendi çekirdeği | Daha güçlü izolasyon (terminal + ağ + paylaşım) |
 
 ## Komutlar
 
 ```
-CELL                          durum tablosu (numaralı)
-CELL NEW [ad BARE|WALL KANAL..]  yeni hücre (argümansız: sihirbaz)
-CELL WAKE [no|ad]             uyandır + kabuk (uyanık BARE'de ikinci kabuk)
-CELL SLEEP [no|ad]            uyut
-CELL <hücre> RUN <komut..>    tek komut
+CELL                              durum tablosu (numaralı)
+CELL NEW [ad BARE|WALL KANAL..]   yeni hücre (argümansız: sihirbaz)
+CELL WAKE [no|ad]                 uyandır + kabuk (uyanık BARE'de ikinci kabuk)
+CELL SLEEP [no|ad]                uyut
+CELL <hücre> RUN <komut..>        tek komut
 CELL <hücre> OPEN|SEAL <KANAL..>  kanal aç / kapat (sonraki uyanışta)
-CELL LYSE [no|ad]             hücreyi yok et (sorar)
+CELL <hücre> SNAP [ad]            sistem anlık görüntüsü al / listele
+CELL <hücre> RESET <ad> [--wipe-home]   anlık görüntüye dön (ev klasörü kalır)
+CELL <hücre> FEED <dosya..>       dosyaları hücreye ver (/root)      (PUSH)
+CELL <hücre> EJECT <yol..>        hücreden ~/Cells/<hücre>/ altına al (PULL)
+CELL <hücre> EXPORT [uyg] [--remove]    uygulamayı KDE menüsüne ekle / listele
+CELL <hücre> LIMIT <cpu> <ram_mib>      kaynak sınırı (BARE'de 0 = sınırsız)
+CELL <hücre> BLACKARCH            BlackArch deposunu ekle (strap.sh doğrulamalı)
+CELL SPLIT <hücre> <yeni>         hücreyi klonla                     (CLONE)
+CELL LYSE [no|ad]                 hücreyi yok et (sorar)
 ```
 
 Menüler: ↑↓ (ya da j/k), rakam = o satıra atla, Space = işaretle, Enter, q = vazgeç.
@@ -26,13 +34,15 @@ Menüler: ↑↓ (ya da j/k), rakam = o satıra atla, Space = işaretle, Enter, 
 
 ## Kanallar
 
-| Kanal | 0.1 | BARE | WALL |
-|---|---|---|---|
-| `NET` internet (SKIN kuralları geçerli) | ✅ | ✅ | ✅ (DNS TCP'ye zorlanır) |
-| `WIN` Wayland pencere + pano | ✅ | ✅ | — |
-| `GPU` `/dev/dri` | ✅ | ✅ | — |
-| `SHR` `~/Cells/<hücre>` ↔ `/mnt/share` | ✅ | ✅ | ✅ |
-| `AUD` `MIC` `CAM` `BUS` `USB` | sonraki sürüm | | |
+| Kanal | BARE | WALL |
+|---|---|---|
+| `NET` internet (SKIN kuralları geçerli) | ✅ | ✅ (DNS TCP'ye zorlanır) |
+| `WIN` Wayland pencere + pano | ✅ | — |
+| `GPU` `/dev/dri` | ✅ | — |
+| `SHR` `~/Cells/<hücre>` ↔ `/mnt/share` | ✅ | ✅ |
+| `CAM` `/dev/video*` | ✅ | — |
+| `USB` tek aygıt, her uyanışta sorulur | ✅ | — |
+| `AUD` `MIC` `BUS` | sonraki sürüm | |
 
 X11 kanalı yok (bilinçli). Java GUI'ler (Burp, ZAP, Ghidra) ve ham paket /
 Wi-Fi araçları THORNS'ta (nixpkgs) çalıştırılır.
@@ -41,9 +51,11 @@ Wi-Fi araçları THORNS'ta (nixpkgs) çalıştırılır.
 
 ```
 ~/.local/share/cell/<ad>/cell.conf   ayarlar (elle düzenlenebilir)
-~/.local/share/cell/<ad>/root/       hücrenin dosya sistemi (kalıcı)
+~/.local/share/cell/<ad>/root/       hücrenin sistemi (kalıcı)
 ~/.local/share/cell/<ad>/home/       hücrenin ev klasörü (/root)
-~/Cells/<ad>/                        SHR açıkken paylaşım klasörü
+~/.local/share/cell/<ad>/snaps/      anlık görüntüler (<ad>.tar.zst, sadece sistem)
+~/Cells/<ad>/                        SHR paylaşım klasörü + EJECT çıktıları
+~/.local/share/applications/cell-<hücre>-<uyg>.desktop   EXPORT kayıtları
 ```
 
 Her `WAKE` / `RUN`, hücrenin klasöründen (`podman run --rootfs`) o anki
@@ -51,14 +63,26 @@ kanallarla taze bir konteyner başlatır: kanal değiştirmek anında olur, `pac
 ile kurulanlar klasörde kalır.
 
 `CELL NEW` hücreyi oluşturduktan sonra (NET açıksa) bir kez `pacman -Syu`
-çalıştırır: imajda paket veritabanı yoktur.
+çalıştırır (imajda paket veritabanı yoktur) ve `clean` anlık görüntüsünü alır:
+`CELL <hücre> RESET clean` ile her zaman ilk temiz hale dönülür.
+`BLACKARCH` bitince `blackarch` anlık görüntüsü alınır.
 
 Paylaşım klasörü `~/Cells`, `~/CELL` değil: zsh'in AUTO_CD özelliği `CELL`
 yazınca komut yerine aynı adlı klasöre giriyordu.
 
-## Sınırlar (0.1)
+## Güvenlik notları
+
+- SNAP / RESET / SPLIT / FEED / EJECT hücre **uyurken** çalışır: uyanık bir hücre
+  aynı anda bir sembolik bağlantıyı değiştirip THORNS'taki bir dosyaya yönlendiremesin.
+- EJECT, hücrenin dışına işaret eden yolları reddeder; içerideki bağlantıları
+  bağlantı olarak kopyalar (takip etmez). FEED var olan bir dosyanın üstüne yazmaz.
+- BLACKARCH, `strap.sh`'ın SHA1 özetini gösterir; blackarch.org ile karşılaştırıp
+  onaylamadan hiçbir şey kurulmaz.
+
+## Sınırlar
 
 - WALL hücresine ikinci kabuk açılamaz (microVM'e `exec` yok); uyanıkken `RUN` de yok.
 - BARE THORNS çekirdeğini paylaşır: çekirdek açığına karşı korumaz. Şüpheli dosya → VM.
 - Ham paket (nmap `-sS`, scapy), Wi-Fi monitör modu hücrede çalışmaz → THORNS / VM.
 - Taban imaj şimdilik `docker.io/library/archlinux:latest` (imza/digest doğrulaması sonraki sürümde).
+- USB aygıt dosyası (`/dev/bus/usb/..`) kullanıcıya yazılabilir değilse aygıt hücrede salt okunur görünür.

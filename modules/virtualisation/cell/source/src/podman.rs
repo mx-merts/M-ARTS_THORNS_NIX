@@ -17,6 +17,9 @@ pub struct Host {
     pub wayland: Option<PathBuf>,
     pub dri: bool,
     pub share: PathBuf,
+    pub cameras: Vec<PathBuf>,
+    /// USB kanali acikken bu oturum icin secilen aygit (yoksa verilmez).
+    pub usb: Option<PathBuf>,
 }
 
 impl Host {
@@ -27,7 +30,13 @@ impl Host {
             _ => None,
         }
         .filter(|p| p.exists());
-        Ok(Host { wayland, dri: Path::new("/dev/dri").exists(), share: cell.share()? })
+        Ok(Host {
+            wayland,
+            dri: Path::new("/dev/dri").exists(),
+            share: cell.share()?,
+            cameras: crate::devices::cameras(),
+            usb: None,
+        })
     }
 }
 
@@ -103,6 +112,19 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
             Channel::Shr => {
                 push(&["-v", &format!("{}:/mnt/share", host.share.to_string_lossy())]);
             }
+            Channel::Cam => {
+                if host.cameras.is_empty() {
+                    return Err("CAM: no camera (/dev/video*) on this machine".into());
+                }
+                for c in &host.cameras {
+                    push(&["--device", &c.to_string_lossy()]);
+                }
+            }
+            Channel::Usb => {
+                if let Some(d) = &host.usb {
+                    push(&["--device", &d.to_string_lossy()]);
+                }
+            }
             _ => unreachable!("checked by available()"),
         }
     }
@@ -150,6 +172,17 @@ pub fn exec(args: Vec<String>) -> String {
 pub fn run_wait(args: Vec<String>) -> Result<i32, String> {
     let st = podman().args(args).status().map_err(|e| format!("podman: {e}"))?;
     Ok(st.code().unwrap_or(1))
+}
+
+/// "podman unshare <komut..>": hucre dosyalarina (alt-kimliklere ait)
+/// dokunan islemler icin.
+pub fn unshare(args: &[&str]) -> Result<(), String> {
+    let st = podman().arg("unshare").args(args).status().map_err(|e| format!("podman unshare: {e}"))?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("podman unshare {} failed", args.first().unwrap_or(&"")))
+    }
 }
 
 pub fn stop(container: &str) -> Result<(), String> {
@@ -212,7 +245,13 @@ mod tests {
     use super::*;
 
     fn host() -> Host {
-        Host { wayland: Some(PathBuf::from("/run/user/1000/wayland-0")), dri: true, share: PathBuf::from("/h/CELL/t") }
+        Host {
+            wayland: Some(PathBuf::from("/run/user/1000/wayland-0")),
+            dri: true,
+            share: PathBuf::from("/h/CELL/t"),
+            cameras: vec![PathBuf::from("/dev/video0"), PathBuf::from("/dev/video1")],
+            usb: Some(PathBuf::from("/dev/bus/usb/001/007")),
+        }
     }
 
     fn args(cfg: &Config) -> Vec<String> {
@@ -253,6 +292,15 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--device", "/dev/dri"]));
         assert!(a.contains(&"/h/CELL/t:/mnt/share".to_string()));
         assert!(a.contains(&"--network=none".to_string()));
+    }
+
+    #[test]
+    fn bare_cam_usb() {
+        let mut c = Config::new("t", Membrane::Bare);
+        c.set_channels(&[Channel::Cam, Channel::Usb]);
+        let a = args(&c);
+        assert!(a.windows(2).any(|w| w == ["--device", "/dev/video1"]));
+        assert!(a.windows(2).any(|w| w == ["--device", "/dev/bus/usb/001/007"]));
     }
 
     #[test]

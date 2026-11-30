@@ -93,7 +93,7 @@ impl Channel {
             Channel::Gpu => "hardware acceleration (/dev/dri)",
             Channel::Shr => "shared folder (~/Cells/<cell> <-> /mnt/share)",
             Channel::Bus => "notifications + file picker (filtered D-Bus)",
-            Channel::Usb => "a single USB device",
+            Channel::Usb => "a single USB device (asked at wake)",
         }
     }
     /// Riskli kanallar menude isaretlenir.
@@ -108,6 +108,7 @@ impl Channel {
         match (self, m) {
             (Channel::Net, _) | (Channel::Shr, _) => Ok(()),
             (Channel::Win, Membrane::Bare) | (Channel::Gpu, Membrane::Bare) => Ok(()),
+            (Channel::Cam, Membrane::Bare) | (Channel::Usb, Membrane::Bare) => Ok(()),
             (Channel::Win, Membrane::Wall) | (Channel::Gpu, Membrane::Wall) => Err("BARE only for now"),
             (Channel::Cam, Membrane::Wall) | (Channel::Usb, Membrane::Wall) => Err("BARE only"),
             _ => Err("not in 0.1 yet"),
@@ -132,9 +133,10 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') || name.starts_with('_') {
         return Err("name cannot start with '-'".into());
     }
-    const RESERVED: [&str; 14] = [
+    const RESERVED: [&str; 22] = [
         "new", "wake", "sleep", "run", "open", "seal", "lyse", "rm", "help", "export", "snap",
-        "reset", "split", "clone",
+        "reset", "split", "clone", "feed", "eject", "push", "pull", "limit", "blackarch", "version",
+        "all",
     ];
     if RESERVED.contains(&name) {
         return Err(format!("'{name}' is a command name"));
@@ -283,6 +285,8 @@ mod tests {
         assert!(Channel::Win.available(Membrane::Wall).is_err());
         assert!(Channel::Net.available(Membrane::Wall).is_ok());
         assert!(Channel::Aud.available(Membrane::Bare).is_err());
+        assert!(Channel::Usb.available(Membrane::Bare).is_ok());
+        assert!(Channel::Cam.available(Membrane::Wall).is_err());
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //   BARE zar: crun, THORNS cekirdegini paylasir.
 //   WALL zar: krun, KVM microVM, kendi cekirdegi.
 
+mod devices;
 mod model;
+mod ops;
 mod podman;
 mod store;
 mod ui;
@@ -42,6 +44,10 @@ fn run() -> Result<i32, String> {
         "WAKE" => wake(pick(args.get(1), "wake")?),
         "SLEEP" => sleep(pick(args.get(1), "put to sleep")?),
         "LYSE" | "RM" => lyse(pick(args.get(1), "destroy")?),
+        "SPLIT" | "CLONE" => match (args.get(1), args.get(2)) {
+            (Some(a), Some(b)) => ops::split(&resolve(a)?, b).map(|_| 0),
+            _ => Err("usage: CELL SPLIT <cell> <new-name>".into()),
+        },
         _ => {
             let cell = resolve(first)?;
             match args.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
@@ -51,6 +57,27 @@ fn run() -> Result<i32, String> {
                 Some("SEAL") => set_channels(cell, &args[2..], false),
                 Some("SLEEP") => sleep(Some(cell)),
                 Some("LYSE") | Some("RM") => lyse(Some(cell)),
+                Some("SNAP") => match args.get(2) {
+                    Some(n) => ops::snap_take(&cell, n).map(|_| 0),
+                    None => ops::snap_list(&cell).map(|_| 0),
+                },
+                Some("RESET") => {
+                    let wipe = args[2..].iter().any(|a| a == "--wipe-home");
+                    let name = args[2..].iter().find(|a| !a.starts_with("--"));
+                    match name {
+                        Some(n) => ops::reset(&cell, n, wipe).map(|_| 0),
+                        None => Err(format!("usage: CELL {} RESET <snapshot> [--wipe-home]", cell.cfg.name)),
+                    }
+                }
+                Some("SPLIT") | Some("CLONE") => match args.get(2) {
+                    Some(b) => ops::split(&cell, b).map(|_| 0),
+                    None => Err(format!("usage: CELL {} SPLIT <new-name>", cell.cfg.name)),
+                },
+                Some("FEED") | Some("PUSH") => ops::feed(&cell, &args[2..]).map(|_| 0),
+                Some("EJECT") | Some("PULL") => ops::eject(&cell, &args[2..]).map(|_| 0),
+                Some("EXPORT") => ops::export(&cell, &args[2..]).map(|_| 0),
+                Some("LIMIT") => ops::limit(cell, &args[2..]).map(|_| 0),
+                Some("BLACKARCH") => ops::blackarch(&cell).map(|_| 0),
                 Some(v) => Err(format!("unknown command '{v}' (CELL HELP)")),
             }
         }
@@ -67,11 +94,20 @@ fn help() {
   CELL SLEEP [no|name]          put to sleep
   CELL <cell> RUN <cmd..>       run one command
   CELL <cell> OPEN|SEAL <CH..>  open / seal channels (next wake)
+  CELL <cell> SNAP [name]       take a system snapshot / list snapshots
+  CELL <cell> RESET <snap> [--wipe-home]   back to a snapshot (home kept)
+  CELL <cell> FEED <file..>     copy files into the cell (/root)   (alias PUSH)
+  CELL <cell> EJECT <path..>    copy files out to ~/Cells/<cell>    (alias PULL)
+  CELL <cell> EXPORT [app] [--remove]      add an app to the menu / list
+  CELL <cell> LIMIT <cpus> <ram_mib>       resources (0 = no limit on BARE)
+  CELL <cell> BLACKARCH         add the BlackArch repository (asks to verify)
+  CELL SPLIT <cell> <new>       clone a cell                        (alias CLONE)
   CELL LYSE [no|name]           destroy a cell (asks first)
   CELL HELP
 
   Membranes: BARE (crun, shares the THORNS kernel)  WALL (krun microVM, own kernel)
-  Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (0.1: NET WIN GPU SHR)
+  Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (0.2: NET WIN GPU SHR CAM USB)
+  SNAP/RESET/SPLIT/FEED/EJECT need the cell asleep.
   Cells live in ~/.local/share/cell/<name>; SHR folder is ~/Cells/<name>.",
         bold("CELL")
     );
@@ -224,7 +260,10 @@ fn new(args: &[String]) -> Result<i32, String> {
                     return Err("WALL needs at least 512 MiB".into());
                 }
             } else {
-                println!("{} Resources: {}", dim("[4/4]"), dim("BARE uses the host's CPUs and RAM (limits: 0.2)"));
+                let cpu = ui::ask(&format!("{} CPU (0 = all)", dim("[4/4]")), "0")?;
+                let ram = ui::ask("      RAM MiB (0 = no limit)", "0")?;
+                cfg.cpus = cpu.parse().map_err(|_| format!("bad CPU count '{cpu}'"))?;
+                cfg.ram_mib = ram.parse().map_err(|_| format!("bad RAM '{ram}'"))?;
             }
             println!(
                 "\n  {} | {} | {} | {}",
@@ -254,10 +293,14 @@ fn new(args: &[String]) -> Result<i32, String> {
         println!("  first update (pacman -Syu) ...");
         let cmd = ["pacman", "-Syu", "--noconfirm"].iter().map(|s| s.to_string()).collect();
         let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        let ok = launch_args(&cell, &podman::Mode::Cmd(cmd), tty).and_then(podman::run_wait).map(|c| c == 0);
+        let ok = ops::launch_args(&cell, &podman::Mode::Cmd(cmd), tty).and_then(podman::run_wait).map(|c| c == 0);
         if !matches!(ok, Ok(true)) {
             println!("  {}", yellow(&format!("first update failed; later: CELL {name} RUN pacman -Syu")));
         }
+    }
+    // Ilk temiz hal: CELL <ad> RESET clean ile her zaman buraya donulur.
+    if let Err(e) = ops::snap_take(&cell, "clean") {
+        println!("  {}", yellow(&format!("snapshot 'clean' failed: {e}")));
     }
     println!("{} {} created ({}) · {}", green("CELL:"), bold(&name), cell.cfg.membrane, bold(&format!("CELL WAKE {name}")));
     Ok(0)
@@ -299,7 +342,7 @@ fn wake(cell: Option<Cell>) -> Result<i32, String> {
         }
     }
 
-    let args = launch_args(&cell, &podman::Mode::Shell, true)?;
+    let args = ops::launch_args(&cell, &podman::Mode::Shell, true)?;
     println!(
         "{} {} awake ({}, {}) · open: {}",
         green("CELL:"),
@@ -309,18 +352,6 @@ fn wake(cell: Option<Cell>) -> Result<i32, String> {
         cell.cfg.channel_list()
     );
     Err(podman::exec(args))
-}
-
-fn launch_args(cell: &Cell, mode: &podman::Mode, tty: bool) -> Result<Vec<String>, String> {
-    let host = podman::Host::detect(cell)?;
-    if cell.cfg.has(Channel::Shr) {
-        std::fs::create_dir_all(&host.share).map_err(|e| format!("mkdir {}: {e}", host.share.display()))?;
-    }
-    std::fs::create_dir_all(cell.home()).map_err(|e| format!("mkdir {}: {e}", cell.home().display()))?;
-    if !cell.root().is_dir() {
-        return Err(format!("{} has no root filesystem ({})", cell.cfg.name, cell.root().display()));
-    }
-    podman::run_args(&cell.cfg, &cell.root(), &cell.home(), &host, mode, tty)
 }
 
 fn sleep(cell: Option<Cell>) -> Result<i32, String> {
@@ -347,7 +378,7 @@ fn run_cmd(cell: Cell, cmd: &[String]) -> Result<i32, String> {
         a.extend(cmd.iter().cloned());
         return podman::run_wait(a);
     }
-    let args = launch_args(&cell, &podman::Mode::Cmd(cmd.to_vec()), tty)?;
+    let args = ops::launch_args(&cell, &podman::Mode::Cmd(cmd.to_vec()), tty)?;
     podman::run_wait(args)
 }
 
@@ -388,6 +419,7 @@ fn lyse(cell: Option<Cell>) -> Result<i32, String> {
         podman::stop(&cell.container())?;
     }
     podman::remove_dir(&cell.dir)?;
+    ops::export_remove_all(&name);
     println!("{} {} lysed", red("CELL:"), bold(&name));
     if let Ok(share) = cell.share() {
         if share.exists() {
