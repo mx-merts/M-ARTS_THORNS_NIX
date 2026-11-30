@@ -1,4 +1,4 @@
-# CELL 0.1.0
+# CELL 0.1.1
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -31,7 +31,7 @@ Menüler: ↑↓ (ya da j/k), rakam = o satıra atla, Space = işaretle, Enter, 
 | `NET` internet (SKIN kuralları geçerli) | ✅ | ✅ | ✅ (DNS TCP'ye zorlanır) |
 | `WIN` Wayland pencere + pano | ✅ | ✅ | — |
 | `GPU` `/dev/dri` | ✅ | ✅ | — |
-| `SHR` `~/CELL/<hücre>` ↔ `/mnt/share` | ✅ | ✅ | ✅ |
+| `SHR` `~/Cells/<hücre>` ↔ `/mnt/share` | ✅ | ✅ | ✅ |
 | `AUD` `MIC` `CAM` `BUS` `USB` | sonraki sürüm | | |
 
 X11 kanalı yok (bilinçli). Java GUI'ler (Burp, ZAP, Ghidra) ve ham paket /
@@ -43,12 +43,18 @@ Wi-Fi araçları THORNS'ta (nixpkgs) çalıştırılır.
 ~/.local/share/cell/<ad>/cell.conf   ayarlar (elle düzenlenebilir)
 ~/.local/share/cell/<ad>/root/       hücrenin dosya sistemi (kalıcı)
 ~/.local/share/cell/<ad>/home/       hücrenin ev klasörü (/root)
-~/CELL/<ad>/                         SHR açıkken paylaşım klasörü
+~/Cells/<ad>/                        SHR açıkken paylaşım klasörü
 ```
 
 Her `WAKE` / `RUN`, hücrenin klasöründen (`podman run --rootfs`) o anki
 kanallarla taze bir konteyner başlatır: kanal değiştirmek anında olur, `pacman`
 ile kurulanlar klasörde kalır.
+
+`CELL NEW` hücreyi oluşturduktan sonra (NET açıksa) bir kez `pacman -Syu`
+çalıştırır: imajda paket veritabanı yoktur.
+
+Paylaşım klasörü `~/Cells`, `~/CELL` değil: zsh'in AUTO_CD özelliği `CELL`
+yazınca komut yerine aynı adlı klasöre giriyordu.
 
 ## Sınırlar (0.1)
 

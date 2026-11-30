@@ -91,7 +91,7 @@ impl Channel {
             Channel::Mic => "microphone",
             Channel::Cam => "camera",
             Channel::Gpu => "hardware acceleration (/dev/dri)",
-            Channel::Shr => "shared folder (~/CELL/<cell> <-> /mnt/share)",
+            Channel::Shr => "shared folder (~/Cells/<cell> <-> /mnt/share)",
             Channel::Bus => "notifications + file picker (filtered D-Bus)",
             Channel::Usb => "a single USB device",
         }

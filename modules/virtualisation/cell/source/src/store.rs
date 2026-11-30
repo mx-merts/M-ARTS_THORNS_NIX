@@ -2,7 +2,8 @@
 //   ~/.local/share/cell/<ad>/cell.conf   ayarlar
 //   ~/.local/share/cell/<ad>/root/       hucrenin dosya sistemi (kalici)
 //   ~/.local/share/cell/<ad>/home/       hucrenin ev klasoru (/root olarak baglanir)
-//   ~/CELL/<ad>/                         SHR kanali acikken paylasim klasoru
+//   ~/Cells/<ad>/                        SHR kanali acikken paylasim klasoru
+//     (~/CELL degil: zsh AUTO_CD, "CELL" yazinca komut yerine o klasore giriyordu)
 
 use crate::model::Config;
 use std::fs;
@@ -32,7 +33,7 @@ impl Cell {
         self.dir.join("home")
     }
     pub fn share(&self) -> Result<PathBuf, String> {
-        Ok(home()?.join("CELL").join(&self.cfg.name))
+        Ok(home()?.join("Cells").join(&self.cfg.name))
     }
     pub fn container(&self) -> String {
         container_name(&self.cfg.name)

@@ -72,7 +72,7 @@ fn help() {
 
   Membranes: BARE (crun, shares the THORNS kernel)  WALL (krun microVM, own kernel)
   Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (0.1: NET WIN GPU SHR)
-  Cells live in ~/.local/share/cell/<name>; SHR folder is ~/CELL/<name>.",
+  Cells live in ~/.local/share/cell/<name>; SHR folder is ~/Cells/<name>.",
         bold("CELL")
     );
 }
@@ -248,6 +248,17 @@ fn new(args: &[String]) -> Result<i32, String> {
         return Err(e);
     }
     cell.save()?;
+    // Imajda paket veritabani yok: ilk guncelleme (ag aciksa). Basarisiz olsa
+    // da hucre kalir; elle: CELL <ad> RUN pacman -Syu
+    if cell.cfg.has(Channel::Net) {
+        println!("  first update (pacman -Syu) ...");
+        let cmd = ["pacman", "-Syu", "--noconfirm"].iter().map(|s| s.to_string()).collect();
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let ok = launch_args(&cell, &podman::Mode::Cmd(cmd), tty).and_then(podman::run_wait).map(|c| c == 0);
+        if !matches!(ok, Ok(true)) {
+            println!("  {}", yellow(&format!("first update failed; later: CELL {name} RUN pacman -Syu")));
+        }
+    }
     println!("{} {} created ({}) · {}", green("CELL:"), bold(&name), cell.cfg.membrane, bold(&format!("CELL WAKE {name}")));
     Ok(0)
 }

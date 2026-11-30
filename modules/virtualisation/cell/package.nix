@@ -7,7 +7,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "cell";
-  version = "0.1.0";
+  version = "0.1.1";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
@@ -23,7 +23,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "CELL-0.1.0: isolated cells for THORNS (rootless podman, BARE/WALL membranes, channels)";
+    description = "CELL-0.1.1: isolated cells for THORNS (rootless podman, BARE/WALL membranes, channels)";
     homepage = "https://github.com/mx-merts/M-ARTS_THORNS_NIX";
     license = licenses.cc-by-nc-sa-40;
     mainProgram = "CELL";
