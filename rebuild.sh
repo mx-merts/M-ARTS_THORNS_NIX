@@ -320,12 +320,77 @@ flake_update() {
   [ "$ok" = 1 ]
 }
 
+# Third-party inputs = every input except nixpkgs. They run code as root or
+# in the kernel: serpantinum and nix-flatpak are NixOS modules, Ski ships a
+# prebuilt release binary, excalibur-wmi is a kernel module. A plain update
+# would pull whatever their authors pushed last, unreviewed. So their changes
+# are listed (old -> new commit, commit date, compare link) and need a second
+# "y"; Enter keeps their old versions and updates only nixpkgs (reviewed
+# upstream, passes Hydra before nixos-unstable moves). New inputs added later
+# are reviewed automatically (the list is read from flake.lock).
+# One line per changed third-party input: name, owner/repo, old, new, date.
+third_party_changes() {
+  OLD_LOCK="$1" nix eval --raw --impure --expr '
+    let
+      nodes = f: (builtins.fromJSON (builtins.readFile f)).nodes;
+      o = nodes (builtins.getEnv "OLD_LOCK");
+      n = nodes "/etc/nixos/flake.lock";
+      lk = s: k: (s.${k} or { }).locked or null;
+      changed = builtins.filter
+        (k: k != "root" && k != "nixpkgs" && lk o k != lk n k)
+        (builtins.attrNames n);
+      line = k:
+        let a = lk o k; b = lk n k; in
+        builtins.concatStringsSep "\t" [
+          k
+          "${b.owner or "?"}/${b.repo or "?"}"
+          (if a == null then "-" else a.rev or "-")
+          (b.rev or "-")
+          (toString (b.lastModified or 0))
+        ];
+    in builtins.concatStringsSep "\n" (map line changed)' 2>/dev/null
+}
+
+# 0 = accept (or nothing third-party changed), 1 = keep the old versions.
+review_third_party() {
+  local changes name repo old new lm age flag
+  changes="$(third_party_changes "$1")"
+  [ -n "$changes" ] || return 0
+  echo ""
+  echo "--- third-party inputs changed (their code runs as root / in the kernel) ---"
+  while IFS=$'\t' read -r name repo old new lm; do
+    age=$(( ($(date +%s) - lm) / 86400 ))
+    flag=""
+    [ "$age" -lt 14 ] && flag="  <-- only ${age} day(s) old"
+    printf "  %-22s %s  %s -> %s  (%s)%s\n" "$name" "$repo" "${old:0:7}" \
+      "${new:0:7}" "$(date -d "@$lm" +%F)" "$flag"
+    [ "$old" != "-" ] && echo "      https://github.com/$repo/compare/$old...$new"
+  done <<< "$changes"
+  echo "Open the links to see what changed. Enter = keep the OLD versions of"
+  echo "these inputs (nixpkgs is still updated)."
+  ask "Accept these third-party updates?"
+}
+
+nixpkgs_only_update() {
+  local log
+  log="$(mktemp)"
+  if nix flake update --flake /etc/nixos nixpkgs >"$log" 2>&1; then
+    grep -v "^warning: Git tree" "$log"
+    rm -f "$log"
+    return 0
+  fi
+  echo ">>> nixpkgs update FAILED ($(grep -o "HTTP error [0-9]*" "$log" | head -n1))."
+  rm -f "$log"
+  return 1
+}
+
 # Runs inside the rebuild lock.
 # Enter = skip: the rebuild uses exactly the versions already in flake.lock.
 echo ""
 echo "=============== 2/6 UPDATE (optional) ==============="
 echo "y     : update ALL flake inputs (nixpkgs, nix-flatpak, serpantinum,"
 echo "        excalibur-wmi...) + Flatpak apps, then build with the new versions."
+echo "        Third-party inputs (all but nixpkgs) are listed and need a 2nd y."
 echo "Enter : skip, build with the current versions (nothing is downloaded)."
 if ask "Update packages before building?"; then
   # Optional: downloads over WARP are slow (new connections stall for seconds;
@@ -354,13 +419,22 @@ if ask "Update packages before building?"; then
   echo ""
   echo "--- nix flake update ---"
   if flake_update; then
+    TP_NOTE=""
+    if ! cmp -s "$LOCK_BACKUP" /etc/nixos/flake.lock \
+      && ! review_third_party "$LOCK_BACKUP"; then
+      cp -f "$LOCK_BACKUP" /etc/nixos/flake.lock
+      TP_NOTE=", third-party: KEPT old (not accepted)"
+      echo ""
+      echo "--- nix flake update nixpkgs (third-party inputs stay as they were) ---"
+      nixpkgs_only_update || TP_NOTE="${TP_NOTE}, nixpkgs: FAILED"
+    fi
     git -C /etc/nixos add flake.lock
     if cmp -s "$LOCK_BACKUP" /etc/nixos/flake.lock; then
-      UPDATE_RESULT="flake: already up to date"
+      UPDATE_RESULT="flake: already up to date${TP_NOTE}"
       rm -f "$LOCK_BACKUP"
       LOCK_BACKUP=""
     else
-      UPDATE_RESULT="flake: updated"
+      UPDATE_RESULT="flake: updated${TP_NOTE}"
     fi
     [ -n "$SKIPPED" ] && UPDATE_RESULT="${UPDATE_RESULT} (skipped:${SKIPPED})"
   else
