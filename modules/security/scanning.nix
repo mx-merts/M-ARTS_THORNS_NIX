@@ -53,10 +53,19 @@ in
     # clamav kullanicisi olarak calisir. clamd yeni imzalari SelfCheck ile
     # (varsayilan 10 dk) kendiliginden yukler, yeniden baslatma gerekmez.
     # Sanesecurity: varsayilan olarak acik (zararli/phishing/dolandiricilik).
-    # URLhaus (abuse.ch, aktif dagitilan zararlilar): ucretsiz bir Auth-Key
-    # gerektirir; anahtar alininca ayri bir adimda acilacak.
+    # URLhaus (abuse.ch, aktif dagitilan zararlilar): ucretsiz Auth-Key ister.
+    # Anahtar /var/lib/secrets/urlhaus.key dosyasinda (root, 0600): repoda ve
+    # Nix store'da DEGIL. nixpkgs onu LoadCredential ile servise verir ve
+    # sadece calisma anindaki kopyaya yazar. Dosya yoksa fangfrisch baslamaz
+    # (Sanesecurity de durur): anahtari degistirirken dosyayi silme, uzerine yaz.
     fangfrisch.enable = true;
+    fangfrisch.urlhaus.authKeyFile = "/var/lib/secrets/urlhaus.key";
+    # URLhaus listesi fangfrisch'in varsayilan 10 MB sinirini asabiliyor.
+    # Yavas baglanti: liste 6 saatte bir indirilir (her saat degil).
+    fangfrisch.settings.urlhaus = { max_size = "25MB"; interval = "6h"; };
   };
+
+  systemd.tmpfiles.rules = [ "d /var/lib/secrets 0700 root root -" ];
 
   # Acilis: nixpkgs'in modulu clamd'yi imza guncellemesinin (freshclam) BITMESINE
   # siraliyor; freshclam acilista internetten indirme yapiyor (29 Kasim 2026

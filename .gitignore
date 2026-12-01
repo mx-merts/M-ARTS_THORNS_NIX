@@ -3,3 +3,16 @@ result
 result-*
 *.swp
 *~
+
+# Rust derleme ciktilari (cargo test / clippy ile olusur; paket Nix'te derlenir)
+target/
+
+# Sirlar ASLA repoya girmesin: rebuild.sh "git add -A" yapar, buraya yanlislikla
+# konan bir anahtar dosyasi push ile GitHub'a giderdi. Sirlarin yeri:
+# /var/lib/secrets (root, 0700), bkz. modules/security/scanning.nix.
+secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+.env
