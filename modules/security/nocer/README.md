@@ -1,4 +1,4 @@
-# NOCER-0.0.2 — NixOS Runtime Certificate Manager
+# NOCER-0.0.3 — NixOS Runtime Certificate Manager
 
 > **NO**S + **CER**tificate. Okul/kurumsal ağ sertifikalarını (MEB gibi) terminal üzerinden anlık aç/kapa yapmak için yazılmış hafif bir Rust aracıdır.
 
@@ -8,7 +8,7 @@ NixOS'ta sistem CA deposu **read-only**'dir (`/etc/ssl/certs/ca-certificates.crt
 
 ## Ne yapar?
 
-- İndirdiğin `.crt` / `.pem` / `.cer` / `.der` dosyasını **otomatik algılar ve gerekirse PEM'e çevirir**
+- İndirdiğin `.crt` / `.pem` / `.cer` / `.der` dosyasını **otomatik algılar ve `openssl x509` ile yeniden yazar** (0.0.3): depoya sadece sertifikanın kendisi girer. Tek dosyada birden fazla sertifika (bir isimle iki CA'ya güvenme), sembolik bağlantı ve geçersiz dosya reddedilir; CA olmayan (`CA:TRUE` yok) sertifika eklenir ama bu belirtilir
 - Sertifikayı **runtime'da açar/kapatır** (rebuild yok, boot yok)
 - Listeleme (`nocer list`) herkese açık; ekleme/açma/kapama/silme `sudo nocer` ister (state yalnızca root'a yazılabilir)
 
@@ -35,7 +35,7 @@ Firefox, politikayla eklenen sertifikayı profilinin kendi deposuna **kalıcı o
 ```bash
 nocer                         # TUI (okuma); değişiklik için: sudo nocer
 nocer list                    # sertifikaları listele
-nocer --version               # NOCER-0.0.2
+nocer --version               # NOCER-0.0.3
 
 sudo nocer add ~/Downloads/MEB_SERTIFIKASI.cer
 sudo nocer enable MEB_SERTIFIKASI.cer

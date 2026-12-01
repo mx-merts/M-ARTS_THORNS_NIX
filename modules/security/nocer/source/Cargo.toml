@@ -1,6 +1,6 @@
 [package]
 name = "nocer"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "NixOS runtime certificate manager"
 license = "MIT"

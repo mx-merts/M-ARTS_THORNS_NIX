@@ -483,17 +483,36 @@ fn name_from_path(p: &Path) -> String {
         .unwrap_or_else(|| "cert.crt".to_string())
 }
 
-/// Dosya PEM formatında mı? (ASCII + BEGIN CERTIFICATE marker)
-fn is_pem(path: &Path) -> io::Result<bool> {
-    let data = fs::read(path)?;
-    let head = &data[..data.len().min(1024)];
-    Ok(head.windows(27).any(|w| w == b"-----BEGIN CERTIFICATE-----"))
+const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+/// Kac PEM sertifika blogu var? (0 = PEM degil, DER olabilir)
+fn count_pem_certs(data: &[u8]) -> usize {
+    data.windows(PEM_BEGIN.len()).filter(|w| *w == PEM_BEGIN).count()
 }
 
-/// DER formatındaki sertifikayı PEM'e çevirir.
-fn convert_der_to_pem(src: &Path, dest: &Path) -> io::Result<()> {
+/// Kaynak dosyayi TEK, temiz bir PEM sertifikaya cevirip `dest`e yazar.
+/// Dosya eskiden oldugu gibi kopyalaniyordu: tek isimle eklenen bir "PEM"
+/// icinde ikinci bir CA da gelebiliyor (liste bir tane gosterirken ikisine
+/// birden guvenilirdi), sertifikanin yanina eklenmis ozel anahtar ya da
+/// baska metin depoya giriyordu, sembolik baglanti da izleniyordu (sudo
+/// altinda). Simdi: sembolik baglanti ve birden fazla sertifika reddedilir,
+/// cikti `openssl x509`in yeniden yazdigi sertifikanin kendisidir.
+fn normalize_cert(src: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "symbolic link: give the certificate file itself"));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let n = count_pem_certs(&fs::read(src)?);
+    if n > 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+            "the file holds {n} certificates: add them one by one (one file each)")));
+    }
     let status = Command::new("openssl")
-        .args(["x509", "-inform", "DER", "-in"])
+        .args(["x509", "-inform", if n == 1 { "PEM" } else { "DER" }, "-in"])
         .arg(src)
         .args(["-outform", "PEM", "-out"])
         .arg(dest)
@@ -501,17 +520,31 @@ fn convert_der_to_pem(src: &Path, dest: &Path) -> io::Result<()> {
         .stderr(Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "openssl could not convert DER file to PEM",
-        ));
+        let _ = fs::remove_file(dest);
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "not a valid certificate (openssl could not read it as PEM or DER)"));
     }
     Ok(())
 }
 
+/// Sertifika bir CA mi (basicConstraints CA:TRUE)? Degilse sadece kendine
+/// guvendirir; yine de eklenir ama kullaniciya soylenir.
+fn is_ca(pem: &Path) -> bool {
+    Command::new("openssl")
+        .args(["x509", "-noout", "-ext", "basicConstraints", "-in"])
+        .arg(pem)
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("CA:TRUE"))
+        .unwrap_or(false)
+}
+
+const NOT_CA_NOTE: &str = " (note: not a CA certificate, CA:TRUE missing)";
+
 // ───────────────────────── İşlemler ─────────────────────────
 
-fn add_cert(source: &Path) -> io::Result<()> {
+/// Ok(true) = CA sertifikasi, Ok(false) = CA degil (yine de eklendi).
+fn add_cert(source: &Path) -> io::Result<bool> {
     if !source.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound,
             format!("file not found: {}", source.display())));
@@ -527,13 +560,8 @@ fn add_cert(source: &Path) -> io::Result<()> {
     }
 
     let dest = certs_dir().join(&filename);
-    if is_pem(source)? {
-        // Zaten PEM — olduğu gibi kopyala
-        fs::copy(source, &dest)?;
-    } else {
-        // DER/binary — PEM'e çevirerek kaydet
-        convert_der_to_pem(source, &dest)?;
-    }
+    normalize_cert(source, &dest)?;
+    let ca = is_ca(&dest);
     // Sertifikalar gizli degil: kullanici kimligiyle calisan certutil ve
     // Firefox okuyabilsin (indirilen dosya 0600 olabilir).
     {
@@ -551,7 +579,7 @@ fn add_cert(source: &Path) -> io::Result<()> {
     });
     idx.save()?;
 
-    Ok(())
+    Ok(ca)
 }
 
 /// Acar/kapatir; NSS depolarinda yapilanlarin ozetini dondurur.
@@ -741,7 +769,8 @@ fn tui_loop<B: Backend + io::Write>(terminal: &mut Terminal<B>) -> io::Result<()
                             Ok(Some(path)) => {
                                 let r = add_cert(&path);
                                 app.status = match r {
-                                    Ok(_) => format!("added '{}'", name_from_path(&path)),
+                                    Ok(ca) => format!("added '{}'{}", name_from_path(&path),
+                                        if ca { "" } else { NOT_CA_NOTE }),
                                     Err(e) => format!("error: {e}"),
                                 };
                             }
@@ -919,8 +948,8 @@ fn main() -> io::Result<()> {
 
     let result = match cli.command {
         Some(Commands::Add { path }) => {
-            add_cert(&path).map(|_| {
-                println!("✔ added '{}'", name_from_path(&path));
+            add_cert(&path).map(|ca| {
+                println!("✔ added '{}'{}", name_from_path(&path), if ca { "" } else { NOT_CA_NOTE });
             })
         }
         Some(Commands::List) => list_certs(),
@@ -941,4 +970,18 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_pem_blocks() {
+        let one = b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n";
+        let two = [&one[..], &one[..]].concat();
+        assert_eq!(count_pem_certs(one), 1);
+        assert_eq!(count_pem_certs(&two), 2);
+        assert_eq!(count_pem_certs(&[0x30, 0x82, 0x01, 0x0a]), 0);
+    }
 }
