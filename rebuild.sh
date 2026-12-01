@@ -5,8 +5,9 @@
 # Rules:
 #   - Update (optional, Enter = skip): "nix flake update" (all inputs) +
 #     "flatpak update". flake.lock is backed up first and RESTORED if the
-#     update is not installed (dry fails, rebuild fails, user aborts, Ctrl+C),
-#     so a broken update never stays behind in the repo or reaches GitHub.
+#     update is not installed (dry fails, rebuild fails, user aborts, Ctrl+C,
+#     the terminal window is closed), so a broken update never stays behind
+#     in the repo or reaches GitHub.
 #   - New files are staged automatically (avoids the flake "does not exist" trap)
 #   - Full output of every stage is shown in the terminal
 #   - If dry fails: no switch, no push
@@ -106,8 +107,32 @@ ask() {
   esac
 }
 
-# Ctrl+C / kill: still print the summary (which also reverts a pending update).
-trap 'echo ""; echo ">>> Interrupted."; summary; exit 130' INT TERM
+# Ctrl+C / kill / closed terminal: still run the summary, which reverts a
+# pending update and brings WARP + the kill switch back.
+# HUP (1 Dec 2026): closing the terminal window sends SIGHUP. It was not
+# trapped, so the script died on the spot: flake.lock stayed updated and a
+# paused WARP + kill switch stayed OFF until the next boot ("SKIN SEVER TUN
+# KS" has no timer; only a whole-membrane SEVER / ROT has one).
+# With the terminal gone every write to it fails, and a tool that cannot
+# print can stop before doing its job (SKIN is Rust: println! panics and
+# panic = "abort"), so the output goes to a log file first. Further
+# signals are ignored meanwhile (also by the commands the summary runs),
+# so a second Ctrl+C cannot cut the restore of WARP in half.
+REBUILD_LOG=/var/log/thorns-rebuild.log
+on_signal() {
+  trap '' INT TERM HUP
+  if [ "$1" = HUP ]; then
+    exec >>"$REBUILD_LOG" 2>&1 </dev/null
+    echo "=== $(date '+%F %T') rebuild.sh: terminal closed (SIGHUP) ==="
+  fi
+  echo ""
+  echo ">>> Interrupted ($1)."
+  summary
+  exit 130
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
 
 # Which specialisation was this machine booted into? Prints its name, or
 # nothing for the base config. Compares /run/booted-system against the
@@ -185,6 +210,32 @@ choose_target() {
   done
 }
 
+# Runs once, right after "nixos-rebuild boot" put T-N into GRUB (do_rebuild),
+# BEFORE the live activation: if that is interrupted (Ctrl+C, or the
+# terminal dying while the session restarts) the new generation is still
+# in GRUB, so flake.lock must stay (GRUB boots what was built from it), the
+# counter must be consumed (else the next rebuild reuses T-N for another
+# generation) and AIDE must take /boot as its new baseline (else the next
+# pre-check reports /boot as changed outside a rebuild).
+BOOT_INSTALLED=0
+boot_installed() {
+  [ "$BOOT_INSTALLED" = 1 ] && return 0
+  BOOT_INSTALLED=1
+  echo "$N" > "$COUNT_FILE"
+  GRUB_LABEL="T-${N}"
+  # Overwritten below once the live activation ends; stays if interrupted.
+  REBUILD_RESULT="in GRUB, live activation not finished: reboot to apply"
+  # The updated flake.lock is now what GRUB boots: keep it (it gets pushed).
+  UPDATE_KEPT=1
+  if command -v thorns-aide >/dev/null 2>&1; then
+    if thorns-aide post-rebuild; then
+      AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refreshed"
+    else
+      AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refresh FAILED"
+    fi
+  fi
+}
+
 # The real rebuild.
 #   return 0: built + GRUB installed (+ live activation done, unless GRUB only)
 #   return 1: build or GRUB install failed -> nothing changed
@@ -193,6 +244,7 @@ choose_target() {
 do_rebuild() {
   # 1) Build + set the profile + install GRUB from the BASE config.
   NIXOS_LABEL_VERSION=":-:-:T-${N}:-:-:" nixos-rebuild boot --flake /etc/nixos#portable --impure "$@" || return 1
+  boot_installed
 
   [ "$TARGET" = "@boot" ] && return 0
 
@@ -587,18 +639,9 @@ if [ "$RC" -eq 1 ]; then
   exit 1
 fi
 
-# RC 0 or 2: a new generation with label T-N is in GRUB -> consume the counter.
-echo "$N" > "$COUNT_FILE"
-GRUB_LABEL="T-${N}"
-# The updated flake.lock is now what GRUB boots: keep it (it gets pushed).
-UPDATE_KEPT=1
-if command -v thorns-aide >/dev/null 2>&1; then
-  if thorns-aide post-rebuild; then
-    AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refreshed"
-  else
-    AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refresh FAILED"
-  fi
-fi
+# RC 0 or 2: a new generation with label T-N is in GRUB. The counter,
+# flake.lock and the AIDE baseline were already handled by boot_installed
+# (called from do_rebuild right after the GRUB install).
 
 if [ "$RC" -eq 2 ]; then
   REBUILD_RESULT="PARTIAL: in GRUB, live activation FAILED"

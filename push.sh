@@ -8,11 +8,37 @@ set -e
 cd /etc/nixos
 
 # Nvim config yedegi (repo disindaki ~/.config/nvim'i dotfiles/ altina kopyalar)
-if [ -d /home/m-arts/.config/nvim ]; then
-  mkdir -p /etc/nixos/dotfiles
-  rm -rf /etc/nixos/dotfiles/nvim
-  cp -r /home/m-arts/.config/nvim /etc/nixos/dotfiles/nvim
-  rm -rf /etc/nixos/dotfiles/nvim/.git
+# GUVENLIK (1 Aralik 2026): betik root calisir, kaynak ise kullanicinin
+# klasoru. Kaynak bir sembolik baglanti olsaydi (or. ln -s /etc/nixos
+# ~/.config/nvim, ya da nvim'i repodaki dotfiles/nvim'e baglamak) cp
+# baglantinin KENDISINI kopyalar, sonraki "rm -rf .../.git" de baglantinin
+# HEDEFINDEKI .git'i silerdi (/etc/nixos/.git dahil). Simdi:
+#   - kaynak baglantiysa: yedek atlanir, gercek hedef gosterilir, eski
+#     dotfiles/nvim yerinde kalir, push devam eder
+#   - kopya once root'un /run altindaki gecici klasorune yapilir ve orada
+#     tekrar bakilir (kontrol ile cp arasinda baglantiya cevrilirse yine
+#     atlanir); .git sadece o kopyadan silinir, sonra yerine tasinir
+NVIM_SRC=/home/m-arts/.config/nvim
+NVIM_DST=/etc/nixos/dotfiles/nvim
+if [ -L "$NVIM_SRC" ]; then
+  echo "WARNING: $NVIM_SRC is a symbolic link -> $(readlink -f "$NVIM_SRC")"
+  echo "         nvim backup SKIPPED (as root it could delete the link's target)."
+  echo "         The old backup in dotfiles/nvim is kept. Push continues."
+  echo ""
+elif [ -d "$NVIM_SRC" ]; then
+  NVIM_TMP="$(mktemp -d /run/thorns-nvim.XXXXXX)"
+  trap 'rm -rf "$NVIM_TMP"' EXIT
+  cp -r "$NVIM_SRC" "$NVIM_TMP/nvim"
+  if [ -L "$NVIM_TMP/nvim" ] || [ ! -d "$NVIM_TMP/nvim" ]; then
+    echo "WARNING: $NVIM_SRC turned into a link while copying: nvim backup SKIPPED."
+    echo "         The old backup in dotfiles/nvim is kept. Push continues."
+    echo ""
+  else
+    rm -rf "$NVIM_TMP/nvim/.git"
+    mkdir -p /etc/nixos/dotfiles
+    rm -rf "$NVIM_DST"
+    mv "$NVIM_TMP/nvim" "$NVIM_DST"
+  fi
 fi
 
 MSG="${1:-"update: $(date '+%Y-%m-%d %H:%M')"}"
