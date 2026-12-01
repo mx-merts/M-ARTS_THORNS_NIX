@@ -63,6 +63,11 @@
     allowedTCPPorts = [ 53 ];
   };
 
-  # Sifresiz VM yonetimi (virt-manager her seferinde sifre sormasin).
-  users.users."m-arts".extraGroups = [ "libvirtd" ];
+  # m-arts "libvirtd" grubunda DEGIL (bilincli): NixOS'un polkit kurali bu
+  # gruba libvirt'te sifresiz TAM yetki verir. libvirt host diskini / aygitini
+  # VM'e baglayabildigi icin bu fiilen sifresiz root demek: oturumdaki herhangi
+  # bir surec (tarayici acigi, kotu bir oyun) kullanabilirdi. Grup olmadan
+  # libvirt'in kendi politikasi gecerli (auth_admin_keep): virt-manager
+  # qemu:///system'e baglanirken BIR KEZ sifre sorar, pencere acik kaldikca
+  # tekrar sormaz. Terminalde: virsh -c qemu:///system ... (sifre sorar).
 }
