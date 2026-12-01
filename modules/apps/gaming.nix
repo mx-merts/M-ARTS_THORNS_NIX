@@ -4,6 +4,9 @@
 # Lutris ve Heroic Flatpak olarak flatpak.nix'te (ev dizinine erisimi kapali).
 # Native Heroic ve Bottles KALDIRILDI: native olduklari icin calistirdiklari
 # .exe'ler tum ev dizinini (Discord token, Firefox profili) gorebiliyordu.
+# Ayni sebeple: asagidaki native "wine" ve Steam oyunlari ev dizinini GORUR.
+# Kaynagi bilinmeyen .exe -> Lutris/Heroic (Flatpak) veya CELL; native wine
+# sadece guvenilen programlar icin. (LRUN/JRUN kalkanli: run-shield.nix)
 
 { config, lib, pkgs, ... }:
 

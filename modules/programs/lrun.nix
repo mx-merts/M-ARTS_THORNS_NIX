@@ -4,13 +4,21 @@ let
     "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
     "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
   ];
+  shield = import ./run-shield.nix;
 
   lrun = pkgs.writeShellApplication {
     name = "LRUN";
-    runtimeInputs = [ pkgs.steam-run pkgs.coreutils ];
-    text = ''
+    runtimeInputs = [ pkgs.steam-run pkgs.coreutils pkgs.bubblewrap ];
+    text = shield + ''
+      FULL=0
+      if [ "''${1:-}" = "--full" ]; then
+        FULL=1
+        shift
+      fi
       if [ $# -lt 1 ]; then
-        echo "usage: LRUN <binary> [args...]" >&2
+        echo "usage: LRUN [--full] <binary> [args...]" >&2
+        echo "  default: shielded (no access to your home, see run-shield.nix)" >&2
+        echo "  --full : old behaviour, whole home visible (trusted files only)" >&2
         exit 1
       fi
 
@@ -34,15 +42,18 @@ let
       # GTK şemaları + mevcut XDG_DATA_DIRS
       export XDG_DATA_DIRS="${lib.concatStringsSep ":" gtkSchemaPaths}:''${XDG_DATA_DIRS:-}"
 
+      NAME="$(basename "$BIN")"
+      NAME="''${NAME%.*}"
+      DIR="$(dirname "$BIN")"
+      cd /tmp
+
       # AppImage ise extract-and-run kullan (FUSE olmadan çalışır)
       case "$BIN" in
         *.AppImage|*.appimage)
-          cd /tmp
-          exec steam-run "$BIN" --appimage-extract-and-run "$@"
+          shield_exec "$NAME" "$DIR" steam-run "$BIN" --appimage-extract-and-run "$@"
           ;;
         *)
-          cd /tmp
-          exec steam-run "$BIN" "$@"
+          shield_exec "$NAME" "$DIR" steam-run "$BIN" "$@"
           ;;
       esac
     '';

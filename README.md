@@ -91,7 +91,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 
 ### Bilerek açık bırakılanlar
 
-- **LRUN, JRUN, terminalden çalıştırılan `wine` ve Steam** sandbox dışında çalışıyor. Bunlarla çalıştırılacak dosyalar önceden taranmalı.
+- **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
 - **Disk şifreleme (LUKS) yok, bilinçli karar.** Değerli kişisel veri bu diskte tutulmuyor ve şifreleme her açılışta zaman alır. Ama şifresiz diskte giriş şifresi dosyaları korumaz: SSD başka bir bilgisayara takılınca bir flash bellek gibi okunur. Disk kaybolur ya da çalınırsa hemen: tarayıcı oturumlarını kapat, GitHub deploy key'ini sil, kayıtlı Wi-Fi şifrelerini değiştir.
 - **USBGuard yok.** Sistemin kendi SSD'sini kilitliyordu.
 - **SKIN SEVER'de kill switch tamamen kapalı.** Giriş sayfası açıkken diğer uygulamalar da tünelsiz çıkabilir; SEVER'i kısa tut (10 dk sonra kendiliğinden kapanır).
