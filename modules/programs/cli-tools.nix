@@ -62,6 +62,15 @@
       delta = { navigate = true; line-numbers = true; };
       merge.conflictStyle = "zdiff3";
       init.defaultBranch = "main";
+      # Commit'lerde gercek e-posta yerine GitHub'in gizli adresi (herkese
+      # acik repoda her commit yazarin e-postasini gosterir). 272584130 =
+      # mx-merts'in GitHub hesap numarasi; GitHub bu adresi hesaba baglar,
+      # commit'ler profilde yine gorunur. ~/.gitconfig'teki user.email bunu
+      # EZER: orada e-posta olmamali (git config --global --unset user.email).
+      user = {
+        name = "M-ARTS";
+        email = "272584130+mx-merts@users.noreply.github.com";
+      };
     };
   };
 
