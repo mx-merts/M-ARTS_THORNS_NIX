@@ -149,7 +149,9 @@ pub fn tune_pacman(root: &Path) {
 }
 
 fn tuned_pacman_conf(cur: &str) -> String {
-    let has_timeout = cur.lines().any(|l| l.trim() == "DisableDownloadTimeout");
+    // Arch imajinda IKI [options] bolumu var (sonuncusu NoExtract icin);
+    // satir sadece ilkinin altina, bir kez eklenir.
+    let mut has_timeout = cur.lines().any(|l| l.trim() == "DisableDownloadTimeout");
     let mut out = String::new();
     for l in cur.lines() {
         if l.trim_start().starts_with("ParallelDownloads") {
@@ -160,6 +162,7 @@ fn tuned_pacman_conf(cur: &str) -> String {
         out.push('\n');
         if l.trim() == "[options]" && !has_timeout {
             out.push_str("DisableDownloadTimeout\n");
+            has_timeout = true;
         }
     }
     out
@@ -651,6 +654,39 @@ pub fn export_remove_all(name: &str) {
     }
 }
 
+// ------------------------------------------------------------------- PORT
+
+/// CELL <hucre> PORT [n..] [--remove]: listele / ekle / kaldir.
+pub fn port(mut cell: Cell, args: &[String]) -> Result<(), String> {
+    let remove = args.iter().any(|a| a == "--remove");
+    let nums: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if nums.is_empty() {
+        let p: Vec<String> = cell.cfg.ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        println!("{} {} ports: {}", bold("CELL"), bold(&cell.cfg.name), if p.is_empty() { "-".into() } else { p.join(" ") });
+        return Ok(());
+    }
+    if cell.cfg.membrane == Membrane::Wall && !remove {
+        return Err("PORT: BARE only for now".into());
+    }
+    for n in nums {
+        let p: u16 = n.parse().map_err(|_| format!("bad port '{n}'"))?;
+        if remove {
+            cell.cfg.ports.retain(|x| *x != p);
+        } else {
+            cell.cfg.add_port(p)?;
+        }
+    }
+    cell.save()?;
+    if !remove && !cell.cfg.has(Channel::Net) {
+        println!("  {}", yellow(&format!("PORT needs NET to work (CELL {} OPEN NET)", cell.cfg.name)));
+    }
+    println!("{} {} ports: {} (next wake; only from THORNS, 127.0.0.1)", bold("CELL"), bold(&cell.cfg.name), {
+        let p: Vec<String> = cell.cfg.ports.iter().map(|p| p.to_string()).collect();
+        if p.is_empty() { "-".to_string() } else { p.join(" ") }
+    });
+    Ok(())
+}
+
 // ------------------------------------------------------------------ LIMIT
 
 pub fn limit(mut cell: Cell, args: &[String]) -> Result<(), String> {
@@ -793,9 +829,10 @@ mod tests {
 
     #[test]
     fn pacman_tuning() {
-        let conf = "[options]\nHoldPkg = pacman\nParallelDownloads = 5\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let conf = "[options]\nHoldPkg = pacman\nParallelDownloads = 5\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n[options]\nNoExtract = x\n";
         let t = tuned_pacman_conf(conf);
         assert!(t.starts_with("[options]\nDisableDownloadTimeout\n"));
+        assert_eq!(t.matches("DisableDownloadTimeout").count(), 1, "only under the first [options]");
         assert!(t.contains("ParallelDownloads = 2\n") && !t.contains("= 5"));
         assert_eq!(tuned_pacman_conf(&t), t, "idempotent");
         assert!(validate_snap("drop").is_err() && validate_snap("DROP").is_err());

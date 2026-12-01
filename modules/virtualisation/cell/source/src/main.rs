@@ -82,6 +82,7 @@ fn run() -> Result<i32, String> {
                 Some("EJECT") | Some("PULL") => ops::eject(&cell, &args[2..]).map(|_| 0),
                 Some("EXPORT") => ops::export(&cell, &args[2..]).map(|_| 0),
                 Some("LIMIT") => ops::limit(cell, &args[2..]).map(|_| 0),
+                Some("PORT") => ops::port(cell, &args[2..]).map(|_| 0),
                 Some("BLACKARCH") => ops::blackarch(&cell).map(|_| 0),
                 Some(v) => Err(format!("unknown command '{v}' (CELL HELP)")),
             }
@@ -106,6 +107,7 @@ fn help() {
   CELL <cell> EJECT <path..>    copy files out to ~/Cells/<cell>    (alias PULL)
   CELL <cell> EXPORT [app] [--remove]      add an app to the menu / list
   CELL <cell> LIMIT <cpus> <ram_mib>       resources (0 = no limit on BARE)
+  CELL <cell> PORT [n..] [--remove]        open a cell port on THORNS 127.0.0.1 (BARE)
   CELL <cell> BLACKARCH         add the BlackArch repository (asks to verify)
   CELL SPLIT <cell> <new>       clone a cell                        (alias CLONE)
   CELL LYSE [no|name]           destroy a cell (asks first)

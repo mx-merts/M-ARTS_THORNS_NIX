@@ -135,10 +135,10 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') || name.starts_with('_') {
         return Err("name cannot start with '-'".into());
     }
-    const RESERVED: [&str; 23] = [
+    const RESERVED: [&str; 24] = [
         "new", "wake", "sleep", "run", "open", "seal", "lyse", "rm", "help", "export", "snap",
         "reset", "split", "clone", "feed", "eject", "push", "pull", "limit", "blackarch", "version",
-        "all", "trim",
+        "all", "trim", "port",
     ];
     if RESERVED.contains(&name) {
         return Err(format!("'{name}' is a command name"));
@@ -156,6 +156,8 @@ pub struct Config {
     /// MiB. 0 = sinirsiz (BARE); WALL'da microVM bellegi.
     pub ram_mib: u32,
     pub image: String,
+    /// PORT: hucredeki bu portlar THORNS'ta sadece 127.0.0.1'e acilir (BARE).
+    pub ports: Vec<u16>,
 }
 
 impl Config {
@@ -171,6 +173,7 @@ impl Config {
             cpus,
             ram_mib,
             image: DEFAULT_IMAGE.to_string(),
+            ports: Vec::new(),
         }
     }
 
@@ -187,8 +190,25 @@ impl Config {
         if self.channels.is_empty() {
             "-".into()
         } else {
-            self.channels.iter().map(|c| c.code()).collect::<Vec<_>>().join(" ")
+            let mut s = self.channels.iter().map(|c| c.code()).collect::<Vec<_>>().join(" ");
+            if !self.ports.is_empty() {
+                let p: Vec<String> = self.ports.iter().map(|p| p.to_string()).collect();
+                s.push_str(&format!(" PORT {}", p.join(",")));
+            }
+            s
         }
+    }
+
+    /// Portu ekler (sirali, tekrarsiz). 1024 alti rootless podman'da acilamaz.
+    pub fn add_port(&mut self, p: u16) -> Result<(), String> {
+        if p < 1024 {
+            return Err(format!("port {p}: below 1024 cannot be opened without root"));
+        }
+        if !self.ports.contains(&p) {
+            self.ports.push(p);
+            self.ports.sort_unstable();
+        }
+        Ok(())
     }
 
     pub fn resources(&self) -> String {
@@ -199,7 +219,7 @@ impl Config {
 
     pub fn serialize(&self) -> String {
         let ch: Vec<&str> = self.channels.iter().map(|c| c.code()).collect();
-        format!(
+        let mut s = format!(
             "# CELL hucre ayari (elle duzenlenebilir)\nname={}\nmembrane={}\nchannels={}\ncpus={}\nram_mib={}\nimage={}\n",
             self.name,
             self.membrane,
@@ -207,7 +227,12 @@ impl Config {
             self.cpus,
             self.ram_mib,
             self.image
-        )
+        );
+        if !self.ports.is_empty() {
+            let p: Vec<String> = self.ports.iter().map(|p| p.to_string()).collect();
+            s.push_str(&format!("ports={}\n", p.join(",")));
+        }
+        s
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
@@ -217,6 +242,7 @@ impl Config {
         let mut cpus = 0;
         let mut ram_mib = 0;
         let mut image = DEFAULT_IMAGE.to_string();
+        let mut ports: Vec<u16> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -237,6 +263,11 @@ impl Config {
                 "cpus" => cpus = v.parse().map_err(|_| format!("bad cpus '{v}'"))?,
                 "ram_mib" => ram_mib = v.parse().map_err(|_| format!("bad ram_mib '{v}'"))?,
                 "image" => image = v.to_string(),
+                "ports" => {
+                    for p in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        ports.push(p.parse().map_err(|_| format!("bad port '{p}'"))?);
+                    }
+                }
                 _ => {}
             }
         }
@@ -247,8 +278,12 @@ impl Config {
             cpus,
             ram_mib,
             image,
+            ports: Vec::new(),
         };
         cfg.set_channels(&channels);
+        for p in ports {
+            cfg.add_port(p)?;
+        }
         Ok(cfg)
     }
 }
@@ -266,6 +301,11 @@ mod tests {
     fn config_roundtrip() {
         let mut c = Config::new("arch-dev", Membrane::Wall);
         c.set_channels(&[Channel::Shr, Channel::Net, Channel::Net]);
+        c.add_port(8080).unwrap();
+        c.add_port(1080).unwrap();
+        c.add_port(8080).unwrap();
+        assert!(c.add_port(80).is_err());
+        assert_eq!(c.ports, vec![1080, 8080]);
         let back = Config::parse(&c.serialize()).unwrap();
         assert_eq!(back, c);
         assert_eq!(back.channels, vec![Channel::Net, Channel::Shr]);

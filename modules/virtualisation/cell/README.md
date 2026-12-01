@@ -1,4 +1,4 @@
-# CELL 0.3.3
+# CELL 0.3.4
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -25,6 +25,7 @@ CELL <hücre> FEED <dosya..>       dosyaları hücreye ver (/root)      (PUSH)
 CELL <hücre> EJECT <yol..>        hücreden ~/Cells/<hücre>/ altına al (PULL)
 CELL <hücre> EXPORT [uyg] [--remove]    uygulamayı KDE menüsüne ekle / listele
 CELL <hücre> LIMIT <cpu> <ram_mib>      kaynak sınırı (BARE'de 0 = sınırsız)
+CELL <hücre> PORT [n..] [--remove]      hücredeki portu THORNS'ta 127.0.0.1'e aç (BARE)
 CELL <hücre> BLACKARCH            BlackArch deposunu ekle (strap.sh doğrulamalı)
 CELL SPLIT <hücre> <yeni>         hücreyi klonla                     (CLONE)
 CELL LYSE [no|ad]                 hücreyi yok et (sorar)            (RM)
@@ -84,6 +85,15 @@ pencereleri Wayland'e çevirir; X11 hücrenin içinde kalır. Java için
 CELL <hücre> RUN pacman -S --needed xwayland-satellite jre21-openjdk libxtst ttf-dejavu zaproxy
 CELL <hücre> RUN zaproxy          # BlackArch hücresinde (ZAP 209 MB; Burp 727 MB + Java)
 ```
+
+### PORT (THORNS → hücre)
+
+`CELL pent PORT 8080` ile hücredeki 8080, THORNS'ta **sadece** `127.0.0.1:8080`
+olarak açılır (`podman -p 127.0.0.1:8080:8080`): yerel ağdaki başka cihazlar
+erişemez, hücre bu yoldan THORNS'a ulaşamaz. NET açık olmalı; 1024 altı portlar
+rootless açılamaz; şimdilik sadece BARE. Örnek: THORNS'taki tarayıcının vekili
+`127.0.0.1:8080` → hücredeki ZAP. ZAP `localhost`'ta dinlerken bağlantı gelmezse
+ZAP ayarlarında adresi `0.0.0.0` yap (bu, hücrenin kendi ağ alanı).
 
 ### WALL'da ağ
 

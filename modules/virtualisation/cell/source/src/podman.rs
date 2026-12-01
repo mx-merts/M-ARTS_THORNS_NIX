@@ -169,6 +169,18 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
     if !cfg.has(Channel::Net) {
         push(&["--network=none"]);
     }
+    // PORT: sadece THORNS'un 127.0.0.1'ine; yerel agdan erisilemez.
+    if !cfg.ports.is_empty() {
+        if cfg.membrane == Membrane::Wall {
+            return Err(format!("PORT on WALL: BARE only for now (CELL {} PORT <n> --remove)", cfg.name));
+        }
+        if !cfg.has(Channel::Net) {
+            return Err(format!("PORT needs NET (CELL {} OPEN NET)", cfg.name));
+        }
+        for p in &cfg.ports {
+            push(&["-p", &format!("127.0.0.1:{p}:{p}")]);
+        }
+    }
 
     // --rootfs ile: imaj adinin yerine hucrenin kok klasoru.
     push(&[&root.to_string_lossy()]);
@@ -379,6 +391,19 @@ mod tests {
 
         let mut w = Config::new("w", Membrane::Wall);
         w.set_channels(&[Channel::Aud]);
+        assert!(run_args(&w, Path::new("/r"), Path::new("/h"), &host(), &Mode::Shell, true).is_err());
+    }
+
+    #[test]
+    fn ports_localhost_only() {
+        let mut c = Config::new("t", Membrane::Bare);
+        c.add_port(8080).unwrap();
+        let a = args(&c);
+        assert!(a.windows(2).any(|w| w == ["-p", "127.0.0.1:8080:8080"]));
+        c.set_channels(&[]);
+        assert!(run_args(&c, Path::new("/r"), Path::new("/h"), &host(), &Mode::Shell, true).is_err(), "needs NET");
+        let mut w = Config::new("w", Membrane::Wall);
+        w.add_port(8080).unwrap();
         assert!(run_args(&w, Path::new("/r"), Path::new("/h"), &host(), &Mode::Shell, true).is_err());
     }
 
