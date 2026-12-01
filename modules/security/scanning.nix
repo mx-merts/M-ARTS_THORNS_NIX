@@ -67,6 +67,15 @@ in
 
   systemd.tmpfiles.rules = [ "d /var/lib/secrets 0700 root root -" ];
 
+  # nixpkgs hatasi (e713fda5, 1 Aralik 2026): anahtar dosyasi verilince modul
+  # ExecStart'a "--conf $RUNTIME_DIRECTORY/fangfrisch.conf" yaziyor. systemd
+  # kelimenin ICINDEKI degiskeni sadece ${...} bicimiyle acar; bu yazimda
+  # "RUNTIME_DIRECTORY/fangfrisch.conf"un tamamini degisken adi sanip bos
+  # birakiyor, fangfrisch "action required" deyip cikiyordu (status=2).
+  # nixpkgs duzeltince bu satir silinebilir (zarari yok, ayni komut).
+  systemd.services.clamav-fangfrisch.serviceConfig.ExecStart = lib.mkForce
+    "${pkgs.fangfrisch}/bin/fangfrisch --conf \${RUNTIME_DIRECTORY}/fangfrisch.conf refresh";
+
   # Acilis: nixpkgs'in modulu clamd'yi imza guncellemesinin (freshclam) BITMESINE
   # siraliyor; freshclam acilista internetten indirme yapiyor (29 Kasim 2026
   # olcumu: 22 sn) ve multi-user.target clamd'yi bekledigi icin acilis ~30 sn
