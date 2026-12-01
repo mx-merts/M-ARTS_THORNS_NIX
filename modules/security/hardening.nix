@@ -5,6 +5,14 @@
   # NOT: Ag sysctl'leri VPN/DNS duzenine dokunmaz (WireGuard redirect kullanmaz;
   # rp_filter=1 ile ProtonVPN calisiyor, bkz. vpn.nix).
 
+  # Coken programin bellek dokumu (core dump) DISKE yazilmaz. Varsayilan:
+  # /var/lib/systemd/coredump/ altinda saklanir; o bellekte o an ne varsa
+  # (tarayici oturum cerezleri, sifre yoneticisi, token) diskte kalir, LUKS
+  # olmadigi icin SSD'yi takan okur. "none": cokme yine gunluge yazilir
+  # (hangi program, hangi sinyal, yigin izi: coredumpctl / journalctl),
+  # sadece dokumun kendisi saklanmaz.
+  systemd.coredump.settings.Coredump.Storage = "none";
+
   boot.kernel.sysctl = {
     # --- Kernel bilgi sizintisi ---
     "kernel.kptr_restrict" = 2;       # kernel bellek adreslerini herkesten gizle (eskiden 1)

@@ -60,4 +60,12 @@
   # DHCP adimlari da gunluge yazilsin (varsayilan WARN: acilis -3'te neden IP
   # alinamadigi gorulemedi). journald 500 MB ile sinirli (auditing.nix).
   networking.networkmanager.logLevel = "INFO";
+
+  # Konum servisi (GeoClue) KAPALI. Plasma onu varsayilan olarak acar; konum
+  # isteyen bir program olunca cevredeki Wi-Fi aglarinin MAC adreslerini
+  # (BSSID) beacondb'ye gonderip konum sorar: yukarida gizlenen kimlik yerine
+  # okulun / evin kendisi disariya soylenir. Saat dilimi elle (locale.nix),
+  # Serpantinum ve Ski kullanmiyor. Bedeli: Plasma Gece Isigi'nin "konuma
+  # gore gun batimi" modu calismaz -> "Ozel saatler" ya da elle konum gir.
+  services.geoclue2.enable = lib.mkForce false;
 }
