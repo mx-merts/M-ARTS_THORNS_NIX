@@ -1,8 +1,16 @@
 //! KILLSWITCH and LAN live in one nftables table, "inet skin", rebuilt as a
-//! whole every time (atomic: one nft transaction). It only filters traffic
-//! leaving through a physical uplink (Wi-Fi / Ethernet); loopback, tunnels
-//! and everything else pass untouched. Incoming traffic is not touched here:
-//! the NixOS firewall already closes it, in every mode.
+//! whole every time (atomic: one nft transaction). Incoming traffic is not
+//! touched here: the NixOS firewall already closes it, in every mode.
+//!
+//! FAIL-CLOSED: only loopback, tunnels (`tun`, `wireguard`: WARP, Proton)
+//! and libvirt's bridges (`virbr*`) are let through untouched; EVERY other
+//! interface is filtered as an uplink. Until 0.1.0 it was the other way round
+//! (only the uplinks SKIN had found were filtered), which left out what it
+//! did not recognise -- a USB modem (wwan), a PPP link, a macvlan -- and a
+//! freshly plugged USB Ethernet / phone tethering until the next tick (3 s).
+//! Now a new interface is held from its first packet; the uplink list is only
+//! used for DNS and the status line. Interface kind = `meta oifkind`
+//! (rtnl_link_ops->kind); a physical card has none, so it never matches.
 //!
 //! Two chains: "out" for this machine's own traffic and "routed" for traffic
 //! it routes for others -- virtual machines (libvirt NAT, virbr0). Without
@@ -55,9 +63,9 @@ impl Plan<'_> {
     }
 }
 
-fn quote_list(items: &[String]) -> String {
-    items.iter().map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(", ")
-}
+/// Interfaces that are never an uplink: loopback, libvirt's NAT bridges
+/// (their traffic to the outside is checked in "routed") and tunnels.
+const PASS: &str = "\t\toifname \"lo\" accept\n\t\toifname \"virbr*\" accept\n\t\tmeta oifkind { \"tun\", \"wireguard\" } accept\n";
 
 /// The complete nft script for one state of KS + LAN.
 pub fn ruleset(plan: &Plan) -> String {
@@ -72,13 +80,12 @@ pub fn ruleset(plan: &Plan) -> String {
     r += &format!("\tset lan6 {{ type ipv6_addr; flags interval; elements = {{ {LAN6} }} }}\n");
     r += "\tchain out {\n\t\ttype filter hook output priority filter; policy accept;\n";
 
-    let uplinks = &plan.net.uplinks;
-    if uplinks.is_empty() || (!plan.ks_armed() && plan.lan_open()) {
+    if !plan.ks_armed() && plan.lan_open() {
         r += "\t}\n}\n";
         return r;
     }
-    // Only traffic leaving through a physical uplink is our business.
-    r += &format!("\t\toifname != {{ {} }} accept\n", quote_list(uplinks));
+    // Loopback, tunnels, VM bridges pass; everything else is an uplink.
+    r += PASS;
     // Getting an address must always work.
     r += "\t\tudp sport 68 udp dport 67 accept\n";
     r += "\t\tudp dport 547 accept\n";
@@ -126,10 +133,11 @@ pub fn ruleset(plan: &Plan) -> String {
 /// talking to any of them through the uplink directly. With WARP up the
 /// VM's traffic leaves through the tunnel (not an uplink) and passes.
 fn forward(plan: &Plan) -> String {
-    let uplinks = quote_list(&plan.net.uplinks);
     let mut r = String::from("\tchain routed {\n\t\ttype filter hook forward priority filter; policy accept;\n");
-    r += &format!("\t\tiifname {{ {uplinks} }} ct state new counter drop comment \"skin: not a router\"\n");
-    r += &format!("\t\toifname != {{ {uplinks} }} accept\n");
+    // New connections are only routed when a VM starts them: THORNS is not
+    // a router for the LAN, a tunnel or anything plugged in later.
+    r += "\t\tiifname != \"virbr*\" ct state new counter drop comment \"skin: not a router\"\n";
+    r += PASS;
     if plan.lan_open() {
         r += "\t\tip daddr @lan4 accept\n\t\tip6 daddr @lan6 accept\n";
     } else {
@@ -198,7 +206,9 @@ mod tests {
     fn sealed_on_unknown_network_isolates_and_arms() {
         let n = net(false);
         let r = ruleset(&Plan { ks: Mode::Seal, lan: Mode::Seal, net: &n, wg: &[] });
-        assert!(r.contains("oifname != { \"wlo1\", \"enp46s0\" } accept"));
+        assert!(r.contains("oifname \"lo\" accept"));
+        assert!(r.contains("meta oifkind { \"tun\", \"wireguard\" } accept"));
+        assert!(!r.contains("oifname !="));
         assert!(r.contains("ip daddr 192.168.1.1 accept"));
         assert!(r.contains("skin: LAN isolated"));
         assert!(r.contains("skin: outside the tunnel"));
@@ -241,7 +251,8 @@ mod tests {
         let r = ruleset(&Plan { ks: Mode::Seal, lan: Mode::Seal, net: &n, wg: &[] });
         let f = routed_chain(&r);
         assert!(f.contains("hook forward"));
-        assert!(f.contains("iifname { \"wlo1\", \"enp46s0\" } ct state new counter drop"));
+        assert!(f.contains("iifname != \"virbr*\" ct state new counter drop"));
+        assert!(f.contains("oifname \"virbr*\" accept"));
         assert!(f.contains("skin: LAN isolated"));
         assert!(f.contains("log prefix \"skin-ks-fwd: \""));
         assert!(f.contains("skin: outside the tunnel"));
@@ -256,6 +267,16 @@ mod tests {
         let f = routed_chain(&r);
         assert!(f.contains("skin: LAN isolated"));
         assert!(!f.contains("skin: outside the tunnel"));
+    }
+
+    #[test]
+    fn no_uplink_found_still_fails_closed() {
+        // e.g. only a USB modem (wwan) or PPP link: SKIN does not list it,
+        // the kill switch must hold it anyway.
+        let n = Net { uplinks: vec![], ..Net::default() };
+        let r = ruleset(&Plan { ks: Mode::Seal, lan: Mode::Seal, net: &n, wg: &[] });
+        assert!(r.contains("skin: outside the tunnel"));
+        assert!(r.contains("chain routed"));
     }
 
     #[test]
