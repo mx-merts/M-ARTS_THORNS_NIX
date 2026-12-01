@@ -123,7 +123,9 @@ pub fn run_args(cfg: &Config, root: &Path, home: &Path, host: &Host, mode: &Mode
                 // degil, hucrenin KENDI X sunucusu (xwayland-satellite), pencereleri
                 // Wayland'e cevirir. X11 hucrenin icinde kalir.
                 if host.xsat {
-                    push(&["-e", "DISPLAY=:0"]);
+                    // Java (AWT/Swing): xwayland-satellite pencere sarmalamiyor;
+                    // bu olmadan Java pencereleri bos/gri acilabiliyor.
+                    push(&["-e", "DISPLAY=:0", "-e", "_JAVA_AWT_WM_NONREPARENTING=1"]);
                     prelude.push(XSAT);
                 }
             }
@@ -222,6 +224,12 @@ pub fn exec(args: Vec<String>) -> String {
 pub fn run_wait(args: Vec<String>) -> Result<i32, String> {
     let st = podman().args(args).status().map_err(|e| format!("podman: {e}"))?;
     Ok(st.code().unwrap_or(1))
+}
+
+/// "podman unshare <komut..>" ciktisi (du gibi olcumler icin).
+pub fn unshare_output(args: &[&str]) -> Result<String, String> {
+    let out = podman().arg("unshare").args(args).stderr(Stdio::null()).output().map_err(|e| format!("podman unshare: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// "podman unshare <komut..>": hucre dosyalarina (alt-kimliklere ait)
@@ -367,6 +375,7 @@ mod tests {
         assert!(a[i + 3].contains("xwayland-satellite :0") && a[i + 3].contains("pipewire-pulse") && a[i + 3].ends_with("exec \"$@\""));
         assert_eq!(a[i + 4..], ["cell", "java", "-jar", "x.jar"]);
         assert!(a.windows(2).any(|w| w == ["-e", "DISPLAY=:0"]));
+        assert!(a.windows(2).any(|w| w == ["-e", "_JAVA_AWT_WM_NONREPARENTING=1"]));
 
         let mut w = Config::new("w", Membrane::Wall);
         w.set_channels(&[Channel::Aud]);

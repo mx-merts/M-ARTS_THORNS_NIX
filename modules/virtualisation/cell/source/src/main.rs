@@ -44,6 +44,7 @@ fn run() -> Result<i32, String> {
         "WAKE" => wake(pick(args.get(1), "wake")?),
         "SLEEP" => sleep(pick(args.get(1), "put to sleep")?),
         "LYSE" | "RM" => lyse(pick(args.get(1), "destroy")?),
+        "TRIM" => ops::trim().map(|_| 0),
         "SPLIT" | "CLONE" => match (args.get(1), args.get(2)) {
             (Some(a), Some(b)) => ops::split(&resolve(a)?, b).map(|_| 0),
             _ => Err("usage: CELL SPLIT <cell> <new-name>".into()),
@@ -58,6 +59,10 @@ fn run() -> Result<i32, String> {
                 Some("SLEEP") => sleep(Some(cell)),
                 Some("LYSE") | Some("RM") => lyse(Some(cell)),
                 Some("SNAP") => match args.get(2) {
+                    Some(d) if d.eq_ignore_ascii_case("DROP") => match args.get(3) {
+                        Some(n) => ops::snap_drop(&cell, n).map(|_| 0),
+                        None => Err(format!("usage: CELL {} SNAP DROP <name>", cell.cfg.name)),
+                    },
                     Some(n) => ops::snap_take(&cell, n).map(|_| 0),
                     None => ops::snap_list(&cell).map(|_| 0),
                 },
@@ -95,6 +100,7 @@ fn help() {
   CELL <cell> RUN <cmd..>       run one command
   CELL <cell> OPEN|SEAL <CH..>  open / seal channels (next wake)
   CELL <cell> SNAP [name]       take a system snapshot / list snapshots
+  CELL <cell> SNAP DROP <name>  delete a snapshot (asks)
   CELL <cell> RESET <snap> [--wipe-home]   back to a snapshot (home kept)
   CELL <cell> FEED <file..>     copy files into the cell (/root)   (alias PUSH)
   CELL <cell> EJECT <path..>    copy files out to ~/Cells/<cell>    (alias PULL)
@@ -103,6 +109,7 @@ fn help() {
   CELL <cell> BLACKARCH         add the BlackArch repository (asks to verify)
   CELL SPLIT <cell> <new>       clone a cell                        (alias CLONE)
   CELL LYSE [no|name]           destroy a cell (asks first)
+  CELL TRIM                     empty the pacman caches of sleeping cells
   CELL HELP
 
   Membranes: BARE (crun, shares the THORNS kernel)  WALL (krun microVM, own kernel)
@@ -195,18 +202,30 @@ fn status() -> Result<i32, String> {
         return Ok(0);
     }
     let awake = podman::awake().unwrap_or_default();
+    let sizes = ops::sizes(&cells);
     println!(
-        "  {} {} {} {} {}",
+        "  {} {} {} {} {} {}",
         dim(" #"),
         dim(&pad("NAME", 14)),
         dim(&pad("MEMB", 5)),
         dim(&pad("STATE", 7)),
+        dim(&pad("SIZE", 9)),
         dim("CHANNELS")
     );
     for (i, c) in cells.iter().enumerate() {
-        println!("  {:>2} {}", i + 1, row(c, &awake));
+        let size = sizes.get(&c.cfg.name).map(|b| ops::human(*b)).unwrap_or_else(|| "?".into());
+        let state = if awake.contains(&c.cfg.name) { green("awake") } else { dim("asleep") };
+        println!(
+            "  {:>2} {} {} {} {} {}",
+            i + 1,
+            pad(&c.cfg.name, 14),
+            pad(c.cfg.membrane.name(), 5),
+            pad(&state, 7),
+            pad(&size, 9),
+            c.cfg.channel_list()
+        );
     }
-    println!("  {}", dim("CELL WAKE <no>   CELL <cell> OPEN|SEAL <CH>   CELL HELP"));
+    println!("  {}", dim("CELL WAKE <no>   CELL <cell> OPEN|SEAL <CH>   CELL TRIM   CELL HELP"));
     Ok(0)
 }
 
@@ -287,6 +306,7 @@ fn new(args: &[String]) -> Result<i32, String> {
         return Err(e);
     }
     ops::prefer_mirror(&cell.root());
+    ops::tune_pacman(&cell.root());
     cell.save()?;
     // Imajda paket veritabani yok: ilk guncelleme (ag aciksa). Basarisiz olsa
     // da hucre kalir; elle: CELL <ad> RUN pacman -Syu

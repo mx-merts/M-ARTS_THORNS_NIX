@@ -133,6 +133,101 @@ pub fn launch_args(cell: &Cell, mode: &Mode, tty: bool) -> Result<Session, Strin
     Ok(s)
 }
 
+/// Yavas baglanti icin pacman: buyuk paketler hatti doldurunca kucuk .sig
+/// dosyalari 10 sn bayt alamiyor ve pacman tum islemi iptal ediyordu
+/// ("Operation too slow"). Zaman asimi kapali, ayni anda 2 indirme.
+pub fn tune_pacman(root: &Path) {
+    let f = root.join("etc/pacman.conf");
+    if !inside(&f, root) || fs::symlink_metadata(&f).map(|m| !m.is_file()).unwrap_or(true) {
+        return;
+    }
+    let cur = fs::read_to_string(&f).unwrap_or_default();
+    let new = tuned_pacman_conf(&cur);
+    if new != cur {
+        let _ = fs::write(&f, new);
+    }
+}
+
+fn tuned_pacman_conf(cur: &str) -> String {
+    let has_timeout = cur.lines().any(|l| l.trim() == "DisableDownloadTimeout");
+    let mut out = String::new();
+    for l in cur.lines() {
+        if l.trim_start().starts_with("ParallelDownloads") {
+            out.push_str("ParallelDownloads = 2\n");
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+        if l.trim() == "[options]" && !has_timeout {
+            out.push_str("DisableDownloadTimeout\n");
+        }
+    }
+    out
+}
+
+/// Hucrelerin diskte kapladigi yer (bayt), tek "podman unshare du" ile.
+pub fn sizes(cells: &[Cell]) -> std::collections::HashMap<String, u64> {
+    let dirs: Vec<String> = cells.iter().map(|c| c.dir.to_string_lossy().to_string()).collect();
+    let mut args = vec!["du", "-sb", "--"];
+    args.extend(dirs.iter().map(|s| s.as_str()));
+    let out = podman::unshare_output(&args).unwrap_or_default();
+    let mut m = std::collections::HashMap::new();
+    for l in out.lines() {
+        if let Some((b, p)) = l.split_once('\t') {
+            if let (Ok(b), Some(c)) = (b.trim().parse::<u64>(), cells.iter().find(|c| c.dir.to_string_lossy() == p)) {
+                m.insert(c.cfg.name.clone(), b);
+            }
+        }
+    }
+    m
+}
+
+pub fn human(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+    } else {
+        mib(b)
+    }
+}
+
+/// Uyuyan hucrelerin pacman onbellegini (var/cache/pacman/pkg) bosaltir.
+/// Yol hucre disina isaret ediyorsa (sembolik baglanti) dokunulmaz.
+pub fn trim() -> Result<(), String> {
+    let cells = store::list()?;
+    let awake = podman::awake().unwrap_or_default();
+    let mut dirs: Vec<(String, String)> = Vec::new();
+    for c in &cells {
+        if awake.contains(&c.cfg.name) {
+            println!("  {} {} is awake, skipped", dim("TRIM"), c.cfg.name);
+            continue;
+        }
+        let d = c.root().join("var/cache/pacman/pkg");
+        if !d.is_dir() || !inside(&d, &c.root()) {
+            continue;
+        }
+        if let Ok(real) = fs::canonicalize(&d) {
+            dirs.push((c.cfg.name.clone(), real.to_string_lossy().to_string()));
+        }
+    }
+    if dirs.is_empty() {
+        println!("{} nothing to trim", bold("CELL"));
+        return Ok(());
+    }
+    // find -P (varsayilan): baglantilari takip etmez; -mindepth 1: klasor kalir.
+    let script = "for d in \"$@\"; do b=$(du -sb -- \"$d\" | cut -f1); find \"$d\" -mindepth 1 -delete; a=$(du -sb -- \"$d\" | cut -f1); echo \"$((b-a))\"; done";
+    let mut args = vec!["sh", "-c", script, "trim"];
+    args.extend(dirs.iter().map(|(_, d)| d.as_str()));
+    let out = podman::unshare_output(&args)?;
+    let freed: Vec<u64> = out.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    let mut total = 0;
+    for ((name, _), b) in dirs.iter().zip(freed.iter()) {
+        println!("  {} {} {}", cyan("TRIM"), ui::pad(name, 14), human(*b));
+        total += b;
+    }
+    println!("{} freed {}", green("CELL:"), human(total));
+    Ok(())
+}
+
 /// Yeni hucrenin ayna listesinin basina Aachen (BlackArch ile ayni yer):
 /// imajdaki tek CDN aynasi yavas kalinca pacman takiliyordu.
 pub fn prefer_mirror(root: &Path) {
@@ -224,6 +319,9 @@ fn snap_file(cell: &Cell, name: &str) -> PathBuf {
 }
 
 pub fn validate_snap(name: &str) -> Result<(), String> {
+    if name.eq_ignore_ascii_case("drop") {
+        return Err("'drop' is a command (CELL <cell> SNAP DROP <name>)".into());
+    }
     if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || name.starts_with('.') {
         return Err(format!("bad snapshot name '{name}' (a-z 0-9 - _ ., 1-32)"));
     }
@@ -278,6 +376,22 @@ pub fn snap_list(cell: &Cell) -> Result<(), String> {
     for (n, t, s) in v {
         println!("  {} {} {}", ui::pad(&n, 16), dim(&fmt_time(t)), mib(s));
     }
+    Ok(())
+}
+
+/// Tek bir anlik goruntuyu siler (sorar).
+pub fn snap_drop(cell: &Cell, name: &str) -> Result<(), String> {
+    validate_snap(name)?;
+    let f = snap_file(cell, name);
+    if !f.is_file() {
+        return Err(format!("no snapshot '{name}' (CELL {} SNAP)", cell.cfg.name));
+    }
+    println!("{} delete snapshot '{name}' of {} ({})?", yellow("CELL:"), bold(&cell.cfg.name), size_of(&f));
+    if !ui::confirm("  Continue?", false)? {
+        return Err("cancelled".into());
+    }
+    fs::remove_file(&f).map_err(|e| format!("delete: {e}"))?;
+    println!("{} snapshot '{name}' of {} deleted", green("CELL:"), bold(&cell.cfg.name));
     Ok(())
 }
 
@@ -675,6 +789,17 @@ mod tests {
         assert_eq!(pipewire_profile(true, true), Some("cell.aud-mic"));
         assert_eq!(pipewire_profile(false, true), Some("cell.mic"));
         assert_eq!(pipewire_profile(false, false), None);
+    }
+
+    #[test]
+    fn pacman_tuning() {
+        let conf = "[options]\nHoldPkg = pacman\nParallelDownloads = 5\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+        let t = tuned_pacman_conf(conf);
+        assert!(t.starts_with("[options]\nDisableDownloadTimeout\n"));
+        assert!(t.contains("ParallelDownloads = 2\n") && !t.contains("= 5"));
+        assert_eq!(tuned_pacman_conf(&t), t, "idempotent");
+        assert!(validate_snap("drop").is_err() && validate_snap("DROP").is_err());
+        assert_eq!(human(3 << 30), "3.0 GiB");
     }
 
     #[test]

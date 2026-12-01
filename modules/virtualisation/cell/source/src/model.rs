@@ -135,10 +135,10 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name.starts_with('-') || name.starts_with('_') {
         return Err("name cannot start with '-'".into());
     }
-    const RESERVED: [&str; 22] = [
+    const RESERVED: [&str; 23] = [
         "new", "wake", "sleep", "run", "open", "seal", "lyse", "rm", "help", "export", "snap",
         "reset", "split", "clone", "feed", "eject", "push", "pull", "limit", "blackarch", "version",
-        "all",
+        "all", "trim",
     ];
     if RESERVED.contains(&name) {
         return Err(format!("'{name}' is a command name"));
