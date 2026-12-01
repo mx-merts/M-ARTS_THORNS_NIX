@@ -69,8 +69,9 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (kafe giriş sayfası için, 10 dk) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
 - **thorns-aide - dosya bütünlüğü denetimi.** `modules/security/aide/` altındadır. AIDE'yi sadece `/nix/store` ve git'in kapsamadığı yerlerde çalıştırır: `/boot` ve oturum açılışında çalışan "kalıcılık noktaları".
 - **CSCAN - elle virüs tarama.** `modules/programs/cscan.nix` dosyasındadır. ClamAV ile `/`, `/home`, `/boot` ya da verilen yolu paralel olarak tarar.
-- **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir.
-- **LRUN - yerel Linux uygulama çalıştırıcı.** `modules/programs/lrun.nix` dosyasındadır. Yerel (native) Linux uygulamalarını sorunsuz çalıştırmak için geliştirilmiştir.
+- **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir. Varsayılan olarak kalkanlı: ev dizinini görmez (`modules/programs/run-shield.nix`).
+- **LRUN - yerel Linux uygulama çalıştırıcı.** `modules/programs/lrun.nix` dosyasındadır. Yerel (native) Linux uygulamalarını ve AppImage'ları sorunsuz çalıştırmak için geliştirilmiştir. JRUN gibi kalkanlı; sadece ELF ve `#!` betiklerini çalıştırır.
+- **CELL - izole Linux hücreleri (Rust).** `modules/virtualisation/cell/` altındadır. Rootless podman ile Arch / BlackArch gibi dağıtımları hücre olarak açar: `BARE` (crun) ya da `WALL` (krun mikro-VM). Ses, mikrofon, pencere (Wayland / X11 / Java), port ve ağ izinleri hücre başına ayrı açılır; anlık görüntü (SNAP), sıfırlama (RESET) ve uygulamayı menüye ekleme (EXPORT) vardır. Ayrıntılar için [kendi README dosyasına](modules/virtualisation/cell/README.md) bakın.
 
 ## Güvenlik
 

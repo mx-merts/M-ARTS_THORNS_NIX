@@ -36,8 +36,18 @@ let
         exit 1
       fi
 
-      # Çalıştırma izni yoksa ekle
-      chmod +x "$BIN" 2>/dev/null || true
+      # Sadece program calistirilir: ELF (AppImage dahil) ya da "#!" betigi.
+      # Eskiden her dosyaya once chmod +x yapiliyordu: yanlis yol verilince
+      # (1 Aralik 2026, bos komut ikamesi -> LRUN ~/.zshrc) .zshrc 755 oldu.
+      MAGIC=""
+      IFS= read -r -n 4 MAGIC < "$BIN" || true
+      case "$MAGIC" in
+        $'\x7f'ELF*|'#!'*) chmod +x "$BIN" 2>/dev/null || true ;;
+        *)
+          echo "LRUN: not a program (no ELF or #! header): $BIN" >&2
+          exit 1
+          ;;
+      esac
 
       # GTK şemaları + mevcut XDG_DATA_DIRS
       export XDG_DATA_DIRS="${lib.concatStringsSep ":" gtkSchemaPaths}:''${XDG_DATA_DIRS:-}"

@@ -1,7 +1,8 @@
 # AMAC: Tam izolasyonlu sanal makine (KVM/QEMU + libvirt + virt-manager).
 # "Hardcore" isler icin: supheli dosyalar, zararli yazilim, riskli denemeler.
 # VM kendi cekirdegiyle calisir; THORNS'un cekirdegini, dosyalarini ve
-# donanimini gormez. Gunluk / agir isler icin ileride podman kutusu gelecek.
+# donanimini gormez. Gunluk Linux araclari (Arch / BlackArch) icin CELL
+# (modules/virtualisation/cell): daha hafif, ayni cekirdek.
 #
 # Neden VirtualBox degil: KVM cekirdegin kendi parcasi (ayri modul derlenmez,
 # nixos-unstable'in sik cekirdek guncellemesinde ve LKRG ile sorun cikmaz);

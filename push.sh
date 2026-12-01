@@ -27,7 +27,7 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 # Count AFTER committing, so this number is always accurate.
-UNPUSHED=$(git rev-list --count @{u}..HEAD 2>/dev/null || echo 0)
+UNPUSHED=$(git rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
 
 if [ "$UNPUSHED" -eq 0 ]; then
   echo "No changes, push skipped."

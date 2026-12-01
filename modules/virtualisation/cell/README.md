@@ -92,8 +92,12 @@ CELL <hücre> RUN zaproxy          # BlackArch hücresinde (ZAP 209 MB; Burp 727
 olarak açılır (`podman -p 127.0.0.1:8080:8080`): yerel ağdaki başka cihazlar
 erişemez, hücre bu yoldan THORNS'a ulaşamaz. NET açık olmalı; 1024 altı portlar
 rootless açılamaz; şimdilik sadece BARE. Örnek: THORNS'taki tarayıcının vekili
-`127.0.0.1:8080` → hücredeki ZAP. ZAP `localhost`'ta dinlerken bağlantı gelmezse
-ZAP ayarlarında adresi `0.0.0.0` yap (bu, hücrenin kendi ağ alanı).
+`127.0.0.1:8080` → hücredeki ZAP. Hücredeki program `0.0.0.0`'da dinlemeli:
+pasta bağlantıyı hücrenin ağ kartına getirir, `localhost`'una değil. ZAP GUI'de
+`-host` seçeneğini yok sayar; adresi Options → Network → Local Servers/Proxies'ten
+değiştir: ZAP aynı portta adres değişikliğini kabul etmiyor, önce portu `8081`
+yap → OK, sonra adres `0.0.0.0`, port `8080` → OK (`0.0.0.0` = hücrenin kendi
+ağ alanı, THORNS'un ağı değil).
 
 ### WALL'da ağ
 

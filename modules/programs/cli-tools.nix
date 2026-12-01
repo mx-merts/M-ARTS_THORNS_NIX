@@ -82,6 +82,6 @@
     eval "$(${pkgs.atuin}/bin/atuin init zsh --disable-up-arrow)"
   '';
 
-  
+
 }
 
