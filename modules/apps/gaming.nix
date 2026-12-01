@@ -1,7 +1,8 @@
 # AMAC: Oyun altyapisi. Steam icin ozel NixOS modulu (32-bit OpenGL/audio
 # otomatik ayarlanir), ProtonUp-Qt, Wine (bagimsiz kullanim), RetroArch +
 # konsol-ozel emulatorler.
-# Lutris ve Heroic Flatpak olarak flatpak.nix'te (ev dizinine erisimi kapali).
+# Lutris ve Heroic Flatpak olarak flatpak.nix'te (ev dizini kapali, sadece oyun
+# klasorleri; kalkan disina komut calistiramazlar, ayrintilar orada).
 # Native Heroic ve Bottles KALDIRILDI: native olduklari icin calistirdiklari
 # .exe'ler tum ev dizinini (Discord token, Firefox profili) gorebiliyordu.
 # Ayni sebeple: asagidaki native "wine" ve Steam oyunlari ev dizinini GORUR.
