@@ -60,7 +60,10 @@ in
         ++ watch "/boot/grub" "boot"
         # Things that run at login
         ++ watch "${home}/.config/autostart" "autostart"
-        ++ watch "${home}/.config/systemd/user" "user-systemd";
+        ++ watch "${home}/.config/hypr" "autostart"
+        ++ watch "${home}/.local/share/applications" "autostart"
+        ++ watch "${home}/.config/systemd/user" "user-systemd"
+        ++ watch "${home}/.local/share/systemd/user" "user-systemd";
     };
   };
 
@@ -70,5 +73,11 @@ in
     "d ${home}/.config/autostart        0755 m-arts users -"
     "d ${home}/.config/systemd          0755 m-arts users -"
     "d ${home}/.config/systemd/user     0755 m-arts users -"
+    "d ${home}/.config/hypr             0755 m-arts users -"
+    "d ${home}/.local                   0755 m-arts users -"
+    "d ${home}/.local/share             0755 m-arts users -"
+    "d ${home}/.local/share/applications 0755 m-arts users -"
+    "d ${home}/.local/share/systemd     0755 m-arts users -"
+    "d ${home}/.local/share/systemd/user 0755 m-arts users -"
   ];
 }

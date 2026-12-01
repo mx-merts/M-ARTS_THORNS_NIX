@@ -32,10 +32,20 @@ let
     "/root/\\.ssh Norm"
     "${home}/\\.ssh Norm"
     "${home}/\\.config/autostart Norm"
-    "${home}/\\.config/systemd/user Norm"
+    # user units AND generators (user-environment-generators etc.)
+    "${home}/\\.config/systemd Norm"
+    # user units can also live in XDG_DATA_HOME (systemd --user reads both)
+    "${home}/\\.local/share/systemd Norm"
     "${home}/\\.config/environment\\.d Norm"
     "${home}/\\.config/plasma-workspace/(env|shutdown) Norm"
-    "${home}/\\.(zshrc|zshenv|zprofile|bashrc|bash_profile|profile)$ Norm"
+    # Hyprland runs every exec-once line at login
+    "${home}/\\.config/hypr Norm"
+    # .desktop files here shadow the system ones (a fake firefox.desktop runs
+    # something else from the menu). CELL EXPORT and Steam write here too:
+    # those changes are expected, accept them.
+    "${home}/\\.local/share/applications Norm"
+    "!${home}/\\.local/share/applications/mimeinfo\\.cache$"
+    "${home}/\\.(zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile)$ Norm"
     "${home}/\\.config/fish/config\\.fish$ Norm"
   ];
 
