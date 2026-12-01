@@ -7,7 +7,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "spine";
-  version = "0.2.0";
+  version = "0.2.1";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;

@@ -53,28 +53,66 @@ in
     # clamav kullanicisi olarak calisir. clamd yeni imzalari SelfCheck ile
     # (varsayilan 10 dk) kendiliginden yukler, yeniden baslatma gerekmez.
     # Sanesecurity: varsayilan olarak acik (zararli/phishing/dolandiricilik).
-    # URLhaus (abuse.ch, aktif dagitilan zararlilar): ucretsiz Auth-Key ister.
-    # Anahtar /var/lib/secrets/urlhaus.key dosyasinda (root, 0600): repoda ve
-    # Nix store'da DEGIL. nixpkgs onu LoadCredential ile servise verir ve
-    # sadece calisma anindaki kopyaya yazar. Dosya yoksa fangfrisch baslamaz
-    # (Sanesecurity de durur): anahtari degistirirken dosyayi silme, uzerine yaz.
+    # URLhaus burada KAPALI: otomatik indirilmez (asagidaki thorns-urlhaus).
     fangfrisch.enable = true;
-    fangfrisch.urlhaus.authKeyFile = "/var/lib/secrets/urlhaus.key";
-    # URLhaus listesi fangfrisch'in varsayilan 10 MB sinirini asabiliyor.
-    # Yavas baglanti: liste 6 saatte bir indirilir (her saat degil).
-    fangfrisch.settings.urlhaus = { max_size = "25MB"; interval = "6h"; };
   };
 
+  # URLhaus (abuse.ch): su an AKTIF dagitilan zararlilarin ClamAV imzalari.
+  # Liste buyuk (1 Aralik 2026: 29.4 MB) ve baglanti yavas, bu yuzden saatlik
+  # fangfrisch'e EKLENMEDI: sadece elle indirilir. rebuild.sh guncelleme
+  # adiminda boyutu ve son indirmeyi gosterip sorar; elle de:
+  #   sudo systemctl start thorns-urlhaus
+  # Anahtar /var/lib/secrets/urlhaus.key (root, 0600; repoda ve Nix store'da
+  # DEGIL): servise LoadCredential ile verilir, sadece calisma anindaki
+  # yapilandirma kopyasina yazilir. Dosya yoksa servis calismaz (atlanir).
+  # Ayri veritabani: saatlik fangfrisch'te urlhaus kapali oldugu icin, ayni
+  # veritabanini kullansaydi "kapali saglayici" diye listeyi silerdi
+  # (fangfrisch cleanup = automatic).
   systemd.tmpfiles.rules = [ "d /var/lib/secrets 0700 root root -" ];
 
-  # nixpkgs hatasi (e713fda5, 1 Aralik 2026): anahtar dosyasi verilince modul
-  # ExecStart'a "--conf $RUNTIME_DIRECTORY/fangfrisch.conf" yaziyor. systemd
-  # kelimenin ICINDEKI degiskeni sadece ${...} bicimiyle acar; bu yazimda
-  # "RUNTIME_DIRECTORY/fangfrisch.conf"un tamamini degisken adi sanip bos
-  # birakiyor, fangfrisch "action required" deyip cikiyordu (status=2).
-  # nixpkgs duzeltince bu satir silinebilir (zarari yok, ayni komut).
-  systemd.services.clamav-fangfrisch.serviceConfig.ExecStart = lib.mkForce
-    "${pkgs.fangfrisch}/bin/fangfrisch --conf \${RUNTIME_DIRECTORY}/fangfrisch.conf refresh";
+  systemd.services.thorns-urlhaus = let
+    template = pkgs.writeText "thorns-urlhaus.conf" ''
+      [DEFAULT]
+      db_url = sqlite:////var/lib/clamav/fangfrisch-urlhaus.sqlite
+      local_directory = /var/lib/clamav
+      log_level = INFO
+
+      [urlhaus]
+      enabled = yes
+      max_size = 60MB
+      interval = 1m
+    '';
+  in {
+    description = "URLhaus ClamAV list, manual download (abuse.ch)";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    unitConfig.ConditionPathExists = "/var/lib/secrets/urlhaus.key";
+    script = ''
+      set -euo pipefail
+      umask 0077
+      conf="$RUNTIME_DIRECTORY/fangfrisch.conf"
+      { cat ${template}
+        printf 'auth_key = %s\n' "$(head -n1 "$CREDENTIALS_DIRECTORY/urlhaus-auth-key")"
+      } > "$conf"
+      if [ ! -f /var/lib/clamav/fangfrisch-urlhaus.sqlite ]; then
+        ${pkgs.fangfrisch}/bin/fangfrisch --conf "$conf" initdb
+      fi
+      ${pkgs.fangfrisch}/bin/fangfrisch --conf "$conf" refresh
+    '';
+    serviceConfig = {
+      Type = "oneshot";
+      User = "clamav";
+      Group = "clamav";
+      StateDirectory = "clamav";
+      RuntimeDirectory = "thorns-urlhaus";
+      RuntimeDirectoryMode = "0700";
+      LoadCredential = "urlhaus-auth-key:/var/lib/secrets/urlhaus.key";
+      PrivateTmp = true;
+      PrivateDevices = true;
+      Nice = 19;
+      IOSchedulingClass = "idle";
+    };
+  };
 
   # Acilis: nixpkgs'in modulu clamd'yi imza guncellemesinin (freshclam) BITMESINE
   # siraliyor; freshclam acilista internetten indirme yapiyor (29 Kasim 2026

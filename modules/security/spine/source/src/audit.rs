@@ -85,6 +85,11 @@ fn classify(key: &str, from_store: bool, failed: bool) -> (String, &'static str)
     (title, sev)
 }
 
+/// systemd-tmpfiles from the Nix store (boot, rebuild: our own tmpfiles rules).
+fn is_store_tmpfiles(exe: &str) -> bool {
+    exe.starts_with("/nix/store/") && exe.rsplit('/').next() == Some("systemd-tmpfiles")
+}
+
 /// Programs from the Nix store that legitimately write /var/lib/nocer.
 fn expected_nocer_writer(exe: &str) -> bool {
     exe.starts_with("/nix/store/")
@@ -146,6 +151,13 @@ pub fn handle_event(hub: &Hub, ev: &AuditEvent) {
     if key == "nocer" && expected_nocer_writer(&exe) {
         // NOCER itself and systemd-tmpfiles touch /var/lib/nocer on every
         // boot and rebuild (policy merge, permission checks). Logged, not shown.
+        sev = "info";
+    } else if matches!(key, "autostart" | "user-systemd") && is_store_tmpfiles(&exe) {
+        // tmpfiles rules of THORNS itself, on every boot and rebuild: the
+        // watched directories ("d") and hyprland.nix's starter config ("C" =
+        // copy only if missing, so the attempt fails when the file exists:
+        // 1 Dec 2026, "Autostart entry changed (failed) ... hyprland.conf").
+        // Root, from the Nix store, our own config. Logged, not shown.
         sev = "info";
     }
     let dk = format!("audit|{key}|{sev}|{}", if key == "boot" { "" } else { target.as_str() });
@@ -346,6 +358,20 @@ mod tests {
         let ev = read_events(&p.events).unwrap();
         let sev: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
         assert_eq!(sev, vec!["info", "info", "notice", "warn"]);
+    }
+
+    #[test]
+    fn our_tmpfiles_rules_are_not_autostart_alarms() {
+        let p = Paths::temp("tmpfiles");
+        let hub = Hub::new(p.clone());
+        let tmpfiles = "/nix/store/4hkhxjgvcdww7ahaiwnld5klv4m7f6py-systemd-262.2/bin/systemd-tmpfiles";
+        run(&hub, 1, "autostart", tmpfiles, "\"/home/m-arts/.config/hypr/hyprland.conf\"", "no");
+        run(&hub, 2, "user-systemd", tmpfiles, "\"/home/m-arts/.local/share/systemd/user\"", "yes");
+        // a fake "systemd-tmpfiles" outside the store is still shown
+        run(&hub, 3, "autostart", "/tmp/x/systemd-tmpfiles", "\"/home/m-arts/.config/autostart/a.desktop\"", "yes");
+        let ev = read_events(&p.events).unwrap();
+        let sev: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
+        assert_eq!(sev, vec!["info", "info", "warn"]);
     }
 
     #[test]
