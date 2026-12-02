@@ -102,7 +102,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). Ses soketleri (PipeWire / Pulse) kısıtsız verilir: program ses çalar, **mikrofonu da kaydedebilir** (LRUN ile açılan oyunlarda sesli sohbet çalışsın diye; CELL'deki gibi kısıtlı soket yok). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
 - **Disk şifreleme (LUKS) yok, bilinçli karar.** Değerli kişisel veri bu diskte tutulmuyor ve şifreleme her açılışta zaman alır. Ama şifresiz diskte giriş şifresi dosyaları korumaz: SSD başka bir bilgisayara takılınca bir flash bellek gibi okunur. Disk kaybolur ya da çalınırsa hemen: tarayıcı oturumlarını kapat, GitHub deploy key'ini sil, kayıtlı Wi-Fi şifrelerini değiştir.
 - **USBGuard yok.** Sistemin kendi SSD'sini kilitliyordu.
-- **SKIN SEVER'de kill switch tamamen kapalı.** Giriş sayfası açıkken diğer uygulamalar da tünelsiz çıkabilir; SEVER'i kısa tut (10 dk sonra kendiliğinden kapanır).
+- **SKIN SEVER'de kill switch tamamen kapalı.** Giriş sayfası açıkken diğer uygulamalar da tünelsiz çıkabilir; SEVER'i kısa tut (10 dk sonra kendiliğinden kapanır). Kill switch tek başına kapatılırsa (`sudo SKIN ROT KS`, `sudo SKIN SEVER TUN KS`) zamanlayıcı yoktur, kendisi kapanmaz; kapalı kaldıkça bekçi 30 dk sonra, sonra saatte bir `KILLSWITCH STILL OFF` bildirimi gönderir (SKIN 0.2.1).
 
 ### Yanlış alarmlar
 
@@ -211,7 +211,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
 | Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler |
 | Nix store bütünlük kontrolü | Ayın ilk Pazarı 15:30 | Bütün `/nix/store`'u okur |
-| SKIN bekçisi (`skin-watch`) | Sürekli (3 sn) | Kill switch kurallarını durumla eşit tutar, SEVER / ROT zamanlayıcısını işletir, tüneli ve DNS'i izler |
+| SKIN bekçisi (`skin-watch`) | Sürekli (3 sn) | Kill switch kurallarını durumla eşit tutar, SEVER / ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
 | NERV açılış taraması (`nerv-boot`) | Her açılış | Sürücüsü eksik parçaları bağlar, girişte uygun GRUB girdisini bildirir |
 
 **Pazar kuralı:** haftalık ve aylık işler Pazar evde çalışır. Pazar saatinde bilgisayar kapalıysa ve aynı gün sonra açılırsa iş yine yapılır; Pazartesi'ye sarkarsa **atlanır** (birim "skipped" görünür, hata değil) ve bir sonraki Pazar yapılır. Böylece okul bilgisayarında hiçbir bakım işi çalışmaz.

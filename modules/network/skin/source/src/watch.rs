@@ -3,6 +3,7 @@
 //!     if a firewall reload removed it, and follows Proton's endpoints)
 //!   - seals the membrane when a SEVER / ROT timer runs out
 //!   - watches the tunnel and DNS, reports a new network
+//!   - reminds while the kill switch is off by hand (it has no timer)
 //!
 //! Every finding becomes an event for the user's notifier.
 
@@ -14,6 +15,9 @@ use crate::state::{self, State};
 use crate::sys::{self, p};
 
 const TICK_MS: u64 = 3000;
+/// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
+const KS_FIRST_S: u64 = 30 * 60;
+const KS_EVERY_S: u64 = 60 * 60;
 
 #[derive(Default)]
 struct Watch {
@@ -28,6 +32,8 @@ struct Watch {
     dns_fails: u32,
     dns_severed: bool,
     last_dns_check: u64,
+    ks_off_seen: Option<u64>,
+    ks_reminded: Option<u64>,
 }
 
 pub fn run() -> i32 {
@@ -182,5 +188,81 @@ fn tick(w: &mut Watch) {
                 w.dns_severed = true;
             }
         }
+    }
+
+    // 6. KILLSWITCH off by hand. SKIN SEVER KS / ROT KS has no timer and
+    //    stays until SKIN SEAL KS, so it is not forgotten: a reminder after
+    //    30 min, then every hour. Nothing is changed, it only reminds.
+    if let Some(since) = ks_off_by_hand(&st) {
+        // 0 = the state file has no time: count from when the watcher saw it.
+        let off = if since > 0 { since } else { *w.ks_off_seen.get_or_insert(now) };
+        if ks_reminder_due(off, now, w.ks_reminded) {
+            w.ks_reminded = Some(now);
+            state::event(
+                &format!("KILLSWITCH STILL OFF ── {}", sys::duration(now.saturating_sub(off))),
+                &format!("{} by hand, no timer · traffic can leave outside the tunnel · sudo SKIN SEAL KS", st.mode(Layer::Ks).done_word()),
+                false,
+            );
+        }
+    } else {
+        w.ks_off_seen = None;
+        w.ks_reminded = None;
+    }
+}
+
+/// When the kill switch went off by hand (0 = unknown). None while it is
+/// sealed, and while a whole SEVER / ROT runs: its timer seals it anyway.
+fn ks_off_by_hand(st: &State) -> Option<u64> {
+    (st.mode(Layer::Ks) != Mode::Seal && st.timer.is_none()).then(|| st.since[Layer::Ks.index()])
+}
+
+/// First reminder KS_FIRST_S after the kill switch went off, then one every
+/// KS_EVERY_S after the last.
+fn ks_reminder_due(off_since: u64, now: u64, last: Option<u64>) -> bool {
+    match last {
+        None => now.saturating_sub(off_since) >= KS_FIRST_S,
+        Some(t) => now.saturating_sub(t) >= KS_EVERY_S,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ks(mode: Mode, since: u64, timer: Option<(Mode, u64)>) -> State {
+        let mut st = State::default();
+        st.modes[Layer::Ks.index()] = mode;
+        st.since[Layer::Ks.index()] = since;
+        st.timer = timer;
+        st
+    }
+
+    #[test]
+    fn only_a_kill_switch_off_by_hand_is_reminded() {
+        assert_eq!(ks_off_by_hand(&State::default()), None);
+        assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, None)), Some(1000));
+        assert_eq!(ks_off_by_hand(&ks(Mode::Rot, 1000, None)), Some(1000));
+        // a whole SEVER / ROT seals itself when its timer runs out
+        assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, Some((Mode::Sever, 1600)))), None);
+        assert_eq!(ks_off_by_hand(&ks(Mode::Rot, 1000, Some((Mode::Rot, 2800)))), None);
+    }
+
+    #[test]
+    fn reminder_after_30_min_then_every_hour() {
+        let off = 10_000;
+        // silent for the first 30 minutes
+        assert!(!ks_reminder_due(off, off, None));
+        assert!(!ks_reminder_due(off, off + KS_FIRST_S - 1, None));
+        // the first one at 30 minutes
+        assert!(ks_reminder_due(off, off + KS_FIRST_S, None));
+        let first = off + KS_FIRST_S;
+        // then silent for an hour (one tick later, 59:59 later)
+        assert!(!ks_reminder_due(off, first + 3, Some(first)));
+        assert!(!ks_reminder_due(off, first + KS_EVERY_S - 1, Some(first)));
+        // and again after an hour
+        assert!(ks_reminder_due(off, first + KS_EVERY_S, Some(first)));
+        // a clock that went back does not fire it
+        assert!(!ks_reminder_due(off, off - 60, None));
+        assert!(!ks_reminder_due(off, first - 60, Some(first)));
     }
 }

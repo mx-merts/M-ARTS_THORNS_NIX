@@ -1,4 +1,4 @@
-# SKIN-0.2.0 — Network Membrane
+# SKIN-0.2.1 — Network Membrane
 
 > THORNS'un derisi: dış dünyayla aradaki zar. Ağ güvenliğinin bütün katmanlarını tek komutla sıkar ya da gevşetir. SPINE güvenliği izler, NERV donanımı; SKIN ağı.
 
@@ -6,7 +6,7 @@
 
 | Parça | Ne zaman | Ne yapar |
 | --- | --- | --- |
-| `skin-watch` servisi | Her açılışta, ağdan önce (root) | KILLSWITCH ve LAN kurallarını durumla eşit tutar, SEVER/ROT zamanlayıcısını işletir, tüneli ve DNS'i izler |
+| `skin-watch` servisi | Her açılışta, ağdan önce (root) | KILLSWITCH ve LAN kurallarını durumla eşit tutar, SEVER/ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
 | `skin-notify` servisi | Giriş boyunca (kullanıcı) | Bekçinin olaylarını bildirime çevirir |
 | `SKIN` komutu | Sen çalıştırınca | Durumu gösterir, katmanları değiştirir |
 
@@ -38,7 +38,7 @@ sudo SKIN DISTRUST         # artık değil
 SKIN HELP
 ```
 
-Komut yapısı: **`SKIN <DURUM> [KATMAN..]`**. Katman verilmezse bütün deri değişir (zamanlayıcılı); verilirse sadece o katmanlar (zamanlayıcısız, sen geri alana kadar kalır). Uzun/kısa ad, büyük/küçük harf fark etmez; kısa adlar (`TUN`, `KS`, `ID`) sadece komut yazarken kullanılır, ekranda ve bildirimlerde hep tam ad görünür. Okumak herkese açık; değiştirmek `sudo` ister.
+Komut yapısı: **`SKIN <DURUM> [KATMAN..]`**. Katman verilmezse bütün deri değişir (zamanlayıcılı); verilirse sadece o katmanlar (zamanlayıcısız, sen geri alana kadar kalır; kill switch böyle kapalı kalırsa bekçi hatırlatır, aşağıda Bildirimler). Uzun/kısa ad, büyük/küçük harf fark etmez; kısa adlar (`TUN`, `KS`, `ID`) sadece komut yazarken kullanılır, ekranda ve bildirimlerde hep tam ad görünür. Okumak herkese açık; değiştirmek `sudo` ister.
 
 ## Katmanlar
 
@@ -54,7 +54,7 @@ Komut yapısı: **`SKIN <DURUM> [KATMAN..]`**. Katman verilmezse bütün deri de
 
 - **DNS:** SEAL `dnscrypt-proxy`'yi başlatır, bağlantının DNS ayarını geri yükler (`nmcli device reapply`) ve kartların DNS "varsayılan yol"unu kapatır (`resolvectl default-route <arayüz> false`): NetworkManager her kartı varsayılan yol yapıyor, resolved da sorguları dnscrypt'in yanında modemin (ISP'nin) şifresiz DNS'ine gönderiyordu. Kill switch açıkken bunlar tutuluyordu, kapalıyken sızıyordu. NetworkManager her yeniden bağlanmada ayarı geri açtığı için bekçi 3 sn'de bir kapatır. SEVER/ROT onu durdurur ve sorguları ağın DNS'ine verir (`resolvectl domain <arayüz> ~.`, `default-route true`). Giriş sayfaları ancak böyle açılır: sayfanın adresini sadece ağın DNS'i bilir.
 - **TUNNEL:** `warp-cli connect / disconnect`. Bağlanması en fazla 15 sn beklenir.
-- **KILLSWITCH ve LAN:** tek bir nftables tablosu, `inet skin`. Her değişiklikte bütünüyle, tek işlemde yeniden kurulur. **Çıkan** trafiğe bakar; gelen bağlantıları NixOS güvenlik duvarı her durumda kapalı tutar. **Fail-closed (0.2.0):** sadece loopback, tüneller (çekirdekteki türü `tun` ya da `wireguard` olan arayüzler: WARP, Proton) ve libvirt köprüleri (`virbr*`) serbest; **geri kalan her arayüz kart sayılır** ve süzülür. 0.1.0'a kadar tersiydi: sadece SKIN'in tanıdığı kartlar süzülüyordu; USB modem (wwan), PPP, macvlan gibi tanımadığı arayüzler ve yeni takılan USB Ethernet / telefon paylaşımı bir sonraki tura (3 sn) kadar korumasızdı. Artık yeni bir arayüz ilk paketinden itibaren tutulur. Kill switch açıkken kartlardan sadece şunlar çıkabilir: adres alma (DHCP, IPv6 komşu keşfi), WARP'ın kendi uç noktaları ve bağlantı kontrolleri (üç Cloudflare adresine yalnızca 80. port), şifreli DNS sunucuları ve Proton'un uç noktası (kernel WireGuard: `wg show`; Proton protocols / Stealth: etkin VPN bağlantısının ayarlarındaki `"endpoint"`). Gerisi reddedilir ve sayılır (`SKIN KS` → HELD); neyin tutulduğu çekirdek günlüğüne de yazılır, dakikada en fazla 10 satır: `sudo journalctl -k -g skin-ks` (`DST=` hedef, `DPT=` port, `UID=` hangi kullanıcı).
+- **KILLSWITCH ve LAN:** tek bir nftables tablosu, `inet skin`. Her değişiklikte bütünüyle, tek işlemde yeniden kurulur. **Çıkan** trafiğe bakar; gelen bağlantıları NixOS güvenlik duvarı her durumda kapalı tutar. **Fail-closed (0.2.0):** sadece loopback, tüneller (çekirdekteki türü `tun` ya da `wireguard` olan arayüzler: WARP, Proton) ve libvirt köprüleri (`virbr*`) serbest; **geri kalan her arayüz kart sayılır** ve süzülür. 0.1.0'a kadar tersiydi: sadece SKIN'in tanıdığı kartlar süzülüyordu; USB modem (wwan), PPP, macvlan gibi tanımadığı arayüzler ve yeni takılan USB Ethernet / telefon paylaşımı bir sonraki tura (3 sn) kadar korumasızdı. Artık yeni bir arayüz ilk paketinden itibaren tutulur. Kill switch açıkken kartlardan sadece şunlar çıkabilir: adres alma (DHCP, IPv6 komşu keşfi; DHCPv6 sadece istemci portundan, 546 → 547, yerel ağdaki sunuculara: `ff02::1:2` grubu ya da `fe80::` adresleri. 0.2.0'a kadar 547. porta giden her UDP paketi her yere geçiyordu), WARP'ın kendi uç noktaları ve bağlantı kontrolleri (üç Cloudflare adresine yalnızca 80. port), şifreli DNS sunucuları ve Proton'un uç noktası (kernel WireGuard: `wg show`; Proton protocols / Stealth: etkin VPN bağlantısının ayarlarındaki `"endpoint"`). Gerisi reddedilir ve sayılır (`SKIN KS` → HELD); neyin tutulduğu çekirdek günlüğüne de yazılır, dakikada en fazla 10 satır: `sudo journalctl -k -g skin-ks` (`DST=` hedef, `DPT=` port, `UID=` hangi kullanıcı).
 - **Sanal makineler (0.1.0):** tablonun ikinci zinciri `routed`, bilgisayarın başkası için **yönlendirdiği** trafiğe bakar: virt-manager / libvirt sanal makineleri (NAT, `virbr0`). Aynı iki katman orada da işler: LAN kapalıysa VM yerel ağa ulaşamaz, kill switch açıkken VM'in trafiği karttan doğrudan çıkamaz (WARP bağlıyken tünelden çıkar). VM'ler için ayrıcalık yok: DHCP, WARP ve DNS istisnaları sadece bilgisayarın kendisi için. Tutulan VM trafiği: `sudo journalctl -k -g skin-ks-fwd`. Ayrıca kartlardan **gelen** yeni bağlantılar hiçbir zaman yönlendirilmez (`skin: not a router`): libvirt yönlendirmeyi açınca okul ağındaki biri THORNS'u yönlendirici olarak kullanamasın. ROT'ta bu zincir de yoktur.
 - **IDENTITY:** MAC, NetworkManager'da **bellekte ve geçici olarak** değişir (`nmcli connection modify --temporary`), diske hiçbir şey yazılmaz. Değişiklik Wi-Fi'ı yeniden bağlar. Normal hâli `privacy.nix`'te: MAC her ağda farklı. Wi-Fi'da her açılışta da yeni; aynı açılış içinde kopup bağlanınca aynı kalır (kafe girişi kaybolmasın diye). Ethernet'te açılıştan açılışa sabit: her açılışta değişen MAC'e bazı modemlerin DHCP'si cevap vermiyordu (ana README, "Ethernet bazı açılışlarda IP alamıyor").
 
@@ -95,6 +95,7 @@ Kendi kanalı var (SPINE ve NERV'den bağımsız). Gönderdikleri:
 - `KILLSWITCH SEVERED` / `KILLSWITCH SEALED` — kurallar yüklenemedi / yine yüklendi
 - `SEVER EXPIRED ── SEALED` — zamanlayıcı doldu, deri kendiliğinden kapandı
 - `UNKNOWN NETWORK ── <ağ>` — bilinmeyen bir Wi-Fi'a bağlandın
+- `KILLSWITCH STILL OFF ── 30:00` — kill switch tek başına kapatıldı (`SKIN SEVER KS`, `SKIN ROT KS`, `SKIN SEVER TUN KS`) ve hâlâ kapalı: zamanlayıcısı yok, kendisi kapanmaz. İlki 30 dk sonra, sonra saatte bir (`1h 30m`, `2h 30m` ...). Bekçi hiçbir şeyi değiştirmez, sadece hatırlatır; geri açmak: `sudo SKIN SEAL KS`. Bütün deri SEVER / ROT iken gelmez (onun zamanlayıcısı var). rebuild.sh güncelleme boyunca WARP'ı kapattıysa ve derleme 30 dk'yı geçerse bu da gelir; betik bitince kill switch kendisi geri açılır
 
 Ne göndereceğini görmek için: `SKIN NOTIFY --DRY` (açık kalır, Ctrl+C ile çık).
 

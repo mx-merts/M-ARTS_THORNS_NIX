@@ -88,7 +88,9 @@ pub fn ruleset(plan: &Plan) -> String {
     r += PASS;
     // Getting an address must always work.
     r += "\t\tudp sport 68 udp dport 67 accept\n";
-    r += "\t\tudp dport 547 accept\n";
+    // DHCPv6: only from the client port, to the servers' multicast group
+    // (ff02::1:2) or a server's link-local address; not to port 547 anywhere.
+    r += "\t\tip6 daddr { ff02::1:2, fe80::/10 } udp sport 546 udp dport 547 accept\n";
     r += "\t\ticmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report } accept\n";
 
     // LAN layer.
@@ -213,6 +215,16 @@ mod tests {
         assert!(r.contains("skin: LAN isolated"));
         assert!(r.contains("skin: outside the tunnel"));
         assert!(r.contains("ip daddr @warpcheck4 tcp dport 80 accept"));
+    }
+
+    #[test]
+    fn dhcpv6_passes_only_on_the_link() {
+        let n = net(false);
+        let r = ruleset(&Plan { ks: Mode::Seal, lan: Mode::Seal, net: &n, wg: &[] });
+        assert!(r.contains("ip6 daddr { ff02::1:2, fe80::/10 } udp sport 546 udp dport 547 accept"));
+        // port 547 alone (any address, any source port) no longer passes
+        assert!(!r.contains("\t\tudp dport 547 accept"));
+        assert_eq!(r.matches("dport 547").count(), 1);
     }
 
     #[test]
