@@ -9,6 +9,9 @@
 #  - Oturum D-Bus'i ve /run/user/<uid> GIZLI: systemd --user'a "disarida
 #    calistir" diyemez, KWallet'tan sifre isteyemez. Sadece Wayland, X11
 #    yetki dosyasi (XAUTHORITY), PipeWire ve Pulse soketleri verilir.
+#    PipeWire/Pulse kisitsiz: program ses calar, MIKROFONU da kaydedebilir
+#    (LRUN ile acilan oyunlarda sesli sohbet calissin diye; CELL'deki gibi
+#    kisitli soket yok, README "Bilerek acik birakilanlar").
 #  - Ag, GPU, /tmp, USB diskler (/run/media) acik: oyun ve araclar calissin.
 # --full: eski davranis (tam ev erisimi), sadece guvenilen dosyalar icin.
 # Bu bir dosya kalkani; tam izolasyon (ayri cekirdek / ag) icin CELL veya VM.

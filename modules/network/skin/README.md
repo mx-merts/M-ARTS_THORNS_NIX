@@ -48,7 +48,7 @@ Komut yapısı: **`SKIN <DURUM> [KATMAN..]`**. Katman verilmezse bütün deri de
 | `TUNNEL` | `TUN` | WARP bağlı, bütün trafik içinden | WARP kapalı | WARP kapalı |
 | `KILLSWITCH` | `KS` | Tünelin dışına hiçbir şey çıkmaz | Kapalı | Kapalı |
 | `LAN` | `LAN` | Bilinmeyen ağda sadece modem; bilinen ağda açık | Sadece modem | Açık |
-| `IDENTITY` | `ID` | MAC ağa ve açılışa göre farklı, bilgisayar adı gönderilmez | Değişmez | Gerçek MAC + bilgisayar adı |
+| `IDENTITY` | `ID` | MAC her ağda farklı (Wi-Fi'da her açılışta da yeni), bilgisayar adı gönderilmez | Değişmez | Gerçek MAC + bilgisayar adı |
 
 ### Nasıl yapıldıkları
 
@@ -56,7 +56,7 @@ Komut yapısı: **`SKIN <DURUM> [KATMAN..]`**. Katman verilmezse bütün deri de
 - **TUNNEL:** `warp-cli connect / disconnect`. Bağlanması en fazla 15 sn beklenir.
 - **KILLSWITCH ve LAN:** tek bir nftables tablosu, `inet skin`. Her değişiklikte bütünüyle, tek işlemde yeniden kurulur. **Çıkan** trafiğe bakar; gelen bağlantıları NixOS güvenlik duvarı her durumda kapalı tutar. **Fail-closed (0.2.0):** sadece loopback, tüneller (çekirdekteki türü `tun` ya da `wireguard` olan arayüzler: WARP, Proton) ve libvirt köprüleri (`virbr*`) serbest; **geri kalan her arayüz kart sayılır** ve süzülür. 0.1.0'a kadar tersiydi: sadece SKIN'in tanıdığı kartlar süzülüyordu; USB modem (wwan), PPP, macvlan gibi tanımadığı arayüzler ve yeni takılan USB Ethernet / telefon paylaşımı bir sonraki tura (3 sn) kadar korumasızdı. Artık yeni bir arayüz ilk paketinden itibaren tutulur. Kill switch açıkken kartlardan sadece şunlar çıkabilir: adres alma (DHCP, IPv6 komşu keşfi), WARP'ın kendi uç noktaları ve bağlantı kontrolleri (üç Cloudflare adresine yalnızca 80. port), şifreli DNS sunucuları ve Proton'un uç noktası (kernel WireGuard: `wg show`; Proton protocols / Stealth: etkin VPN bağlantısının ayarlarındaki `"endpoint"`). Gerisi reddedilir ve sayılır (`SKIN KS` → HELD); neyin tutulduğu çekirdek günlüğüne de yazılır, dakikada en fazla 10 satır: `sudo journalctl -k -g skin-ks` (`DST=` hedef, `DPT=` port, `UID=` hangi kullanıcı).
 - **Sanal makineler (0.1.0):** tablonun ikinci zinciri `routed`, bilgisayarın başkası için **yönlendirdiği** trafiğe bakar: virt-manager / libvirt sanal makineleri (NAT, `virbr0`). Aynı iki katman orada da işler: LAN kapalıysa VM yerel ağa ulaşamaz, kill switch açıkken VM'in trafiği karttan doğrudan çıkamaz (WARP bağlıyken tünelden çıkar). VM'ler için ayrıcalık yok: DHCP, WARP ve DNS istisnaları sadece bilgisayarın kendisi için. Tutulan VM trafiği: `sudo journalctl -k -g skin-ks-fwd`. Ayrıca kartlardan **gelen** yeni bağlantılar hiçbir zaman yönlendirilmez (`skin: not a router`): libvirt yönlendirmeyi açınca okul ağındaki biri THORNS'u yönlendirici olarak kullanamasın. ROT'ta bu zincir de yoktur.
-- **IDENTITY:** MAC, NetworkManager'da **bellekte ve geçici olarak** değişir (`nmcli connection modify --temporary`), diske hiçbir şey yazılmaz. Değişiklik Wi-Fi'ı yeniden bağlar. Normal hâli `privacy.nix`'te: MAC her ağda farklı ve her açılışta yeni; aynı açılış içinde kopup bağlanınca aynı kalır (kafe girişi kaybolmasın diye).
+- **IDENTITY:** MAC, NetworkManager'da **bellekte ve geçici olarak** değişir (`nmcli connection modify --temporary`), diske hiçbir şey yazılmaz. Değişiklik Wi-Fi'ı yeniden bağlar. Normal hâli `privacy.nix`'te: MAC her ağda farklı. Wi-Fi'da her açılışta da yeni; aynı açılış içinde kopup bağlanınca aynı kalır (kafe girişi kaybolmasın diye). Ethernet'te açılıştan açılışa sabit: her açılışta değişen MAC'e bazı modemlerin DHCP'si cevap vermiyordu (ana README, "Ethernet bazı açılışlarda IP alamıyor").
 
 ## Kafede: giriş sayfası
 
@@ -150,9 +150,9 @@ Kitty'de başlık **ᛊᛕᛁȠ** olarak çizilir: ᛊ (rün sowilo), ᛕ (rün,
 | `source/src/model.rs` | Katman ve durum tanımları |
 | `source/src/sys.rs` | Dosya okuma, süre sınırlı komut çalıştırma |
 
-## Sınırlar (0.0.1)
+## Sınırlar
 
 - SEVER'de kill switch tamamen kapalı. "Sadece giriş penceresi çıksın, diğer uygulamalar beklesin" (ayrı Firefox profili + nftables cgroup kuralı) sonraki sürümde.
 - TUNNEL katmanı sadece WARP'ı yönetir; Proton elle bağlanır (yukarıda).
 - Bilinen ağ sadece Wi-Fi adıyla (SSID) tanınır; Ethernet her zaman "bilinmeyen".
-- Bilinen ağda da MAC her açılışta yenidir.
+- Bilinen Wi-Fi ağında da MAC her açılışta yenidir.

@@ -124,7 +124,7 @@ fn write_firefox_policy(idx: &Index) -> io::Result<()> {
     let mut root: serde_json::Value = fs::read_to_string(firefox_base_policy_file())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .filter(|v: &serde_json::Value| v.get("policies").map_or(false, |p| p.is_object()))
+        .filter(|v: &serde_json::Value| v.get("policies").is_some_and(|p| p.is_object()))
         .unwrap_or_else(|| serde_json::json!({ "policies": {} }));
 
     root["policies"]["Certificates"] = serde_json::json!({
@@ -171,7 +171,7 @@ fn trigger_rebuild() {
 
 // ───────────────────────── NSS depolari ─────────────────────────
 
-/// Programin adi ve surumu: "NOCER-0.0.2".
+/// Programin adi ve surumu (Cargo.toml'dan), or. "NOCER-0.0.4".
 const NAME_VERSION: &str = concat!("NOCER-", env!("CARGO_PKG_VERSION"));
 
 /// Tek bir NSS islemi sonucunda kullaniciya gosterilecek ozet.
@@ -645,7 +645,7 @@ fn list_certs() -> io::Result<()> {
         println!("(no certificates)");
         return Ok(());
     }
-    println!("{:<6} {:<10} {}", "ID", "STATUS", "NAME");
+    println!("{:<6} {:<10} NAME", "ID", "STATUS");
     println!("{}", "─".repeat(50));
     for c in &idx.certs {
         let s = if c.enabled { "● enabled" } else { "○ disabled" };
@@ -779,10 +779,8 @@ fn tui_loop<B: Backend + io::Write>(terminal: &mut Terminal<B>) -> io::Result<()
                         }
                     }
 
-                    KeyCode::Char('d') | KeyCode::Char('D') => {
-                        if !idx.certs.is_empty() {
-                            app.mode = Mode::ConfirmDelete { idx: app.selected };
-                        }
+                    KeyCode::Char('d') | KeyCode::Char('D') if !idx.certs.is_empty() => {
+                        app.mode = Mode::ConfirmDelete { idx: app.selected };
                     }
 
                     _ => {}

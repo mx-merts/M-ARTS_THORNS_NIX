@@ -34,6 +34,9 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | KDE'ye özel ayarlar | `modules/desktop/kde.nix` |
 | Kullanıcı ayarları | `modules/users/m-arts.nix` |
 | Önyükleyici / çekirdek | `modules/core/boot.nix` |
+| GRUB teması / menü adları | `modules/desktop/grub-theme.nix`, `modules/core/boot-menu.nix` |
+| Sanal makine (virt-manager / libvirt) | `modules/virtualisation/vm.nix` |
+| İzole Linux hücresi (CELL) | `modules/virtualisation/cell/` |
 | Ağ / makine adı (hostname) | `modules/core/networking.nix` |
 | Saat dilimi / dil / klavye | `modules/core/locale.nix` |
 | Makineye özel ayar | `hosts/portable/default.nix` içinde `specialisation` |
@@ -47,17 +50,19 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | `rebuild.sh` | Etkileşimli rebuild betiği |
 | `push.sh` | Değişiklikleri GitHub'a yedekleyen betik |
 | `hosts/portable/` | Bu makinenin profili ve donanım taraması |
-| `modules/core/` | Sistemin iskeleti (`boot`, `nix-settings`, `locale`, `networking`) |
+| `modules/core/` | Sistemin iskeleti (`boot`, `boot-menu`, `nix-settings`, `locale`, `networking`) |
 | `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, gizlilik ve TCP ayarları, SKIN |
 | `modules/hardware/` | Fiziksel donanım (ses, Bluetooth, çevre birimleri, sensörler, Excalibur sürücüsü, NERV) |
 | `modules/hardware/gpu/` | NVIDIA girdileri: ortak ayarlar (`nvidia-common`), yeni kartlar (`nvidia`), eski kartlar (`nvidia-legacy`), bu laptop (`prime`) |
 | `modules/security/` | Güvenlik katmanları (aşağıdaki "Güvenlik" bölümüne bakın) |
-| `modules/desktop/` | Masaüstü (KDE, Hyprland + Serpantinum), SDDM (Wayland) ve teması, terminal |
+| `modules/desktop/` | Masaüstü (KDE, Hyprland + Serpantinum), SDDM (Wayland) ve teması, GRUB teması, terminal |
 | `modules/services/` | Arka plan servisleri (yazıcı, Flatpak) |
-| `modules/programs/` | Amaca göre ayrılmış kullanıcı paketleri (`base`, `shell`, `cli-tools`, `neovim`, `jrun`, `lrun`, `cscan`) |
+| `modules/programs/` | Amaca göre ayrılmış kullanıcı paketleri (`base`, `shell`, `cli-tools`, `neovim`, `jrun`, `lrun`, `run-shield`, `cscan`) |
 | `modules/apps/` | Geliştirme, oyun, ofis, tasarım ve günlük kullanım uygulamaları |
 | `modules/users/` | Kullanıcı tanımları |
+| `modules/virtualisation/` | Sanal makineler (`vm.nix`: libvirt / virt-manager) ve CELL hücreleri |
 | `assets/sddm/pixel-night-city/` | SDDM giriş ekranı teması (`pixel-night-city`) dosyaları |
+| `assets/grub/` | GRUB teması fotoğrafı (`thorns.png`) |
 
 ## Özel modüller
 
@@ -83,16 +88,18 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 | LKRG | Çalışan kernel'in ve süreç yetkilerinin bütünlüğünü izler; yetki yükseltme girişimlerini yakalar. **Sadece log modunda** çalışır | `lkrg.nix` |
 | AIDE | `/boot` ve kalıcılık noktalarındaki değişiklikleri yakalar | `aide/` |
 | auditd | Kritik dosyalara ve modül yüklemelerine kimin dokunduğunu kaydeder | `auditing.nix` |
-| ClamAV | Downloads, Desktop ve USB'yi anlık tarar. Haftalık `/home` taraması yapar. fangfrisch ile Sanesecurity imzalarını da ekler | `scanning.nix` |
+| ClamAV | Downloads, Desktop ve USB'yi anlık tarar. Haftalık `/home` taraması yapar. fangfrisch ile Sanesecurity imzalarını da ekler. URLhaus listesi (~30 MB, şu an yayılan zararlılar) sadece elle: `rebuild.sh` güncellemede boyutlarıyla sorar | `scanning.nix` |
 | Oyun sandbox'ı | Lutris ve Heroic Flatpak'te ev dizinine erişemez; sadece oyun klasörlerini (`~/OYUNLAR`, `~/GAMES`, `~/Games`), USB'yi ve kendi klasörlerini görür (Lutris ayrıca İndirilenler'i salt okunur). Kalkanın dışında komut çalıştıramazlar (Lutris'in `flatpak-spawn --host` izni kapalı). Bir oyun ya da hileyle gelen token çalıcı Discord, Firefox ve `~/.ssh` dosyalarını göremez | `flatpak.nix` |
 | Firefox | Telemetri kapalı, sadece HTTPS, takip koruması, uBlock Origin, Safe Browsing kilitli, punycode adresler açıkça gösterilir, PDF içindeki JavaScript kapalı | `firefox.nix` |
-| Ağ | Şifreli ve zararlı alan adı filtreli DNS (Cloudflare Security + Quad9). LLMNR, mDNS ve DHCP'de hostname gönderimi kapalı. Ping'e cevap verilmez. MAC adresi her ağda farklı ve her açılışta yeni | `network/`, `firewall.nix` |
+| Ağ | Şifreli ve zararlı alan adı filtreli DNS (Cloudflare Security + Quad9). LLMNR, mDNS ve DHCP'de hostname gönderimi kapalı. Ping'e cevap verilmez. MAC adresi her ağda farklı (Wi-Fi'da her açılışta da yeni) | `network/`, `firewall.nix` |
 | SKIN kill switch | Wi-Fi ve Ethernet'ten WARP tünelinin dışına hiçbir şey çıkmaz (WARP'ın kendisi, şifreli DNS ve adres alma hariç). Bilinmeyen ağda yerel ağa (LAN) sadece modem açık. Ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir | `network/skin/` |
+| Bellek ve konum | Çöken programların bellek dökümü (core dump) diske yazılmaz; konum servisi (GeoClue) kapalı | `hardening.nix`, `privacy.nix` |
+| Sanal makineler | Kullanıcı `libvirtd` grubunda değil (o grup şifresiz root demek); virt-manager bir kez şifre sorar | `vm.nix` |
 | sudo-rs | Bellek açısından güvenli, Rust ile yazılmış `sudo` | `hosts/portable/default.nix` |
 
 ### Bilerek açık bırakılanlar
 
-- **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
+- **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). Ses soketleri (PipeWire / Pulse) kısıtsız verilir: program ses çalar, **mikrofonu da kaydedebilir** (LRUN ile açılan oyunlarda sesli sohbet çalışsın diye; CELL'deki gibi kısıtlı soket yok). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
 - **Disk şifreleme (LUKS) yok, bilinçli karar.** Değerli kişisel veri bu diskte tutulmuyor ve şifreleme her açılışta zaman alır. Ama şifresiz diskte giriş şifresi dosyaları korumaz: SSD başka bir bilgisayara takılınca bir flash bellek gibi okunur. Disk kaybolur ya da çalınırsa hemen: tarayıcı oturumlarını kapat, GitHub deploy key'ini sil, kayıtlı Wi-Fi şifrelerini değiştir.
 - **USBGuard yok.** Sistemin kendi SSD'sini kilitliyordu.
 - **SKIN SEVER'de kill switch tamamen kapalı.** Giriş sayfası açıkken diğer uygulamalar da tünelsiz çıkabilir; SEVER'i kısa tut (10 dk sonra kendiliğinden kapanır).
@@ -132,9 +139,9 @@ Amaç, sistemin takıldığı her makineye uyum sağlaması. Linux çekirdeği d
 | Girdi | Ne zaman seçilir | Sürücü |
 | --- | --- | --- |
 | **DESK** | Intel / AMD ekran kartlı ve NVIDIA'sız her makine. NVIDIA'lı makinede de açılır (açık kaynak nouveau ile, düşük performans) | Çekirdek içi |
-| **NVIDIA** | RTX 20 / GTX 16 (Turing, 2018) ve sonrası, RTX 50 dahil | 595, açık modül |
+| **NVIDIA** | RTX 20 / GTX 16 (Turing, 2018) ve sonrası, RTX 50 dahil | nixpkgs'in kararlı (production) sürücüsü, açık modül (Aralık 2026: 620) |
 | **NVIDIA-L** | GTX 900 / GTX 1000 (Maxwell 2014, Pascal 2016) ve Volta | 580 (LTSB, Ağustos 2028'e kadar), kapalı modül |
-| **PRIME** | Yalnızca bu laptop (RTX 4050 Max-Q + Raptor Lake-P): NVIDIA girdisi + bu makinenin `busId`'leri | 595, açık modül |
+| **PRIME** | Yalnızca bu laptop (RTX 4050 Max-Q + Raptor Lake-P): NVIDIA girdisi + bu makinenin `busId`'leri | NVIDIA ile aynı |
 
 - **Hangisini seçeceğini bilmiyorsan** DESK ile aç: NERV ekran kartına bakıp girişte doğru girdiyi söyler (`NVIDIA PASCAL DETECTED ── NVIDIA-L RECOMMENDED`). Terminalde `NERV GPU` aynı öneriyi gösterir.
 - **DESK** ana yapılandırmanın kendisidir, specialisation değildir.
@@ -168,6 +175,8 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 > **Not:** Bu depo GitHub'a, sadece bu repoya erişimi olan bir **deploy key** ile (`/root/.ssh/`) bağlanır. Bu yüzden git komutları `sudo` ile çalıştırılmalıdır. Anahtarın sadece yorumunu değiştirmek için `ssh-keygen -c -C "yeni yorum" -f <dosya>` kullanın; anahtarı yeniden üretirseniz yeni anahtarı GitHub'a da eklemeniz gerekir.
 
+> **Not:** Sistem her zaman `rebuild.sh` ile güncellenir. `nh` kurulu (paket arama, eski nesilleri temizleme gibi işler için), ama **`nh os switch` / `nh os boot` kullanmayın:** sayacı, `flake.lock` yedeğini, 3. parti girdi incelemesini, WARP duraklatmayı ve AIDE'nin `/boot` kaydını atlar. GRUB'da `DEV` adlı bir girdi çıkar, AIDE ertesi gün `/boot` için yanlış alarm verir.
+
 > **Not:** Neovim ayarları (`~/.config/nvim`, LazyVim) için rebuild gerekmez; `sudo /etc/nixos/push.sh` onları `dotfiles/nvim` altına yedekler. Rebuild yalnızca sistem paketleri (`neovim.nix`) için gerekir.
 
 ## Rebuild akışı
@@ -175,7 +184,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 `rebuild.sh` etkileşimli çalışır ve her aşamada onay ister. Tüm onay sorularında yalnızca Enter'a basmak "hayır" anlamına gelir (güvenli varsayılan).
 
 1. **Git hazırlığı:** Tüm değişiklikler (yeni dosyalar dahil) `git add -A` ile eklenir. Flake'ler yalnızca git'in bildiği dosyaları görür; bu sayede yeni bir modül dosyası eklediğinizde `path does not exist` hatası almazsınız. Git durumu gösterilir ve onay istenir. Ardından rebuild kilidi alınır (aynı anda iki rebuild çalışmasın diye) ve AIDE `/boot`'u kontrol eder.
-2. **Güncelleme (isteğe bağlı):** `y` derseniz bütün flake girdileri (`nix flake update`) ve Flatpak uygulamaları güncellenir. Enter'a basarsanız mevcut sürümlerle devam edilir. Güncelleme kurulmazsa (derleme başarısız olursa, işlemi iptal ederseniz, Ctrl+C'ye basarsanız ya da terminal penceresi kapanırsa) `flake.lock` kendiliğinden eski haline döner; bozuk bir güncelleme repoda kalmaz. WARP bağlıysa ikinci bir soru gelir: güncelleme ve derleme boyunca WARP ile kill switch kapatılsın mı (Enter = kapatma). WARP üzerinden büyük indirmeler yavaş; Nix her indirilen dosyanın hash'ini doğruladığı için güvenlik kaybı yok, sadece hangi sunuculara (cache.nixos.org, GitHub, crates.io) bağlanıldığı görünür. Betik nasıl biterse bitsin (başarı, hata, Ctrl+C, terminal penceresinin kapanması) WARP ve kill switch sonunda geri açılır (`SKIN SEAL TUN KS`); özette `WARP` satırı. Terminal kapanmışsa ekran olmadığı için özet `/var/log/thorns-rebuild.log` dosyasına yazılır.
+2. **Güncelleme (isteğe bağlı):** `y` derseniz bütün flake girdileri (`nix flake update`) ve Flatpak uygulamaları güncellenir. Enter'a basarsanız mevcut sürümlerle devam edilir. nixpkgs dışındaki girdiler (Serpantinum, nix-flatpak, Excalibur sürücüsü, GRUB teması; kodları root olarak ya da çekirdekte çalışır) değiştiyse eski → yeni commit, tarih ve GitHub karşılaştırma bağlantısıyla listelenir ve ikinci bir `y` istenir; Enter derseniz onlar eski sürümde kalır, sadece nixpkgs güncellenir. Ardından URLhaus listesi (ClamAV) şu anki, yeni ve sonraki boyutlarıyla ayrıca sorulur. Güncelleme kurulmazsa (derleme başarısız olursa, işlemi iptal ederseniz, Ctrl+C'ye basarsanız ya da terminal penceresi kapanırsa) `flake.lock` kendiliğinden eski haline döner; bozuk bir güncelleme repoda kalmaz. WARP bağlıysa ikinci bir soru gelir: güncelleme ve derleme boyunca WARP ile kill switch kapatılsın mı (Enter = kapatma). WARP üzerinden büyük indirmeler yavaş; Nix her indirilen dosyanın hash'ini doğruladığı için güvenlik kaybı yok, sadece hangi sunuculara (cache.nixos.org, GitHub, crates.io) bağlanıldığı görünür. Betik nasıl biterse bitsin (başarı, hata, Ctrl+C, terminal penceresinin kapanması) WARP ve kill switch sonunda geri açılır (`SKIN SEAL TUN KS`); özette `WARP` satırı. Terminal kapanmışsa ekran olmadığı için özet `/var/log/thorns-rebuild.log` dosyasına yazılır.
 3. **Dry rebuild (`dry-activate`):** Yapılandırma tamamen derlenir ve bir değişiklik raporu verilir, ancak **hiçbir şey uygulanmaz**. Bu aşama başarısız olursa rebuild yapılmaz ve `push` atlanır.
 4. **Rebuild:** Bir hedef menüsü çıkar: DESK, NVIDIA, NVIDIA-L, PRIME (Enter = şu an açık olan) ya da "sadece GRUB" (bir sonraki açılışta uygulanır). GRUB her zaman ana yapılandırmadan kurulur ve hemen ardından AIDE `/boot` için yeni bir referans kaydı alır; sonra seçilen hedef çalışan oturuma uygulanır.
 5. **Push:** Onay verilirse değişiklikler GitHub'a gönderilir.
@@ -196,6 +205,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 | --- | --- | --- |
 | Güncelleme | Sadece elle | `rebuild.sh` güncelleme sorusunda `y`. Otomatik haftalık güncelleme 29 Kasım 2026'da kaldırıldı: açılışta kaçırılan güncellemeyi başlatıp kullanırken RAM'i dolduruyordu |
 | fangfrisch (ek ClamAV imzaları) | Saatlik | |
+| URLhaus listesi (ClamAV) | Sadece elle | `rebuild.sh` güncellemede sorar ya da `sudo systemctl start thorns-urlhaus`. Anahtar `/var/lib/secrets/urlhaus.key` (repoda değil) |
 | AIDE kontrolü | Günlük | Hafif: sadece `/boot` ve birkaç kalıcılık noktası |
 | ClamAV `/home` taraması | Pazar 14:00 | Sadece log tutar |
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
@@ -212,7 +222,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 - **LKRG ve modül yükleme yarışı:** LKRG kendini kurarken (~1 sn) çekirdeğe yeni modül yüklenemiyor, o an yüklenen modüller düşüyor. `systemd-modules-load` ile aynı anda yüklenince `nvidia_uvm` ve `kvm_intel` `Interrupted system call` ile düştü; okul bilgisayarında (ThinkCentre M920s) SOF ses sürücüsünün ses çiplerinin sürücülerini istediği ana denk geldi (`codec probe error, ret: -2`), ses kartı hiç oluşmadı. `lkrg.nix`: LKRG artık açılıştan 30 sn sonra, udev kuyruğu boşalınca bir zamanlayıcıyla yüklenir (açılışı geciktirmez). Yine olursa: `sudo NERV AUD 1 RESET`.
 - **Flatpak oyunları NVIDIA'da açılmıyor (`vr -3`):** `nvidia_uvm` yüklü değilse Vulkan aygıtı oluşturulamaz. Flatpak bu modülü kendisi yükleyemediği için modül açılışta yüklenir (açık modülde NixOS'un NVIDIA modülü bunu kendisi yapar; kapalı modülde `nvidia` yüklenince otomatik gelir).
-- **Flatpak'te HTTPS indirmeleri takılıyor:** `SSL_CERT_FILE` değişkeni `/run/nocer-ca-bundle.crt` dosyasını gösteriyor, ama `/run` Flatpak'in içinden görünmüyor. Bu yüzden dosya oyun başlatıcılarına salt okunur olarak açılır (`flatpak.nix`).
+- **Flatpak'te HTTPS indirmeleri takılıyor:** `SSL_CERT_FILE` değişkeni `/run/nocer-ca-bundle.crt` dosyasını gösteriyor, ama `/run` Flatpak'in içinden görünmüyor. Bu yüzden dosya bütün Flatpak uygulamalarına salt okunur olarak açılır (`flatpak.nix`, genel izin; Heroic'in izinleri sıfırlandığı için orada ayrıca).
 - **Flatpak izinleri ancak uygulama yeniden başlayınca geçerli olur:** önce `flatpak kill <uygulama>`. Kullanıcı seviyesindeki geçici izinleri temizlemek için `flatpak override --user --reset <uygulama>`.
 - **`!home` dar izinleri kapatmaz:** Flatpak'te bir izni kaldırmak, manifestin ayrıca verdiği daha dar yolları (`~/.steam`, `~/.local/share/applications` gibi) kaldırmaz. Heroic bu yüzden `!host:reset` ile başlar (bütün dosya izinleri sıfırlanır, sonra sadece gerekenler açılır); Lutris'in manifesti zaten dar. Gerçek izinler: `flatpak info --show-permissions <uygulama>`.
 - **`flatpak.nix`'ten silinen bir izin geri gelmez:** nix-flatpak ayarları birleştirerek yazar; Nix'ten kaldırılan ayar `/var/lib/flatpak/overrides/<uygulama>` dosyasında kalır, önceki nesle dönmek de onu değiştirmez. Uygulamanın kendi izinlerine dönmek için `sudo flatpak override --reset <uygulama>` (sonraki rebuild Nix'teki ayarları yeniden yazar).

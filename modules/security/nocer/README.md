@@ -1,4 +1,4 @@
-# NOCER-0.0.3 — NixOS Runtime Certificate Manager
+# NOCER-0.0.4 — NixOS Runtime Certificate Manager
 
 > **NO**S + **CER**tificate. Okul/kurumsal ağ sertifikalarını (MEB gibi) terminal üzerinden anlık aç/kapa yapmak için yazılmış hafif bir Rust aracıdır.
 
@@ -19,7 +19,7 @@ Açık bir sertifikayı kullananlar:
 | `/run/nocer-ca-bundle.crt` | curl, git, python, node, nix ve `SSL_CERT_FILE` okuyan her şey | Ortam değişkenleri (anında) |
 | Firefox | Firefox | Politika (`Certificates.Install`); Firefox'u yeniden başlatınca |
 | `~/.pki/nssdb` | Electron/Chromium uygulamaları: Discord, VS Code, Spotify, Obsidian | `certutil` ile eklenir (depo varsa) |
-| Flatpak oyun başlatıcıları | Lutris, Heroic | Bundle salt okunur bağlanır (`flatpak.nix`) |
+| Flatpak uygulamaları | Hepsi (Lutris ve Heroic dahil) | Bundle salt okunur bağlanır (`flatpak.nix`: genel izin; Heroic'in izinleri sıfırlandığı için orada ayrıca) |
 
 ### Kapatınca gerçekten kapanır
 
@@ -35,7 +35,7 @@ Firefox, politikayla eklenen sertifikayı profilinin kendi deposuna **kalıcı o
 ```bash
 nocer                         # TUI (okuma); değişiklik için: sudo nocer
 nocer list                    # sertifikaları listele
-nocer --version               # NOCER-0.0.3
+nocer --version               # NOCER-0.0.4
 
 sudo nocer add ~/Downloads/MEB_SERTIFIKASI.cer
 sudo nocer enable MEB_SERTIFIKASI.cer
@@ -70,3 +70,7 @@ Seçenekler (`modules/security/nocer/default.nix`):
 - Ortam değişkenleri yeni açılan programlarda geçerlidir; açık bir program bundle dosyasını her bağlantıda yeniden okumuyorsa yeniden başlatılmalıdır.
 - Firefox değişikliği ancak yeniden başlatınca görür.
 - `~/.pki/nssdb` hiç oluşmamışsa (Electron uygulaması hiç açılmamışsa) oraya eklenmez.
+
+## Lisans
+
+0.0.4'ten beri THORNS'un geri kalanı gibi **CC BY-NC-SA 4.0** (0.0.3'e kadar paket bilgilerinde yanlışlıkla MIT yazıyordu). Ayrıntılar: [ana README](../../../README.md#lisans).

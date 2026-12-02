@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | `nerv-boot` servisi | Her açılışta bir kez (root) | Sürücüsü olduğu hâlde bağlanmamış parçaları bağlar, sonucu `/run/nerv/boot`'a yazar |
 | `nerv-notify` servisi | Her girişte bir kez (kullanıcı) | Söylenecek bir şey varsa bildirim gönderir; her şey yolundaysa sessiz kalır |
+| `nerv-watch` zamanlayıcısı | Girişten 45 sn sonra, sonra 2 dk'da bir (kullanıcı) | Takılan (`⚠ STUCK`) parça arar, her takılmayı bir kez bildirir (aşağıda) |
 | `NERV` komutu | Sen çalıştırınca | Bütün parçaları listeler, tek tek yönetir |
 
 **Makine hafızası yoktur.** `/run/nerv` tmpfs'tedir; her açılışta NERV makineyi sıfırdan tanır. Sistem bir sürü farklı bilgisayara takılacağı için bilinçli olarak böyle.

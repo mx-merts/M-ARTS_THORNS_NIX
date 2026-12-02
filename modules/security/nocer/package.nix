@@ -10,7 +10,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "nocer";
-  version = "0.0.3";
+  version = "0.0.4";
 
   src = ./source;
 
@@ -30,9 +30,9 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "NOCER-0.0.3: NixOS runtime certificate manager";
+    description = "NOCER-0.0.4: NixOS runtime certificate manager";
     homepage = "https://github.com/mx-merts/M-ARTS_THORNS_NIX";
-    license = licenses.mit;
+    license = licenses.cc-by-nc-sa-40;
     mainProgram = "nocer";
   };
 }

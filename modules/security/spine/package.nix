@@ -14,7 +14,7 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [ makeWrapper ];
 
-  # The unit tests (cargo test, 19 of them) were run during development. They
+  # The unit tests (cargo test, 28 of them) were run during development. They
   # read /etc/passwd and use temp directories, which the Nix build sandbox does
   # not reliably provide, so they are not part of the package build.
   doCheck = false;

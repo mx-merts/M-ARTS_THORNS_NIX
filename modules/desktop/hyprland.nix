@@ -117,9 +117,11 @@ in
   ];
 
   # config'i yalnızca yoksa kopyala ("C" = copy if not exists)
+  # ~/.config/hypr klasörünü security/auditing.nix oluşturur (denetim kuralı
+  # o klasörün var olmasına bağlı); burada da yazılınca systemd-tmpfiles her
+  # açılışta "Duplicate line for path" notu düşüyordu.
   systemd.tmpfiles.rules = [
     "d /home/m-arts/.config        0700 m-arts users -"
-    "d /home/m-arts/.config/hypr   0755 m-arts users -"
     "C /home/m-arts/.config/hypr/hyprland.conf 0644 m-arts users - ${starterConfig}"
   ];
 }
