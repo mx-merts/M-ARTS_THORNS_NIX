@@ -10,13 +10,16 @@ let
       LOG=/var/log/cscan.log
 
       usage() {
-        echo "kullanim: sudo CSCAN <mod> [--TERMINATE]"
-        echo "  -ROT        root (/) taranir, /home haric"
-        echo "  -BOT        /boot taranir"
-        echo "  -HOME       /home taranir"
-        echo "  -RAW        hepsi: / + /home + /boot + harici diskler"
-        echo "  <yol>       verilen yol(lar) taranir"
-        echo "  --TERMINATE bulunan tehditleri KALICI olarak siler"
+        echo "kullanim: sudo CSCAN <mod> [--SKIP <yol>]... [--FAST] [--TERMINATE]"
+        echo "  -ROT          root (/) taranir, /home haric"
+        echo "  -BOT          /boot taranir"
+        echo "  -HOME         /home taranir"
+        echo "  -RAW          hepsi: / + /home + /boot + harici diskler"
+        echo "  <yol>         verilen yol(lar) taranir"
+        echo "  --SKIP <yol>  bu yol ve altindakiler taranmaz (birden fazla kez verilebilir)"
+        echo "  --FAST        kisayol: /nix/store, /var/lib/flatpak ve"
+        echo "                /home/*/.local/share/flatpak atlanir"
+        echo "  --TERMINATE   bulunan tehditleri KALICI olarak siler"
       }
 
       if [ "$(id -u)" -ne 0 ]; then
@@ -25,19 +28,52 @@ let
       fi
 
       TERMINATE=0
+      FAST=0
+      SKIPS=()
       ARGS=()
-      for a in "$@"; do
-        case "''${a^^}" in
+      while [ $# -gt 0 ]; do
+        case "''${1^^}" in
           --TERMINATE|-TERMINATE) TERMINATE=1 ;;
-          *) ARGS+=("$a") ;;
+          --FAST|-FAST) FAST=1 ;;
+          --SKIP=*|-SKIP=*) SKIPS+=("''${1#*=}") ;;
+          --SKIP|-SKIP)
+            if [ $# -lt 2 ]; then
+              echo "CSCAN: --SKIP icin bir yol gerekli." >&2
+              exit 1
+            fi
+            SKIPS+=("$2")
+            shift
+            ;;
+          *) ARGS+=("$1") ;;
         esac
+        shift
       done
+
+      if [ "$FAST" -eq 1 ]; then
+        for d in /nix/store /var/lib/flatpak /home/*/.local/share/flatpak; do
+          if [ -e "$d" ]; then SKIPS+=("$d"); fi
+        done
+      fi
 
       if [ ''${#ARGS[@]} -eq 0 ]; then
         usage
         exit 1
       fi
       set -- "''${ARGS[@]}"
+
+      SKIPREAL=()
+      for s in "''${SKIPS[@]}"; do
+        if [ ! -e "$s" ]; then
+          echo "CSCAN: uyari: atlanacak yol bulunamadi, yok sayildi: $s" >&2
+          continue
+        fi
+        r="$(realpath "$s")"
+        if [ "$r" = "/" ]; then
+          echo "CSCAN: --SKIP / hicbir sey taramaz, reddedildi." >&2
+          exit 1
+        fi
+        SKIPREAL+=("$r")
+      done
 
       MODE="''${1^^}"
       MODE="''${MODE#-}"
@@ -94,6 +130,35 @@ let
           ;;
       esac
 
+      SKIPPED=0
+      if [ ''${#SKIPREAL[@]} -gt 0 ]; then
+        BEFORE="$(wc -l < "$TMP/all")"
+        printf '%s\n' "''${SKIPREAL[@]}" > "$TMP/skip"
+        awk -v skipfile="$TMP/skip" -v cntfile="$TMP/skipcount" '
+          BEGIN {
+            while ((getline line < skipfile) > 0) {
+              sub(/\/+$/, "", line)
+              if (line != "") { n++; skip[n] = line; cnt[n] = 0 }
+            }
+            close(skipfile)
+          }
+          {
+            for (i = 1; i <= n; i++) {
+              if ($0 == skip[i] || index($0, skip[i] "/") == 1) { cnt[i]++; next }
+            }
+            print
+          }
+          END {
+            for (i = 1; i <= n; i++) print cnt[i], skip[i] > cntfile
+          }
+        ' "$TMP/all" > "$TMP/kept"
+        mv "$TMP/kept" "$TMP/all"
+        SKIPPED=$(( BEFORE - $(wc -l < "$TMP/all") ))
+        while read -r c p; do
+          echo "ATLANDI: $p ($c dosya)"
+        done < "$TMP/skipcount"
+      fi
+
       if [ "$TERMINATE" -eq 1 ]; then
         echo "UYARI: --TERMINATE aktif, bulunan tehditler tarama sonunda SILINECEK."
       fi
@@ -103,7 +168,11 @@ let
         echo "Taranacak dosya yok."
         exit 0
       fi
-      echo "Toplam $TOTAL dosya, $JOBS paralel is parcacigi. Hicbir sey atlanmiyor."
+      if [ ''${#SKIPREAL[@]} -eq 0 ]; then
+        echo "Toplam $TOTAL dosya, $JOBS paralel is parcacigi. Hicbir sey atlanmiyor."
+      else
+        echo "Toplam $TOTAL dosya, $JOBS paralel is parcacigi. $SKIPPED dosya ATLANDI (yukaridaki --SKIP yollari)."
+      fi
 
       split -l "$CHUNK" -d -a 5 "$TMP/all" "$TMP/chunk."
       START="$(date +%s)"
@@ -115,6 +184,22 @@ let
             'clamdscan --fdpass --infected --no-summary --file-list="$1" > "$1.out" 2>&1; echo $? > "$1.rc"' _ {}
       ) &
       BG=$!
+
+      SHOWPATH=0
+      if [ -t 1 ]; then SHOWPATH=1; fi
+      FRONT=0
+      CURPATH=""
+
+      current_path() {
+        local cf
+        while :; do
+          printf -v cf '%s/chunk.%05d' "$TMP" "$FRONT"
+          [ -e "$cf.rc" ] || break
+          FRONT=$((FRONT + 1))
+        done
+        CURPATH=""
+        if [ -f "$cf" ]; then read -r CURPATH < "$cf" || true; fi
+      }
 
       progress() {
         DONE=0
@@ -128,6 +213,17 @@ let
         BAR="$(printf '%*s' "$FILLED" "" | tr ' ' '#')"
         printf '\r\033[K[%-30s] %3d%%  %d/%d  tehdit: %s  %ds' \
           "$BAR" "$PCT" "$DONE" "$TOTAL" "$INFECTED" "$(( $(date +%s) - START ))"
+        if [ "$SHOWPATH" -eq 1 ]; then
+          current_path
+          read -r _ COLS < <(stty size 2>/dev/null || echo "0 80")
+          if [ "$COLS" -lt 30 ]; then COLS=80; fi
+          WMAX=$((COLS - 12))
+          P="''${CURPATH//[[:cntrl:]]/}"
+          if [ ''${#P} -gt "$WMAX" ]; then
+            P="...''${P: -$((WMAX - 3))}"
+          fi
+          printf '\n\033[K  su an: %s\033[A' "$P"
+        fi
       }
 
       while kill -0 "$BG" 2>/dev/null; do
@@ -136,6 +232,7 @@ let
       done
       wait "$BG" || true
       progress
+      if [ "$SHOWPATH" -eq 1 ]; then printf '\n\033[K'; fi
       echo ""
 
       END_DATE="$(date '+%Y:%m:%d %H:%M:%S')"
@@ -194,6 +291,7 @@ let
       echo "----------- SCAN SUMMARY -----------"
       echo "Engine version: ''${ENGINE:-bilinmiyor}"
       echo "Scanned files: $TOTAL"
+      echo "Skipped files: $SKIPPED"
       echo "Infected files: $FOUND_COUNT"
       echo "Removed files: $REMOVED"
       echo "Remove failed: $REMOVE_FAILED"
