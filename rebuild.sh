@@ -271,6 +271,7 @@ do_rebuild() {
 
 echo ""
 echo "=============== 1/6 GIT PREP ==============="
+/etc/nixos/push.sh --sync-nvim-only || true
 git -C /etc/nixos add -A
 echo "--- git status ---"
 git -C /etc/nixos status
@@ -671,13 +672,13 @@ echo "=============== 5/6 GIT PUSH ================"
 read -r -p "Commit message (empty = automatic date-time): " COMMIT_MSG
 echo ""
 if [ -n "$COMMIT_MSG" ]; then
-  if /etc/nixos/push.sh "$COMMIT_MSG"; then
+  if /etc/nixos/push.sh --no-nvim-sync "$COMMIT_MSG"; then
     PUSH_RESULT="SUCCESS"
   else
     PUSH_RESULT="FAILED"
   fi
 else
-  if /etc/nixos/push.sh; then
+  if /etc/nixos/push.sh --no-nvim-sync; then
     PUSH_RESULT="SUCCESS"
   else
     PUSH_RESULT="FAILED"

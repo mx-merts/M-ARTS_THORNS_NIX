@@ -116,7 +116,7 @@ fn help() {
 
   Membranes: BARE (crun, shares the THORNS kernel)  WALL (krun microVM, own kernel)
   Channels : NET WIN AUD MIC CAM GPU SHR BUS USB   (BARE: all but BUS; WALL: NET SHR)
-  SNAP/RESET/SPLIT/FEED/EJECT need the cell asleep.
+  SNAP/RESET/SPLIT/FEED/EJECT/EXPORT need the cell asleep.
   Cells live in ~/.local/share/cell/<name>; SHR folder is ~/Cells/<name>.",
         bold("CELL")
     );

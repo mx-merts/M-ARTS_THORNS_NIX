@@ -61,19 +61,28 @@ in
         # Things that run at login
         ++ watch "${home}/.config/autostart" "autostart"
         ++ watch "${home}/.config/hypr" "autostart"
+        ++ watch "${home}/.config/environment.d" "autostart"
+        ++ watch "${home}/.config/plasma-workspace/env" "autostart"
+        ++ watch "${home}/.config/plasma-workspace/shutdown" "autostart"
         ++ watch "${home}/.local/share/applications" "autostart"
         ++ watch "${home}/.config/systemd/user" "user-systemd"
-        ++ watch "${home}/.local/share/systemd/user" "user-systemd";
+        ++ watch "${home}/.local/share/systemd/user" "user-systemd"
+        ++ watch "${home}/.ssh" "user-ssh";
     };
   };
 
   # The watched directories must exist for their rules to load.
   systemd.tmpfiles.rules = [
     "d /root/.ssh                       0700 root   root  -"
+    "d ${home}/.ssh                     0700 m-arts users -"
     "d ${home}/.config/autostart        0755 m-arts users -"
     "d ${home}/.config/systemd          0755 m-arts users -"
     "d ${home}/.config/systemd/user     0755 m-arts users -"
     "d ${home}/.config/hypr             0755 m-arts users -"
+    "d ${home}/.config/environment.d    0755 m-arts users -"
+    "d ${home}/.config/plasma-workspace 0755 m-arts users -"
+    "d ${home}/.config/plasma-workspace/env      0755 m-arts users -"
+    "d ${home}/.config/plasma-workspace/shutdown 0755 m-arts users -"
     "d ${home}/.local                   0755 m-arts users -"
     "d ${home}/.local/share             0755 m-arts users -"
     "d ${home}/.local/share/applications 0755 m-arts users -"

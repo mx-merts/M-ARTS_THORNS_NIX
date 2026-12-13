@@ -586,9 +586,12 @@ fn parse_desktop(text: &str) -> Desktop {
     d
 }
 
-/// Exec satirindan %f %U gibi alan kodlarini atar.
+/// Exec satirindan %f %U (tirnakli "%f" / '%U' dahil) alan kodlarini atar.
 fn clean_exec(exec: &str) -> String {
-    exec.split_whitespace().filter(|t| !t.starts_with('%')).collect::<Vec<_>>().join(" ")
+    exec.split_whitespace()
+        .filter(|t| !t.trim_matches(['"', '\'']).starts_with('%'))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn export(cell: &Cell, args: &[String]) -> Result<(), String> {
@@ -604,6 +607,7 @@ pub fn export(cell: &Cell, args: &[String]) -> Result<(), String> {
         println!("{} {} removed from the menu", cyan("EXPORT"), app);
         return Ok(());
     }
+    require_asleep(cell, "EXPORT")?;
     if !cell.cfg.has(Channel::Win) {
         println!("  {}", yellow(&format!("{} has no WIN channel: the app will not open a window (CELL {} OPEN WIN)", cell.cfg.name, cell.cfg.name)));
     }
@@ -799,6 +803,7 @@ mod tests {
         let d = parse_desktop("[Desktop Entry]\nName=Wireshark\nExec=wireshark %f\nIcon=org.wireshark.Wireshark\n[Desktop Action x]\nName=Other\n");
         assert_eq!(d.name.as_deref(), Some("Wireshark"));
         assert_eq!(clean_exec(d.exec.as_deref().unwrap()), "wireshark");
+        assert_eq!(clean_exec("app --open \"%U\" '%f'"), "app --open");
         assert_eq!(d.icon.as_deref(), Some("org.wireshark.Wireshark"));
     }
 

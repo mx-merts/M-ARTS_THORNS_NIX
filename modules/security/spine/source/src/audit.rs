@@ -70,6 +70,7 @@ pub fn kv(text: &str) -> HashMap<String, String> {
 fn classify(key: &str, from_store: bool, failed: bool) -> (String, &'static str) {
     let (mut title, mut sev) = match key {
         "ssh" => ("/root/.ssh changed".to_string(), if from_store { "warn" } else { "crit" }),
+        "user-ssh" => ("~/.ssh changed".to_string(), "warn"),
         "boot" => ("Boot partition changed".to_string(), if from_store { "notice" } else { "crit" }),
         "nocer" => ("NOCER state changed".to_string(), if from_store { "notice" } else { "warn" }),
         "autostart" => ("Autostart entry changed".to_string(), "warn"),
@@ -152,7 +153,7 @@ pub fn handle_event(hub: &Hub, ev: &AuditEvent) {
         // NOCER itself and systemd-tmpfiles touch /var/lib/nocer on every
         // boot and rebuild (policy merge, permission checks). Logged, not shown.
         sev = "info";
-    } else if matches!(key, "autostart" | "user-systemd") && is_store_tmpfiles(&exe) {
+    } else if matches!(key, "autostart" | "user-systemd" | "user-ssh") && is_store_tmpfiles(&exe) {
         // tmpfiles rules of THORNS itself, on every boot and rebuild: the
         // watched directories ("d") and hyprland.nix's starter config ("C" =
         // copy only if missing, so the attempt fails when the file exists:
@@ -367,11 +368,14 @@ mod tests {
         let tmpfiles = "/nix/store/4hkhxjgvcdww7ahaiwnld5klv4m7f6py-systemd-262.2/bin/systemd-tmpfiles";
         run(&hub, 1, "autostart", tmpfiles, "\"/home/m-arts/.config/hypr/hyprland.conf\"", "no");
         run(&hub, 2, "user-systemd", tmpfiles, "\"/home/m-arts/.local/share/systemd/user\"", "yes");
+        run(&hub, 3, "user-ssh", tmpfiles, "\"/home/m-arts/.ssh\"", "yes");
         // a fake "systemd-tmpfiles" outside the store is still shown
-        run(&hub, 3, "autostart", "/tmp/x/systemd-tmpfiles", "\"/home/m-arts/.config/autostart/a.desktop\"", "yes");
+        run(&hub, 4, "autostart", "/tmp/x/systemd-tmpfiles", "\"/home/m-arts/.config/autostart/a.desktop\"", "yes");
+        run(&hub, 5, "user-ssh", STORE, "\"/home/m-arts/.ssh/authorized_keys\"", "yes");
         let ev = read_events(&p.events).unwrap();
         let sev: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
-        assert_eq!(sev, vec!["info", "info", "warn"]);
+        assert_eq!(sev, vec!["info", "info", "info", "warn", "warn"]);
+        assert_eq!(ev[4]["title"], "~/.ssh changed");
     }
 
     #[test]

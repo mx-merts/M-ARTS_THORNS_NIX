@@ -41,10 +41,12 @@ in
         "/home/m-arts/Desktop"
         "/run/media"
       ];
-      OnAccessPrevention = true;
+      # Asenkron anlik tarama: Dolphin'i bloklamaz, zararliyi SPINE'a bildirir.
+      OnAccessPrevention = false;
       OnAccessExcludeUname = "clamav";
       OnAccessExcludeRootUID = true;
-      OnAccessMaxFileSize = "100M";  # anlik tarama siniri (ClamAV varsayilani 5M)
+      OnAccessMaxFileSize = "25M";   # anlik tarama siniri (buyuk arsivler kuyrugu tikamasin)
+      ConcurrentDatabaseReload = true;
 
     };
 
@@ -145,8 +147,12 @@ in
     after = [ "clamav-daemon.service" ];
     requires = [ "clamav-daemon.service" ];
     script = ''
-      ${pkgs.clamav}/bin/clamdscan --config-file=/etc/clamav/clamd.conf \
-        --fdpass --multiscan --infected /home/m-arts || true
+      list="$(${pkgs.coreutils}/bin/mktemp)"
+      trap '${pkgs.coreutils}/bin/rm -f "$list"' EXIT
+      ${pkgs.findutils}/bin/find /home/m-arts -xdev '(' -path /home/m-arts/.local/share/cell -o -path /home/m-arts/.local/share/Trash -o -path /home/m-arts/.cache -o -path /home/m-arts/Games -o -path /home/m-arts/OYUNLAR -o -path /home/m-arts/GAMES -o -path /home/m-arts/.local/share/Steam -o -path /home/m-arts/.var/app ')' -prune -o -type f -print > "$list" 2>/dev/null || true
+      if [ -s "$list" ]; then
+        ${pkgs.clamav}/bin/clamdscan --config-file=/etc/clamav/clamd.conf --fdpass --infected --file-list="$list" || true
+      fi
     '';
     serviceConfig = {
       Type = "oneshot";

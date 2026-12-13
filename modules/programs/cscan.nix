@@ -6,24 +6,27 @@ let
     runtimeInputs = with pkgs; [ clamav findutils coreutils gnugrep gawk ];
     text = ''
       CHUNK="''${CSCAN_CHUNK:-200}"
-      JOBS="''${CSCAN_JOBS:-8}"
+      JOBS="''${CSCAN_JOBS:-6}"
       LOG=/var/log/cscan.log
 
       usage() {
-        echo "kullanim: sudo CSCAN <mod> [--SKIP <yol>]... [--FAST] [--TERMINATE]"
-        echo "  -ROT          root (/) taranir, /home haric"
-        echo "  -BOT          /boot taranir"
-        echo "  -HOME         /home taranir"
-        echo "  -RAW          hepsi: / + /home + /boot + harici diskler"
-        echo "  <yol>         verilen yol(lar) taranir"
-        echo "  --SKIP <yol>  bu yol ve altindakiler taranmaz (birden fazla kez verilebilir)"
-        echo "  --FAST        kisayol: /nix/store, /var/lib/flatpak ve"
-        echo "                /home/*/.local/share/flatpak atlanir"
-        echo "  --TERMINATE   bulunan tehditleri KALICI olarak siler"
+        echo "Usage: sudo CSCAN <mode|path...> [--SKIP <path>]... [--FAST] [--TERMINATE]"
+        echo ""
+        echo "Modes:"
+        echo "  -ROT          Scan root (/), excluding /home"
+        echo "  -BOT          Scan /boot"
+        echo "  -HOME         Scan /home"
+        echo "  -RAW          Scan everything: / + /home + /boot + removable media"
+        echo "  <path...>     Scan specific file(s) or directory(ies)"
+        echo ""
+        echo "Options:"
+        echo "  --SKIP <path> Skip path and its subtree (repeatable)"
+        echo "  --FAST        Skip /nix/store and Flatpak install directories"
+        echo "  --TERMINATE   Permanently delete detected threats after scan"
       }
 
       if [ "$(id -u)" -ne 0 ]; then
-        echo "CSCAN: root gerekli, 'sudo CSCAN ...' ile calistir." >&2
+        echo "CSCAN: root required (run: sudo CSCAN ...)" >&2
         exit 1
       fi
 
@@ -38,7 +41,7 @@ let
           --SKIP=*|-SKIP=*) SKIPS+=("''${1#*=}") ;;
           --SKIP|-SKIP)
             if [ $# -lt 2 ]; then
-              echo "CSCAN: --SKIP icin bir yol gerekli." >&2
+              echo "CSCAN: --SKIP requires a path." >&2
               exit 1
             fi
             SKIPS+=("$2")
@@ -64,12 +67,12 @@ let
       SKIPREAL=()
       for s in "''${SKIPS[@]}"; do
         if [ ! -e "$s" ]; then
-          echo "CSCAN: uyari: atlanacak yol bulunamadi, yok sayildi: $s" >&2
+          echo "CSCAN: warning: skip path not found, ignored: $s" >&2
           continue
         fi
         r="$(realpath "$s")"
         if [ "$r" = "/" ]; then
-          echo "CSCAN: --SKIP / hicbir sey taramaz, reddedildi." >&2
+          echo "CSCAN: --SKIP / would scan nothing, refused." >&2
           exit 1
         fi
         SKIPREAL+=("$r")
@@ -94,19 +97,19 @@ let
           exit 0
           ;;
         ROT)
-          echo "Mod: ROT (/ , /home haric)"
+          LABEL="ROT (/ excluding /home)"
           find / -xdev -path /home -prune -o -type f -print > "$TMP/all" 2>/dev/null || true
           ;;
         BOT)
-          echo "Mod: BOT (/boot)"
+          LABEL="BOT (/boot)"
           find /boot -xdev -type f -print > "$TMP/all" 2>/dev/null || true
           ;;
         HOME)
-          echo "Mod: HOME (/home)"
+          LABEL="HOME (/home)"
           find /home -xdev -type f -print > "$TMP/all" 2>/dev/null || true
           ;;
         RAW)
-          echo "Mod: RAW (/ + /home + /boot + harici diskler)"
+          LABEL="RAW (/ + /home + /boot + removable media)"
           {
             find / -xdev -type f -print 2>/dev/null || true
             find /boot -xdev -type f -print 2>/dev/null || true
@@ -119,13 +122,13 @@ let
           TARGETS=()
           for t in "$@"; do
             if [ ! -e "$t" ]; then
-              echo "CSCAN: bulunamadi: $t" >&2
+              echo "CSCAN: path not found: $t" >&2
               usage
               exit 1
             fi
             TARGETS+=("$(realpath "$t")")
           done
-          echo "Mod: ozel yol (''${TARGETS[*]})"
+          LABEL="CUSTOM (''${TARGETS[*]})"
           find "''${TARGETS[@]}" -xdev -type f -print > "$TMP/all" 2>/dev/null || true
           ;;
       esac
@@ -154,29 +157,29 @@ let
         ' "$TMP/all" > "$TMP/kept"
         mv "$TMP/kept" "$TMP/all"
         SKIPPED=$(( BEFORE - $(wc -l < "$TMP/all") ))
-        while read -r c p; do
-          echo "ATLANDI: $p ($c dosya)"
-        done < "$TMP/skipcount"
-      fi
-
-      if [ "$TERMINATE" -eq 1 ]; then
-        echo "UYARI: --TERMINATE aktif, bulunan tehditler tarama sonunda SILINECEK."
       fi
 
       TOTAL="$(wc -l < "$TMP/all")"
-      if [ "$TOTAL" -eq 0 ]; then
-        echo "Taranacak dosya yok."
-        exit 0
+      echo "CSCAN ── $LABEL"
+      printf '  %-10s %d files  |  %d workers  |  %d skipped\n' "Target:" "$TOTAL" "$JOBS" "$SKIPPED"
+      if [ -f "$TMP/skipcount" ]; then
+        while read -r c p; do
+          printf '  %-10s %s (%d files)\n' "Skipped:" "$p" "$c"
+        done < "$TMP/skipcount"
       fi
-      if [ ''${#SKIPREAL[@]} -eq 0 ]; then
-        echo "Toplam $TOTAL dosya, $JOBS paralel is parcacigi. Hicbir sey atlanmiyor."
-      else
-        echo "Toplam $TOTAL dosya, $JOBS paralel is parcacigi. $SKIPPED dosya ATLANDI (yukaridaki --SKIP yollari)."
+      if [ "$TERMINATE" -eq 1 ]; then
+        echo "  WARNING:   --TERMINATE active; detected threats will be deleted."
+      fi
+      echo ""
+
+      if [ "$TOTAL" -eq 0 ]; then
+        echo "Nothing to scan."
+        exit 0
       fi
 
       split -l "$CHUNK" -d -a 5 "$TMP/all" "$TMP/chunk."
       START="$(date +%s)"
-      START_DATE="$(date '+%Y:%m:%d %H:%M:%S')"
+      START_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
 
       (
         find "$TMP" -maxdepth 1 -name 'chunk.[0-9]*' ! -name '*.out' ! -name '*.rc' -print0 |
@@ -189,6 +192,9 @@ let
       if [ -t 1 ]; then SHOWPATH=1; fi
       FRONT=0
       CURPATH=""
+      DONE=0
+      INFECTED=0
+      declare -A SEEN=()
 
       current_path() {
         local cf
@@ -202,17 +208,25 @@ let
       }
 
       progress() {
-        DONE=0
+        local rc base hit now elapsed rate pct filled bar
         for rc in "$TMP"/chunk.*.rc; do
           [ -e "$rc" ] || continue
-          DONE=$((DONE + $(wc -l < "''${rc%.rc}")))
+          if [ -z "''${SEEN["$rc"]:-}" ]; then
+            SEEN["$rc"]=1
+            base="''${rc%.rc}"
+            DONE=$((DONE + $(wc -l < "$base")))
+            hit="$(grep -c ' FOUND$' "$base.out" 2>/dev/null || true)"
+            INFECTED=$((INFECTED + hit))
+          fi
         done
-        INFECTED="$(cat "$TMP"/chunk.*.out 2>/dev/null | grep -c ' FOUND$' || true)"
-        PCT=$((DONE * 100 / TOTAL))
-        FILLED=$((PCT * 30 / 100))
-        BAR="$(printf '%*s' "$FILLED" "" | tr ' ' '#')"
-        printf '\r\033[K[%-30s] %3d%%  %d/%d  tehdit: %s  %ds' \
-          "$BAR" "$PCT" "$DONE" "$TOTAL" "$INFECTED" "$(( $(date +%s) - START ))"
+        now="$(date +%s)"
+        elapsed=$((now - START))
+        if [ "$elapsed" -gt 0 ]; then rate=$((DONE / elapsed)); else rate=0; fi
+        pct=$((DONE * 100 / TOTAL))
+        filled=$((pct * 30 / 100))
+        bar="$(printf '%*s' "$filled" "" | tr ' ' '#')"
+        printf '\r\033[K[%-30s] %3d%%  %d/%d  %d/s  threats: %d  %ds' \
+          "$bar" "$pct" "$DONE" "$TOTAL" "$rate" "$INFECTED" "$elapsed"
         if [ "$SHOWPATH" -eq 1 ]; then
           current_path
           read -r _ COLS < <(stty size 2>/dev/null || echo "0 80")
@@ -222,7 +236,7 @@ let
           if [ ''${#P} -gt "$WMAX" ]; then
             P="...''${P: -$((WMAX - 3))}"
           fi
-          printf '\n\033[K  su an: %s\033[A' "$P"
+          printf '\n\033[K  current: %s\033[A' "$P"
         fi
       }
 
@@ -235,7 +249,7 @@ let
       if [ "$SHOWPATH" -eq 1 ]; then printf '\n\033[K'; fi
       echo ""
 
-      END_DATE="$(date '+%Y:%m:%d %H:%M:%S')"
+      END_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
       ELAPSED=$(( $(date +%s) - START ))
 
       ERRORS=0
@@ -253,7 +267,7 @@ let
 
       echo ""
       if [ "$FOUND_COUNT" -gt 0 ]; then
-        echo "--- BULUNAN TEHDITLER ---"
+        echo "--- DETECTED THREATS ---"
         cat "$TMP/found"
         while IFS= read -r line; do
           printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line" >> "$LOG"
@@ -264,47 +278,49 @@ let
       REMOVED=0
       REMOVE_FAILED=0
       if [ "$TERMINATE" -eq 1 ] && [ "$FOUND_COUNT" -gt 0 ]; then
-        echo "--- TERMINATE: tehditler siliniyor ---"
+        echo "--- TERMINATE: REMOVING THREATS ---"
         while IFS= read -r line; do
           f="''${line%: *}"
           if rm -f -- "$f" 2>/dev/null && [ ! -e "$f" ]; then
             REMOVED=$((REMOVED + 1))
-            echo "SILINDI : $f"
-            printf '%s  SILINDI %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$f" >> "$LOG"
+            echo "REMOVED : $f"
+            printf '%s  REMOVED %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$f" >> "$LOG"
           else
             REMOVE_FAILED=$((REMOVE_FAILED + 1))
-            echo "SILINEMEDI: $f (salt-okunur dosya sistemi olabilir)" >&2
+            echo "FAILED  : $f (read-only filesystem or permission denied)" >&2
           fi
         done < "$TMP/found"
         echo ""
       fi
 
       if [ "$ERR_FILES" -gt 0 ]; then
-        echo "--- ERISILEMEYEN DOSYALAR (ilk 5) ---"
+        echo "--- INACCESSIBLE FILES (first 5) ---"
         head -n 5 "$TMP/errlines"
         echo ""
       fi
 
-      DATA="$(xargs -d '\n' -a "$TMP/all" stat -c %s 2>/dev/null | awk '{s+=$1} END{printf "%.2f MiB", s/1048576}' || true)"
+      DATA="$(tr '\n' '\0' < "$TMP/all" | xargs -0 stat -c %s 2>/dev/null | awk '{s+=$1} END{printf "%.2f MiB", s/1048576}' || true)"
       ENGINE="$(clamdscan --version 2>/dev/null | head -n 1 || true)"
 
       echo "----------- SCAN SUMMARY -----------"
-      echo "Engine version: ''${ENGINE:-bilinmiyor}"
-      echo "Scanned files: $TOTAL"
-      echo "Skipped files: $SKIPPED"
-      echo "Infected files: $FOUND_COUNT"
-      echo "Removed files: $REMOVED"
-      echo "Remove failed: $REMOVE_FAILED"
-      echo "Inaccessible files: $ERR_FILES"
-      echo "Failed groups: $ERRORS"
-      echo "Data scanned: ''${DATA:-?}"
-      echo "Time: $ELAPSED sec ($((ELAPSED / 60)) m $((ELAPSED % 60)) s)"
-      echo "Start Date: $START_DATE"
-      echo "End Date:   $END_DATE"
+      printf '%-20s %s\n' "Engine:" "''${ENGINE:-unknown}"
+      printf '%-20s %d\n' "Scanned files:" "$TOTAL"
+      printf '%-20s %d\n' "Skipped files:" "$SKIPPED"
+      printf '%-20s %d\n' "Infected files:" "$FOUND_COUNT"
+      if [ "$TERMINATE" -eq 1 ]; then
+        printf '%-20s %d\n' "Removed files:" "$REMOVED"
+        printf '%-20s %d\n' "Remove failed:" "$REMOVE_FAILED"
+      fi
+      printf '%-20s %d\n' "Inaccessible files:" "$ERR_FILES"
+      printf '%-20s %d\n' "Failed chunks:" "$ERRORS"
+      printf '%-20s %s\n' "Data scanned:" "''${DATA:-?}"
+      printf '%-20s %ds (%dm %ds)\n' "Elapsed:" "$ELAPSED" "$((ELAPSED / 60))" "$((ELAPSED % 60))"
+      printf '%-20s %s\n' "Started:" "$START_DATE"
+      printf '%-20s %s\n' "Finished:" "$END_DATE"
 
       if [ "$FOUND_COUNT" -gt 0 ] && [ "$TERMINATE" -eq 0 ]; then
         echo ""
-        echo "Silmek icin ayni komutu --TERMINATE ile tekrar calistir."
+        echo "To delete detected threats, re-run the same command with --TERMINATE."
       fi
 
       if [ "$FOUND_COUNT" -gt 0 ]; then exit 1; fi

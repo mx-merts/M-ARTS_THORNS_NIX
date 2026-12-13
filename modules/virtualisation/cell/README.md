@@ -1,4 +1,4 @@
-# CELL 0.3.4
+# CELL 0.3.5
 
 THORNS'un izole hücreleri: kontrolü kullanıcıda olan bir distrobox. Her hücre
 **kapalı** başlar; neye erişeceğine (kanallar) sen karar verirsin. Gerçek
@@ -143,7 +143,7 @@ yazınca komut yerine aynı adlı klasöre giriyordu.
 
 ## Güvenlik notları
 
-- SNAP / RESET / SPLIT / FEED / EJECT hücre **uyurken** çalışır: uyanık bir hücre
+- SNAP / RESET / SPLIT / FEED / EJECT / EXPORT hücre **uyurken** çalışır: uyanık bir hücre
   aynı anda bir sembolik bağlantıyı değiştirip THORNS'taki bir dosyaya yönlendiremesin.
 - EJECT, hücrenin dışına işaret eden yolları reddeder; içerideki bağlantıları
   bağlantı olarak kopyalar (takip etmez). FEED var olan bir dosyanın üstüne yazmaz.

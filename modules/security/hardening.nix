@@ -12,6 +12,10 @@
   # (hangi program, hangi sinyal, yigin izi: coredumpctl / journalctl),
   # sadece dokumun kendisi saklanmaz.
   systemd.coredump.settings.Coredump.Storage = "none";
+  # Bellek dokumu zaten diske yazilmadigi icin Plasma'nin DrKonqi toplayicisi
+  # her giriste 30 dk boyunca ~237 MB RAM tutup zaman asimiyla cokuyordu.
+  # Maskeleme yerine kosul: switch-to-configuration hata vermeden sessizce atlar.
+  systemd.user.services.drkonqi-coredump-pickup.unitConfig.ConditionPathExists = "!/run/current-system";
 
   boot.kernel.sysctl = {
     # --- Kernel bilgi sizintisi ---

@@ -20,6 +20,10 @@
   shield_exec() {
     local name="$1" dir="$2" s
     shift 2
+    # Kutu adi temizligi: "..", "." veya "/" iceren dosya adlari
+    # ~/.local/share/thorns-run/$name yolundan disari tasmasin.
+    name="''${name//[^A-Za-z0-9._-]/_}"
+    while [ "''${name#.}" != "$name" ]; do name="''${name#.}"; done
     [ -n "$name" ] || name=app
     dir="$(realpath "$dir")"
     if [ "$FULL" = 1 ]; then
