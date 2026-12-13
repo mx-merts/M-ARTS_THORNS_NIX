@@ -8,6 +8,7 @@ use crate::net::{self, Net, Warp};
 use crate::paint::Paint;
 use crate::state::{self, State};
 use crate::sys;
+use std::time::Instant;
 
 pub type Outcome = (Layer, Result<String, String>);
 
@@ -79,11 +80,11 @@ fn tun(mode: Mode) -> Result<String, String> {
     }
     match mode {
         Mode::Seal => {
-            let start = sys::now();
+            let start = Instant::now();
             sys::run("warp-cli", &["--accept-tos", "connect"], 10)?;
             for _ in 0..30 {
                 if net::warp() == Warp::Connected {
-                    return Ok(format!("connected in {}s", sys::now() - start));
+                    return Ok(format!("connected in {}s", start.elapsed().as_secs()));
                 }
                 sys::sleep_ms(500);
             }

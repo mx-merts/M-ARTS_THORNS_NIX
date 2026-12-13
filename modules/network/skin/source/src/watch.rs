@@ -13,6 +13,7 @@ use crate::model::{Layer, Mode};
 use crate::net::{self, Warp};
 use crate::state::{self, State};
 use crate::sys::{self, p};
+use std::time::{Duration, Instant};
 
 const TICK_MS: u64 = 3000;
 /// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
@@ -25,15 +26,15 @@ struct Watch {
     fw_error: bool,
     last_ssid: Option<String>,
     first: bool,
-    tun_down_since: Option<u64>,
+    tun_down_since: Option<Instant>,
     tun_severed: bool,
     tun_rotting: bool,
     tun_kicked: bool,
     dns_fails: u32,
     dns_severed: bool,
-    last_dns_check: u64,
-    ks_off_seen: Option<u64>,
-    ks_reminded: Option<u64>,
+    last_dns_check: Option<Instant>,
+    ks_off_seen: Option<Instant>,
+    ks_reminded: Option<Instant>,
 }
 
 pub fn run() -> i32 {
@@ -41,17 +42,20 @@ pub fn run() -> i32 {
         eprintln!("SKIN WATCH must run as root (skin-watch.service)");
         return 1;
     }
-    // A fresh boot (/run is empty): everything sealed.
-    if !p(&format!("{}/state", state::DIR)).exists() {
-        let _ = state::save(&State::default());
-    }
-    // First rules from sysfs alone, before NetworkManager (it waits for
-    // READY: Before=network-pre.target). No nmcli here: asking
-    // NetworkManager now would start it early and wait on ourselves.
-    let st = state::load();
-    let first = firewall::ruleset(&firewall::Plan { ks: st.mode(Layer::Ks), lan: st.mode(Layer::Lan), net: &net::uplinks(), wg: &[] });
-    if let Err(e) = firewall::apply(&first) {
-        state::event("KILLSWITCH SEVERED", &format!("firewall rules failed: {e}"), true);
+    {
+        let _lock = sys::lock_exclusive(&p(&format!("{}/lock", state::DIR)));
+        // A fresh boot (/run is empty): everything sealed.
+        if !p(&format!("{}/state", state::DIR)).exists() {
+            let _ = state::save(&State::default());
+        }
+        // First rules from sysfs alone, before NetworkManager (it waits for
+        // READY: Before=network-pre.target). No nmcli here: asking
+        // NetworkManager now would start it early and wait on ourselves.
+        let st = state::load();
+        let first = firewall::ruleset(&firewall::Plan { ks: st.mode(Layer::Ks), lan: st.mode(Layer::Lan), net: &net::uplinks(), wg: &[] });
+        if let Err(e) = firewall::apply(&first) {
+            state::event("KILLSWITCH SEVERED", &format!("firewall rules failed: {e}"), true);
+        }
     }
     sys::notify_ready();
     let mut w = Watch { first: true, ..Watch::default() };
@@ -62,7 +66,13 @@ pub fn run() -> i32 {
 }
 
 fn tick(w: &mut Watch) {
+    let _lock = match sys::try_lock_exclusive(&p(&format!("{}/lock", state::DIR))) {
+        Ok(Some(l)) => l,
+        Ok(None) | Err(_) => return,
+    };
+
     let now = sys::now();
+    let mono = Instant::now();
     let mut st = state::load();
 
     // 1. Timer of a whole-membrane SEVER / ROT.
@@ -139,19 +149,20 @@ fn tick(w: &mut Watch) {
             w.tun_rotting = false;
             w.tun_kicked = false;
         } else {
-            let since = *w.tun_down_since.get_or_insert(now);
+            let since = *w.tun_down_since.get_or_insert(mono);
+            let down = mono.saturating_duration_since(since).as_secs();
             // Self-heal, once per outage: warp-svc that came up before the
             // network ("Connection failed to start error=NoNetwork") could
             // stay stuck and stop answering warp-cli; a disconnect + connect
             // got it going in 3 s (22 Nov 2026, by hand: SKIN ROT, SKIN SEAL).
-            if now - since >= 30 && !w.tun_kicked {
+            if down >= 30 && !w.tun_kicked {
                 w.tun_kicked = true;
                 let _ = sys::run("warp-cli", &["--accept-tos", "disconnect"], 10);
                 let _ = sys::run("warp-cli", &["--accept-tos", "connect"], 10);
                 state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it once", false);
             }
             let held = st.mode(Layer::Ks) == Mode::Seal;
-            if now - since >= 15 && !w.tun_severed {
+            if down >= 15 && !w.tun_severed {
                 let body = if held {
                     format!("WARP lost · traffic held by KILLSWITCH · warp-cli: {said} · without WARP: sudo SKIN SEVER TUN KS")
                 } else {
@@ -160,7 +171,7 @@ fn tick(w: &mut Watch) {
                 state::event("TUNNEL SEVERED", &body, true);
                 w.tun_severed = true;
             }
-            if now - since >= 300 && !w.tun_rotting {
+            if down >= 300 && !w.tun_rotting {
                 state::event("TUNNEL ROTTING", "WARP down for 5 min · this network may block WARP · sudo SKIN SEVER TUN KS", true);
                 w.tun_rotting = true;
             }
@@ -173,8 +184,9 @@ fn tick(w: &mut Watch) {
     }
 
     // 5. DNS, every 30 s while connected.
-    if st.mode(Layer::Dns) == Mode::Seal && n.iface.is_some() && now - w.last_dns_check >= 30 {
-        w.last_dns_check = now;
+    let dns_due = w.last_dns_check.is_none_or(|t| mono.saturating_duration_since(t) >= Duration::from_secs(30));
+    if st.mode(Layer::Dns) == Mode::Seal && n.iface.is_some() && dns_due {
+        w.last_dns_check = Some(mono);
         if net::dnscrypt_active() && net::dns_ok() {
             if w.dns_severed {
                 state::event("DNS SEALED", "encrypted DNS answers again", false);
@@ -193,13 +205,13 @@ fn tick(w: &mut Watch) {
     // 6. KILLSWITCH off by hand. SKIN SEVER KS / ROT KS has no timer and
     //    stays until SKIN SEAL KS, so it is not forgotten: a reminder after
     //    30 min, then every hour. Nothing is changed, it only reminds.
-    if let Some(since) = ks_off_by_hand(&st) {
-        // 0 = the state file has no time: count from when the watcher saw it.
-        let off = if since > 0 { since } else { *w.ks_off_seen.get_or_insert(now) };
-        if ks_reminder_due(off, now, w.ks_reminded) {
-            w.ks_reminded = Some(now);
+    if ks_off_by_hand(&st).is_some() {
+        let seen = *w.ks_off_seen.get_or_insert(mono);
+        let elapsed = mono.saturating_duration_since(seen);
+        if ks_reminder_due(elapsed, w.ks_reminded, mono) {
+            w.ks_reminded = Some(mono);
             state::event(
-                &format!("KILLSWITCH STILL OFF ── {}", sys::duration(now.saturating_sub(off))),
+                &format!("KILLSWITCH STILL OFF ── {}", sys::duration(elapsed.as_secs())),
                 &format!("{} by hand, no timer · traffic can leave outside the tunnel · sudo SKIN SEAL KS", st.mode(Layer::Ks).done_word()),
                 false,
             );
@@ -218,10 +230,10 @@ fn ks_off_by_hand(st: &State) -> Option<u64> {
 
 /// First reminder KS_FIRST_S after the kill switch went off, then one every
 /// KS_EVERY_S after the last.
-fn ks_reminder_due(off_since: u64, now: u64, last: Option<u64>) -> bool {
+fn ks_reminder_due(off_elapsed: Duration, last: Option<Instant>, mono: Instant) -> bool {
     match last {
-        None => now.saturating_sub(off_since) >= KS_FIRST_S,
-        Some(t) => now.saturating_sub(t) >= KS_EVERY_S,
+        None => off_elapsed >= Duration::from_secs(KS_FIRST_S),
+        Some(t) => mono.saturating_duration_since(t) >= Duration::from_secs(KS_EVERY_S),
     }
 }
 
@@ -249,20 +261,19 @@ mod tests {
 
     #[test]
     fn reminder_after_30_min_then_every_hour() {
-        let off = 10_000;
+        let base = Instant::now();
         // silent for the first 30 minutes
-        assert!(!ks_reminder_due(off, off, None));
-        assert!(!ks_reminder_due(off, off + KS_FIRST_S - 1, None));
+        assert!(!ks_reminder_due(Duration::ZERO, None, base));
+        assert!(!ks_reminder_due(Duration::from_secs(KS_FIRST_S - 1), None, base));
         // the first one at 30 minutes
-        assert!(ks_reminder_due(off, off + KS_FIRST_S, None));
-        let first = off + KS_FIRST_S;
+        assert!(ks_reminder_due(Duration::from_secs(KS_FIRST_S), None, base));
+        let first = base;
         // then silent for an hour (one tick later, 59:59 later)
-        assert!(!ks_reminder_due(off, first + 3, Some(first)));
-        assert!(!ks_reminder_due(off, first + KS_EVERY_S - 1, Some(first)));
+        assert!(!ks_reminder_due(Duration::from_secs(KS_FIRST_S + 3), Some(first), first + Duration::from_secs(3)));
+        assert!(!ks_reminder_due(Duration::from_secs(KS_FIRST_S + KS_EVERY_S - 1), Some(first), first + Duration::from_secs(KS_EVERY_S - 1)));
         // and again after an hour
-        assert!(ks_reminder_due(off, first + KS_EVERY_S, Some(first)));
-        // a clock that went back does not fire it
-        assert!(!ks_reminder_due(off, off - 60, None));
-        assert!(!ks_reminder_due(off, first - 60, Some(first)));
+        assert!(ks_reminder_due(Duration::from_secs(KS_FIRST_S + KS_EVERY_S), Some(first), first + Duration::from_secs(KS_EVERY_S)));
+        // a non-advancing instant does not underflow or fire
+        assert!(!ks_reminder_due(Duration::from_secs(KS_FIRST_S), Some(first + Duration::from_secs(60)), first));
     }
 }

@@ -14,8 +14,12 @@
   systemd.coredump.settings.Coredump.Storage = "none";
   # Bellek dokumu zaten diske yazilmadigi icin Plasma'nin DrKonqi toplayicisi
   # her giriste 30 dk boyunca ~237 MB RAM tutup zaman asimiyla cokuyordu.
-  # Maskeleme yerine kosul: switch-to-configuration hata vermeden sessizce atlar.
-  systemd.user.services.drkonqi-coredump-pickup.unitConfig.ConditionPathExists = "!/run/current-system";
+  # Maskeleme yerine drop-in kosul: paketin unit'ini korur, bad-setting yerine
+  # temiz skipped gorunur ve switch-to-configuration hata vermez.
+  systemd.user.services.drkonqi-coredump-pickup = {
+    overrideStrategy = "asDropin";
+    unitConfig.ConditionPathExists = "!/run/current-system";
+  };
 
   boot.kernel.sysctl = {
     # --- Kernel bilgi sizintisi ---

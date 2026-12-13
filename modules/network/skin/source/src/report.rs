@@ -47,6 +47,7 @@ fn describe(l: Layer, lv: &Live) -> (bool, String, String) {
         (Layer::Lan, Mode::Rot) => (true, "open".into(), "every local device reachable".into()),
         (Layer::Id, Mode::Rot) => (real_mac, if real_mac { "real MAC".into() } else { "real MAC pending".into() }, "hostname sent".into()),
         (Layer::Id, _) if real_mac => (m != Mode::Seal, "REAL MAC".into(), "sudo SKIN SEAL ID".into()),
+        (Layer::Id, _) if lv.net.iface.is_some() && !lv.net.wifi => (true, "masked".into(), "MAC per network · no hostname".into()),
         (Layer::Id, _) => (true, "masked".into(), "MAC per network and boot · no hostname".into()),
     }
 }
@@ -145,7 +146,12 @@ pub fn layer(pt: &Paint, l: Layer) -> String {
         }
         Layer::Id => {
             rows.push(("MAC NOW", lv.mac.0.clone().unwrap_or_else(|| "?".into())));
-            rows.push(("SEAL", "MAC new on every network and every boot, no hostname".into()));
+            let seal_desc = if lv.net.iface.is_some() && !lv.net.wifi {
+                "MAC per network (stable across boots on Ethernet), no hostname"
+            } else {
+                "MAC new on every network and every boot, no hostname"
+            };
+            rows.push(("SEAL", seal_desc.into()));
             rows.push(("SEVER", "unchanged (the login page remembers this MAC)".into()));
             rows.push(("ROT", "real MAC + hostname (networks that register MACs)".into()));
             rows.push(("NOTE", "changing it reconnects the network".into()));

@@ -58,6 +58,13 @@ fn act(pt: &Paint, mode: Mode, asked: Vec<Layer>) -> i32 {
         return 1;
     }
 
+    let _lock = match sys::lock_exclusive(&sys::p(&format!("{}/lock", state::DIR))) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("{}   {}", refused(pt, "LOCK FAILED"), pt.c(Role::Dim, &e));
+            return 1;
+        }
+    };
     let mut st = state::load();
     // How long the membrane was open (for "was open for 2:13").
     let opened_at = Layer::ALL
@@ -134,6 +141,13 @@ fn trust(pt: &Paint, on: bool) -> i32 {
         println!("{}   {}", refused(pt, "SET IN NIX"), pt.c(Role::Dim, "remove it from programs.skin.knownNetworks"));
         return 1;
     }
+    let _lock = match sys::lock_exclusive(&sys::p(&format!("{}/lock", state::DIR))) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("{}   {}", refused(pt, "LOCK FAILED"), pt.c(Role::Dim, &e));
+            return 1;
+        }
+    };
     match state::set_trusted(&ssid, on) {
         Err(e) => {
             println!("{}   {}", refused(pt, "NOT SAVED"), pt.c(Role::Dim, &e));
@@ -165,11 +179,30 @@ fn bad(pt: &Paint, text: &str) -> i32 {
     2
 }
 
+/// Rust ignores SIGPIPE, so `SKIN | head -n 5` would panic when `head` closes
+/// the pipe (and with panic = "abort" that dumps core). One-shot commands
+/// restore the Unix default instead so piping ends quietly.
+fn restore_sigpipe() {
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // SAFETY: signal(SIGPIPE, SIG_DFL) has no preconditions; runs once at
+    // startup before any thread is created.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let pt = Paint::detect();
     let up: Vec<String> = args.iter().map(|a| a.to_ascii_uppercase()).collect();
     let w: Vec<&str> = up.iter().map(String::as_str).collect();
+    if !matches!(w.first().copied(), Some("WATCH") | Some("NOTIFY")) {
+        restore_sigpipe();
+    }
     let code = match w.as_slice() {
         [] => {
             println!("{}", report::status(&pt));

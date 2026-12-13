@@ -81,7 +81,11 @@ pub fn ruleset(plan: &Plan) -> String {
     r += "\tchain out {\n\t\ttype filter hook output priority filter; policy accept;\n";
 
     if !plan.ks_armed() && plan.lan_open() {
-        r += "\t}\n}\n";
+        r += "\t}\n";
+        if !(plan.ks == Mode::Rot && plan.lan == Mode::Rot) {
+            r += &forward(plan);
+        }
+        r += "}\n";
         return r;
     }
     // Loopback, tunnels, VM bridges pass; everything else is an uplink.
@@ -111,7 +115,8 @@ pub fn ruleset(plan: &Plan) -> String {
     if plan.ks_armed() {
         r += "\t\tip daddr @warp4 accept\n\t\tip6 daddr @warp6 accept\n";
         r += "\t\tip daddr @warpcheck4 tcp dport 80 accept comment \"skin: warp checks\"\n";
-        r += "\t\tip daddr @dns4 accept\n\t\tip6 daddr @dns6 accept\n";
+        r += "\t\tip daddr @dns4 meta l4proto { tcp, udp } th dport { 53, 443, 8443 } accept comment \"skin: encrypted dns\"\n";
+        r += "\t\tip6 daddr @dns6 meta l4proto { tcp, udp } th dport { 53, 443, 8443 } accept comment \"skin: encrypted dns\"\n";
         let (v6, v4): (Vec<&String>, Vec<&String>) = plan.wg.iter().partition(|a| a.contains(':'));
         if !v4.is_empty() {
             r += &format!("\t\tip daddr {{ {} }} accept comment \"skin: vpn endpoints\"\n", join(&v4));
@@ -296,5 +301,23 @@ mod tests {
         let n = net(false);
         let r = ruleset(&Plan { ks: Mode::Rot, lan: Mode::Rot, net: &n, wg: &[] });
         assert!(!r.contains("chain routed"));
+    }
+
+    #[test]
+    fn dns_exception_is_limited_to_dns_ports() {
+        let n = net(false);
+        let r = ruleset(&Plan { ks: Mode::Seal, lan: Mode::Seal, net: &n, wg: &[] });
+        assert!(r.contains("ip daddr @dns4 meta l4proto { tcp, udp } th dport { 53, 443, 8443 } accept"));
+        assert!(r.contains("ip6 daddr @dns6 meta l4proto { tcp, udp } th dport { 53, 443, 8443 } accept"));
+    }
+
+    #[test]
+    fn known_network_with_disarmed_ks_keeps_not_a_router() {
+        let n = net(true);
+        let r = ruleset(&Plan { ks: Mode::Rot, lan: Mode::Seal, net: &n, wg: &[] });
+        let f = routed_chain(&r);
+        assert!(f.contains("skin: not a router"));
+        assert!(!f.contains("skin: outside the tunnel"));
+        assert!(!f.contains("skin: LAN isolated"));
     }
 }

@@ -29,14 +29,56 @@ pub fn read(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Writes through a temporary file, so a reader never sees half a file.
+/// Writes through a PID-unique temporary file, so concurrent writers never
+/// clobber each other and a reader never sees half a file.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("tmp");
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Exclusive lock file (flock), released automatically when dropped.
+pub struct Lock {
+    _file: fs::File,
+}
+
+fn open_lock(path: &Path) -> Result<fs::File, String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+
+/// Acquires an exclusive flock on `path`, blocking until available.
+pub fn lock_exclusive(path: &Path) -> Result<Lock, String> {
+    let file = open_lock(path)?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(Lock { _file: file })
+}
+
+/// Tries to acquire an exclusive flock without blocking. Returns Ok(None) if
+/// another process currently holds the lock.
+pub fn try_lock_exclusive(path: &Path) -> Result<Option<Lock>, String> {
+    let file = open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _file: file })),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e.to_string()),
+    }
 }
 
 pub fn is_root() -> bool {
@@ -148,5 +190,23 @@ mod tests {
         assert_eq!(duration(133), "2:13");
         assert_eq!(duration(600), "10:00");
         assert_eq!(duration(3725), "1h 02m");
+    }
+
+    #[test]
+    fn atomic_write_and_flock_work() {
+        let dir = env::temp_dir().join(format!("skin-sys-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("state");
+        write_atomic(&file, "hello").unwrap();
+        assert_eq!(read(&file).as_deref(), Some("hello"));
+
+        let lock = dir.join("lock");
+        let held = lock_exclusive(&lock).unwrap();
+        assert!(try_lock_exclusive(&lock).unwrap().is_none());
+        drop(held);
+        let again = try_lock_exclusive(&lock).unwrap();
+        assert!(again.is_some());
+        drop(again);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

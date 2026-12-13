@@ -6,7 +6,7 @@ use crate::sys::{self, p};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Net {
-    /// Connected uplink (Wi-Fi first, else Ethernet): "wlo1".
+    /// Connected uplink (default route first, else Ethernet before Wi-Fi): "enp4s0".
     pub iface: Option<String>,
     pub wifi: bool,
     /// NetworkManager connection of the uplink.
@@ -49,6 +49,35 @@ fn route_via(family: &str, iface: &str) -> Option<String> {
     None
 }
 
+fn default_route_devs(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            while let Some(t) = w.next() {
+                if t == "dev" {
+                    return w.next().map(str::to_string);
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// Picks the active physical uplink from connected candidates `(dev, wifi, uuid)`:
+/// first the one carrying a kernel default route, otherwise Ethernet before Wi-Fi.
+fn pick_uplink(connected: &[(String, bool, String)], route_devs: &[String]) -> Option<(String, bool, String)> {
+    for rdev in route_devs {
+        if let Some(hit) = connected.iter().find(|(dev, _, _)| dev == rdev) {
+            return Some(hit.clone());
+        }
+    }
+    connected
+        .iter()
+        .find(|(_, wifi, _)| !*wifi)
+        .or_else(|| connected.first())
+        .cloned()
+}
+
 /// Physical uplinks straight from sysfs (a "device" link and type 1 =
 /// Ethernet-like: Wi-Fi and Ethernet cards, not lo / tunnels / bridges).
 /// Known before NetworkManager starts: the kill switch covers them from the
@@ -70,7 +99,7 @@ pub fn uplinks() -> Net {
 pub fn scan() -> Net {
     let mut n = uplinks();
     let devices = sys::run("nmcli", &["-t", "-f", "DEVICE,TYPE,STATE,CON-UUID", "device"], 5).unwrap_or_default();
-    let mut eth: Option<(String, String)> = None;
+    let mut connected: Vec<(String, bool, String)> = Vec::new();
     for line in devices.lines() {
         let f = split_terse(line);
         if f.len() < 4 {
@@ -83,22 +112,16 @@ pub fn scan() -> Net {
         if !n.uplinks.contains(dev) {
             n.uplinks.push(dev.clone());
         }
-        if !st.starts_with("connected") || n.iface.is_some() && n.wifi {
-            continue;
-        }
-        if kind == "wifi" {
-            n.iface = Some(dev.clone());
-            n.uuid = Some(uuid.clone());
-            n.wifi = true;
-        } else if eth.is_none() {
-            eth = Some((dev.clone(), uuid.clone()));
+        if st.starts_with("connected") {
+            connected.push((dev.clone(), kind == "wifi", uuid.clone()));
         }
     }
-    if n.iface.is_none() {
-        if let Some((dev, uuid)) = eth {
-            n.iface = Some(dev);
-            n.uuid = Some(uuid);
-        }
+    let mut route_devs = default_route_devs(&sys::run("ip", &["-4", "route", "show", "default"], 3).unwrap_or_default());
+    route_devs.extend(default_route_devs(&sys::run("ip", &["-6", "route", "show", "default"], 3).unwrap_or_default()));
+    if let Some((dev, wifi, uuid)) = pick_uplink(&connected, &route_devs) {
+        n.iface = Some(dev);
+        n.wifi = wifi;
+        n.uuid = Some(uuid);
     }
     if let Some(i) = n.iface.clone() {
         if n.wifi {
@@ -338,5 +361,26 @@ mod tests {
     fn splits_terse_output() {
         assert_eq!(split_terse("wlo1:wifi:connected:abc"), vec!["wlo1", "wifi", "connected", "abc"]);
         assert_eq!(split_terse("yes:My\\:Cafe"), vec!["yes", "My:Cafe"]);
+    }
+
+    #[test]
+    fn prefers_default_route_then_ethernet_over_wifi() {
+        let both = vec![
+            ("wlo1".to_string(), true, "u-wifi".to_string()),
+            ("enp4s0".to_string(), false, "u-eth".to_string()),
+        ];
+        // Kernel default route is Ethernet.
+        let routes = default_route_devs("default via 192.168.0.1 dev enp4s0 metric 100\ndefault via 192.168.0.1 dev wlo1 metric 600\n");
+        assert_eq!(routes, vec!["enp4s0", "wlo1"]);
+        assert_eq!(pick_uplink(&both, &routes).map(|x| x.0).as_deref(), Some("enp4s0"));
+        // Tunnel owns default route: fall back to Ethernet over Wi-Fi.
+        let tunnel = default_route_devs("default dev CloudflareWARP scope link\n");
+        assert_eq!(pick_uplink(&both, &tunnel).map(|x| (x.0, x.1)), Some(("enp4s0".into(), false)));
+        // Explicit Wi-Fi default route wins over Ethernet.
+        let wifi_first = default_route_devs("default via 10.0.0.1 dev wlo1 metric 50\n");
+        assert_eq!(pick_uplink(&both, &wifi_first).map(|x| (x.0, x.1)), Some(("wlo1".into(), true)));
+        // Only Wi-Fi connected.
+        let wifi_only = vec![("wlo1".to_string(), true, "u-wifi".to_string())];
+        assert_eq!(pick_uplink(&wifi_only, &[]).map(|x| (x.0, x.1)), Some(("wlo1".into(), true)));
     }
 }
