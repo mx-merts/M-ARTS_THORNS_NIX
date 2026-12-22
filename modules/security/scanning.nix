@@ -131,6 +131,20 @@ in
     };
   };
 
+  # freshclam basarisiz olursa yeniden dene. Acilista DNS / WARP daha hazir
+  # degilken basliyor, 10 sn'de pes ediyordu; gunluk zamanlayici gece 00:00'da
+  # ve kacirilani telafi etmiyor, yani o gun hic guncelleme olmuyordu
+  # (21-22 Aralik 2026: 5 acilis). 2 dk arayla, bir saatte en fazla 5 deneme;
+  # hepsi basarisizsa birim "failed" kalir.
+  systemd.services.clamav-freshclam = {
+    startLimitIntervalSec = 3600;
+    startLimitBurst = 5;
+    serviceConfig = {
+      Restart = "on-failure";
+      RestartSec = "2min";
+    };
+  };
+
   # Yanlis alarm listesi (.ign2): buradaki imza ADLARI tum taramalarda yok sayilir.
   # Sadece dogrulanmis yanlis alarmlar eklenir; her satira neden + tarih yazilir.
   #   Porcupine.Malware.58887 (Sanesecurity, UNOFFICIAL): Valve'in Proton

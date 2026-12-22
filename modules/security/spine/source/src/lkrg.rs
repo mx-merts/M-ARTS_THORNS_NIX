@@ -11,6 +11,14 @@
 //!   "LKRG: STATE: ..."  a setting was changed at runtime   -> notice
 //!                       (e.g. "Changing 'kint_enforce' from 0 to 2")
 //! Everything else (ALIVE/ISSUE/WATCH/DEBUG) is ignored.
+//!
+//! Known false alarm on every S3 sleep (LKRG 1.0.1): while suspending, the
+//! kernel points current->thread.sp of the task that started the sleep
+//! (systemd-sleep) at a temporary stack (arch/x86/kernel/acpi/sleep.c), and
+//! LKRG reports that as a corrupted stack. Those exact messages, for that
+//! process, are "info" ONLY between "PM: suspend entry (deep)" and
+//! "PM: suspend exit". A process can rename itself to "systemd-sleep", so the
+//! name alone is never enough; any other alert during sleep stays "crit".
 
 use crate::event::Hub;
 use serde_json::Value;
@@ -37,6 +45,40 @@ pub fn classify(line: &str) -> Option<(&'static str, &'static str, String)> {
     }
 }
 
+/// Where the kernel log is relative to a suspend. Starts (and restarts) as
+/// "awake", so a missed "entry" line can only cause an extra crit.
+#[derive(Default)]
+struct Sleep {
+    deep: bool,
+}
+
+impl Sleep {
+    /// Feed every kernel journal line, in order.
+    fn track(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        let Some(msg) = v.get("MESSAGE").and_then(Value::as_str) else { return };
+        match msg.trim() {
+            "PM: suspend entry (deep)" => self.deep = true,
+            m if m.starts_with("PM: suspend entry") || m == "PM: suspend exit" => self.deep = false,
+            _ => {}
+        }
+    }
+
+    /// Is this ALERT detail the known S3 false alarm?
+    fn explains(&self, detail: &str) -> bool {
+        const KNOWN: [&str; 3] = [
+            "DETECT: Task: Stack base invalid for pid ",
+            "DETECT: Task: Stack size mismatch for pid ",
+            "ALLOW: Task: pCFI validation failed for pid ",
+        ];
+        self.deep
+            && KNOWN.iter().filter_map(|k| detail.strip_prefix(k)).any(|rest| {
+                rest.strip_suffix(", name systemd-sleep")
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            })
+    }
+}
+
 /// Never returns: restarts journalctl if it ever exits.
 pub fn run(hub: &Hub) {
     loop {
@@ -45,8 +87,14 @@ pub fn run(hub: &Hub) {
         cmd.stdout(Stdio::piped()).stderr(Stdio::null());
         if let Ok(mut child) = cmd.spawn() {
             if let Some(out) = child.stdout.take() {
+                let mut sleep = Sleep::default();
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if let Some((sev, title, detail)) = classify(&line) {
+                    sleep.track(&line);
+                    if let Some((mut sev, mut title, detail)) = classify(&line) {
+                        if sev == "crit" && sleep.explains(&detail) {
+                            sev = "info";
+                            title = "LKRG: known false alarm during sleep";
+                        }
                         let dk = format!("lkrg|{sev}|{detail}");
                         hub.emit(sev, "lkrg", title, &detail, Some((&dk, 600)));
                     }
@@ -74,6 +122,45 @@ mod tests {
         assert_eq!(classify(&j("LKRG: DYING: LKRG unloaded")).unwrap().0, "warn");
         assert_eq!(classify(&j("LKRG: FAULT: something")).unwrap().0, "warn");
         assert_eq!(classify(&j("LKRG: STATE: Changing 'kint_enforce' from 0 (log) to 2 (panic)")).unwrap().0, "notice");
+    }
+
+    #[test]
+    fn sleep_false_alarm_only_inside_deep_suspend() {
+        let base = "DETECT: Task: Stack base invalid for pid 81061, name systemd-sleep";
+        let size = "DETECT: Task: Stack size mismatch for pid 81061, name systemd-sleep";
+        let pcfi = "ALLOW: Task: pCFI validation failed for pid 81061, name systemd-sleep";
+        let mut s = Sleep::default();
+        assert!(!s.explains(base)); // awake: stays crit
+        s.track(&j("PM: suspend entry (deep)"));
+        for d in [base, size, pcfi] {
+            assert!(s.explains(d), "{d}");
+            // classify() must hand over exactly this text
+            assert_eq!(classify(&j(&format!("LKRG: ALERT: {d}"))).unwrap().2, d);
+        }
+        s.track(&j("usb 1-1: reset high-speed USB device")); // unrelated line
+        s.track("not json");
+        assert!(s.explains(base));
+        s.track(&j("PM: suspend exit"));
+        assert!(!s.explains(base));
+        s.track(&j("PM: suspend entry (s2idle)")); // the cause exists only in S3
+        assert!(!s.explains(base));
+    }
+
+    #[test]
+    fn real_alerts_during_sleep_stay_crit() {
+        let mut s = Sleep::default();
+        s.track(&j("PM: suspend entry (deep)"));
+        for d in [
+            "DETECT: Task: Stack base invalid for pid 1234, name bash",
+            "DETECT: Task: Stack base invalid for pid 1234, name systemd-sleepy",
+            "DETECT: Task: Stack base invalid for pid 1, name x, name systemd-sleep",
+            "DETECT: Task: Stack base invalid for pid , name systemd-sleep",
+            "DETECT: Task: Stack pointer misaligned for pid 1234, name systemd-sleep",
+            "DETECT: Task: Credentials corruption for pid 1234, name systemd-sleep",
+            "DETECT: Kernel: _stext hash changed unexpectedly",
+        ] {
+            assert!(!s.explains(d), "{d}");
+        }
     }
 
     #[test]

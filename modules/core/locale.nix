@@ -16,11 +16,17 @@
   # 30 Kasim 2026). Windows RTC'ye yerel saat yazdiysa THORNS 3 saat ileri
   # basliyordu. Bu servis rtc0 gorunur gorunmez RTC'yi /etc/adjtime'a gore
   # (LOCAL) yeniden okur. Sadece okur, RTC'ye yazmaz.
+  # RTC'ye systemd-timesyncd de YAZMAZ (yerel saat ayarinda bilerek): RTC'de
+  # eski bir UTC degeri kaldiysa kendiliginden duzelmez, THORNS her acilista
+  # 3 saat GERI baslar (laptop, 22 Aralik 2026). Bir kez: README, "Saat".
   services.udev.extraRules = ''
     ACTION=="add", SUBSYSTEM=="rtc", KERNEL=="rtc0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="thorns-rtc-local.service"
   '';
   systemd.services.thorns-rtc-local = {
     description = "Read the RTC as local time (after the RTC driver)";
+    # Sadece acilista: rebuild'de yeniden calisinca NTP'nin duzelttigi saati
+    # RTC'deki degerle eziyordu (22 Aralik 2026: saat 3 saat geri gitti).
+    restartIfChanged = false;
     after = [ "dev-rtc0.device" ];
     before = [ "time-set.target" "systemd-timesyncd.service" ];
     unitConfig = {

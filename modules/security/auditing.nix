@@ -18,6 +18,7 @@ in
 
   # journald (sistem gunlugu) en fazla 500 MB yer kaplasin; eskiler silinir.
   # SPINE ve SKIN canli olaylari okur, aylarca geriye gerek yok.
+  # WARP'in gunlugu ayri, 50 MB (warp.nix).
   services.journald.settings.Journal.SystemMaxUse = "500M";
 
   security.auditd.enable = true;

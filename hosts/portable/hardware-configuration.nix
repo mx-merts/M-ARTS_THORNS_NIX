@@ -13,7 +13,9 @@
     "sdhci_pci" "virtio_pci" "virtio_blk" "virtio_scsi"
   ];
   boot.initrd.kernelModules = [ ];
-  boot.kernelModules = [ "kvm-intel" "kvm-amd" ];
+  # KVM is not listed: udev loads kvm_intel or kvm_amd by CPU type (module
+  # aliases), so the wrong one no longer fails on every boot.
+  boot.kernelModules = [ ];
   boot.extraModulePackages = [ ];
 
   fileSystems."/" =

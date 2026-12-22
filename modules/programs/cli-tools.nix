@@ -62,6 +62,9 @@
       delta = { navigate = true; line-numbers = true; };
       merge.conflictStyle = "zdiff3";
       init.defaultBranch = "main";
+      # /etc/nixos root'a ait: git, normal kullaniciyla "dubious ownership"
+      # deyip calismiyordu. Klasore yalnizca root yazabildigi icin guvenli.
+      safe.directory = "/etc/nixos";
       # Commit'lerde gercek e-posta yerine GitHub'in gizli adresi (herkese
       # acik repoda her commit yazarin e-postasini gosterir). 272584130 =
       # mx-merts'in GitHub hesap numarasi; GitHub bu adresi hesaba baglar,

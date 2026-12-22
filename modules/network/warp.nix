@@ -36,7 +36,17 @@
   systemd.services.cloudflare-warp = {
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
+    # Ayri gunluk: warp-svc gunde ~50 bin satir yaziyor (22 Aralik 2026: butun
+    # gunlugun %70'i) ve 500 MB'lik ana gunluk ~4 gunde doluyordu. Hicbir kayit
+    # atilmaz. Okumak icin: sudo journalctl --namespace=warp
+    serviceConfig.LogNamespace = "warp";
   };
+  # Bu dosya yoksa "warp" gunlugu sinirsiz sayilmaz ama diskin %10'una kadar
+  # (en fazla 4 GB) buyur.
+  environment.etc."systemd/journald@warp.conf".text = ''
+    [Journal]
+    SystemMaxUse=50M
+  '';
 
   # Her acilista: kayitli degilse kaydol (Cloudflare kosullari --accept-tos ile
   # kabul), DNS'e dokunmayan modu zorla, baglan. Kayit ve mod warp-svc'nin
