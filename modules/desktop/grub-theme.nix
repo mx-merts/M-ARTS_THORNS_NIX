@@ -37,7 +37,7 @@ let
   cfg = config.thorns.grubTheme;
   inherit (lib) mkOption types;
 
-  # Renkler: Catppuccin Mocha (kitty ile ayni palet)
+  # Renkler: Catppuccin Mocha (kitty artik Kanagawa Dragon: terminal.nix)
   base = "1e1e2e";      # panel zemini
   lavender = "b4befe";  # panel cizgisi
 

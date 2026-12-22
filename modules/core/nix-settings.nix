@@ -6,6 +6,11 @@ in
 {
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   nix.settings.auto-optimise-store = true;
+  # Paketi "gecerli" diye kaydetmeden once diske gercekten yazdir. 21 Aralik
+  # 2026: SSD rebuild sirasinda koptu, son yazilan 72 paketin icindeki
+  # dosyalar 0 bayt kaldi ama Nix onlari saglam saniyordu. Bedeli: indirme ve
+  # derleme biraz yavaslar.
+  nix.settings.fsync-store-paths = true;
   # Eski nesilleri temizleme: Pazar 15:00, Pazartesi'ye sarkarsa atlanir
   # (scanning.nix'teki PAZAR KURALI ile ayni).
   nix.gc = {

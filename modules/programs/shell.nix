@@ -1,7 +1,7 @@
-# AMAC: Zsh (otomatik oneri, sozdizimi renklendirme, fzf-tab, atuin gecmisi)
-# + fastfetch (her yeni terminalde sistem bilgisi, ozel ASCII logo).
-# Prompt starship ile gelir (terminal.nix). Logo ve config /etc altina
-# deklaratif olarak gomulu, git kaydinda, her rebuild sonrasi ayni.
+# PURPOSE: Zsh (autosuggestions, syntax highlighting, fzf-tab, atuin history)
+# + fastfetch (system info with a custom ASCII logo in every new terminal).
+# The prompt comes from starship (terminal.nix). Logo and config are embedded
+# under /etc declaratively: tracked in git, identical after every rebuild.
 
 { config, lib, pkgs, ... }:
 
@@ -87,7 +87,7 @@ E#t       .E##f E#t LK:    t#E   ;  / \EEf`   `"``   `( ,WK,
     { "type": "os", "key": "OS" },
     { "type": "kernel", "key": "Kernel" },
     { "type": "uptime", "key": "Uptime" },
-    { "type": "packages", "key": "Paketler" },
+    { "type": "packages", "key": "Packages" },
     "break",
     { "type": "cpu", "key": "CPU" },
     "gpu",
@@ -95,7 +95,7 @@ E#t       .E##f E#t LK:    t#E   ;  / \EEf`   `"``   `( ,WK,
     { "type": "disk", "key": "Disk" },
     "break",
     { "type": "shell", "key": "Shell" },
-    { "type": "wm", "key": "Masaustu" },
+    { "type": "wm", "key": "Desktop" },
     { "type": "terminal", "key": "Terminal" },
     "break",
     { "type": "wifi", "key": "WiFi", "format": "{ssid} ({signal-quality})" },
