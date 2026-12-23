@@ -2,8 +2,9 @@
 //!
 //!   boot       written by the boot scan: what it bound, what failed
 //!   disabled   parts switched off with NERV ... DISABLE (until reboot)
+//!   rescue     network cards that were reset because they came up dead
 //!
-//! Both are tab-separated text, one record per line.
+//! All are tab-separated text, one record per line.
 
 use crate::model::Part;
 use crate::sys;
@@ -70,6 +71,43 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\n'], " ")
 }
 
+/// The outcome of a rescue that worked; anything else says what went wrong.
+pub const FIXED: &str = "fixed";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rescue {
+    pub path: PathBuf,
+    pub name: String,
+    pub iface: String,
+    pub outcome: String,
+}
+
+pub fn load_rescues() -> Vec<Rescue> {
+    parse_rescues(&sys::read(&sys::p(&format!("{DIR}/rescue"))).unwrap_or_default())
+}
+
+fn parse_rescues(text: &str) -> Vec<Rescue> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [path, name, iface, outcome] = f[..] else { return None };
+            Some(Rescue { path: path.into(), name: name.into(), iface: iface.into(), outcome: outcome.into() })
+        })
+        .collect()
+}
+
+fn format_rescues(list: &[Rescue]) -> String {
+    list.iter()
+        .map(|r| format!("{}\t{}\t{}\t{}\n", r.path.display(), clean(&r.name), clean(&r.iface), clean(&r.outcome)))
+        .collect()
+}
+
+pub fn save_rescues(list: &[Rescue]) -> Result<(), String> {
+    let dir = sys::p(DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    sys::write(&dir.join("rescue"), &format_rescues(list))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Disabled {
     pub part: Part,
@@ -112,6 +150,13 @@ pub fn mark_disabled(part: Part, path: &Path, name: &str, disabled: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescues_survive_the_file() {
+        let r = Rescue { path: "/sys/x".into(), name: "A\tB".into(), iface: "enp4s0".into(), outcome: FIXED.into() };
+        let back = parse_rescues(&(format_rescues(&[r.clone()]) + "broken line\n"));
+        assert_eq!(back, [Rescue { name: "A B".into(), ..r }]);
+    }
 
     #[test]
     fn boot_file_round_trips() {

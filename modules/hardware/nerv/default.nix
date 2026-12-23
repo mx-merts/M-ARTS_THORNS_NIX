@@ -1,21 +1,24 @@
-# NERV: THORNS'un donanim sinir sistemi.
-#   nerv-boot     acilista bir kez (root): surucusu eksik parcalari baglar,
-#                 sonucu /run/nerv/boot'a yazar
-#   nerv-notify   giriste bir kez (kullanici): oturum onerisi, baglanamayan
-#                 parcalar, parmak izi okuyucu; sorun yoksa sessiz
-#   NERV          rapor ve yonetim komutu (bkz. README.md)
+# NERV: the hardware nervous system of THORNS.
+#   nerv-boot     once per boot (root): binds parts that have no driver yet,
+#                 writes the result to /run/nerv/boot
+#   nerv-rescue   once per boot (root): resets an Ethernet card that came up
+#                 dead (link up, nothing received)
+#   nerv-notify   once per login (user): recommended session, parts that could
+#                 not be bound, fingerprint reader; silent when all is well
+#   nerv-watch    every 2 minutes (user): tells about stuck parts
+#   NERV          report and control command (see README.md)
 { config, lib, pkgs, ... }:
 
 let
   cfg = config.programs.nerv;
   nerv = pkgs.callPackage ./package.nix { };
 
-  # PRIME girdisinin PCI adresleri (prime.nix ile ayni dosya). NERV bunlari
-  # makinedeki kartlarla karsilastirip PRIME'i sadece bu laptopta onerir.
+  # PCI addresses of the PRIME entry (the file prime.nix uses). NERV compares
+  # them with the cards of the computer and recommends PRIME only on this laptop.
   primeBus = import ../gpu/prime-bus.nix;
 
-  # Bu yapilandirma hangi GRUB girdisi? Her specialisation kendi degerini
-  # alir, cunku bu modul her birinde yeniden degerlendirilir.
+  # Which GRUB entry is this configuration? Every specialisation gets its own
+  # value, because this module is evaluated again in each of them.
   nv = config.hardware.nvidia;
   session =
     if nv.prime.offload.enable then "PRIME"
@@ -36,33 +39,57 @@ in
       prime_dgpu=${primeBus.nvidia}
     '';
 
-    # Acilis taramasi. Sadece EKLER: surucu yukler ve baglar, hicbir seyi
-    # ayirmaz; hardening.nix kara listesindeki suruculeri yuklemez (modprobe -b).
-    # Girisi geciktirmez (multi-user.target onu beklemez).
+    # Boot scan. It only ADDS: loads and binds drivers, detaches nothing, and
+    # never loads a driver blacklisted in hardening.nix (modprobe -b). It does
+    # not delay the login (multi-user.target does not wait for it).
     systemd.services.nerv-boot = {
       description = "NERV boot hardware scan";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-udev-trigger.service" "systemd-modules-load.service" ];
-      # rebuild sirasinda yeniden calismasin: rapor "acilis" taramasini gostersin
+      # Not again during a rebuild: the report should show the scan at BOOT.
       restartIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        # udev'in ilk turu bitsin (en fazla 30 sn), sonra eksikler aransin
+        # First let udev finish its round (30 s at most), then look for gaps.
         ExecStartPre = "-${pkgs.systemd}/bin/udevadm settle --timeout=30";
         ExecStart = "${nerv}/bin/NERV boot";
-        # /run/nerv: tmpfs, yeniden baslatinca silinir (makine hafizasi yok)
+        # /run/nerv: tmpfs, gone after a reboot (no memory of the computer)
         RuntimeDirectory = "nerv";
         RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";
       };
     };
 
-    # Takilma bekcisi: giristen 45 sn sonra, sonra 2 dakikada bir STUCK parca
-    # arar (link var, paket gonderilmis, hic alinmamis: 29 Kasim 2026'da
-    # RTL8168h ethernet boyle acildi). Her takilmayi BIR KEZ bildirir, kendisi
-    # duzeltmez: cozum komutu bildirimde (sudo NERV ETH 1 RESET). Sadece
-    # sysfs okur, root gerekmez.
+    # Rescue: looks at the wired PCI network cards for up to 2 minutes and
+    # resets one that is dead (link up, at least 5 packets sent, none received,
+    # seen twice in a row): RTL8168h on some boots, 29 Nov and 23 Dec 2026. At
+    # most once per card and boot. Early enough for NetworkManager-wait-online
+    # (60 s). Type=exec: booting does not wait for it.
+    systemd.services.nerv-rescue = {
+      description = "NERV rescue of a stuck Ethernet card";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "NetworkManager.service" "nerv-boot.service" ];
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "exec";
+        ExecStart = "${nerv}/bin/NERV RESCUE";
+        RuntimeDirectory = "nerv";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        # Needs /sys (writable with "strict") and /run/nerv, nothing else.
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+      };
+    };
+
+    # Watcher: 45 s after login, then every 2 minutes, it looks for STUCK parts
+    # and tells about each one ONCE. It does not repair them itself (that is
+    # what nerv-rescue does, at boot only); the notification has the command
+    # (sudo NERV ETH 1 RESET). It also tells once what nerv-rescue did. Only
+    # reads sysfs, needs no root.
     systemd.user.services.nerv-watch = {
       description = "NERV stuck-part watch";
       serviceConfig = {
@@ -79,7 +106,7 @@ in
       };
     };
 
-    # Giris bildirimleri: SPINE'dan bagimsiz, kendi kanali.
+    # Login notifications: a channel of its own, independent of SPINE.
     systemd.user.services.nerv-notify = {
       description = "NERV login notifications";
       wantedBy = [ "graphical-session.target" ];

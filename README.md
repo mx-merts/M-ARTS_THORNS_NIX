@@ -219,6 +219,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 | Nix store bütünlük kontrolü | Ayın ilk Pazarı 15:30 | Bütün `/nix/store`'u okur |
 | SKIN bekçisi (`skin-watch`) | Sürekli (3 sn) | Kill switch kurallarını durumla eşit tutar, SEVER / ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
 | NERV açılış taraması (`nerv-boot`) | Her açılış | Sürücüsü eksik parçaları bağlar, girişte uygun GRUB girdisini bildirir |
+| NERV ağ kartı kurtarma (`nerv-rescue`) | Her açılış | Takılı açılan ethernet kartını (link var, hiç paket gelmiyor) bir kez sıfırlar, girişte haber verir |
 
 **Pazar kuralı:** haftalık ve aylık işler Pazar evde çalışır. Pazar saatinde bilgisayar kapalıysa ve aynı gün sonra açılırsa iş yine yapılır; Pazartesi'ye sarkarsa **atlanır** (birim "skipped" görünür, hata değil) ve bir sonraki Pazar yapılır. Böylece okul bilgisayarında hiçbir bakım işi çalışmaz.
 

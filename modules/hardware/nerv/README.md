@@ -1,37 +1,38 @@
-# NERV-0.0.4 — Hardware Nervous System
+# NERV-0.0.5 — Hardware Nervous System
 
-> THORNS'un sinir sistemi. Sistemin takıldığı her bilgisayarda donanımı tarar, eksik sürücüleri bağlar, hangi GRUB girdisinin uygun olduğunu söyler ve parçaları terminalden açıp kapatmanı sağlar. SPINE güvenliği izler; NERV donanımı.
+> The nervous system of THORNS. On every computer the system is plugged into, it scans the hardware, binds missing drivers, says which GRUB entry fits, and lets you switch parts on and off from the terminal. SPINE watches security, NERV the hardware.
 
-## Ne yapar?
+## What it does
 
-| Parça | Ne zaman | Ne yapar |
+| Part | When | What |
 | --- | --- | --- |
-| `nerv-boot` servisi | Her açılışta bir kez (root) | Sürücüsü olduğu hâlde bağlanmamış parçaları bağlar, sonucu `/run/nerv/boot`'a yazar |
-| `nerv-notify` servisi | Her girişte bir kez (kullanıcı) | Söylenecek bir şey varsa bildirim gönderir; her şey yolundaysa sessiz kalır |
-| `nerv-watch` zamanlayıcısı | Girişten 45 sn sonra, sonra 2 dk'da bir (kullanıcı) | Takılan (`⚠ STUCK`) parça arar, her takılmayı bir kez bildirir (aşağıda) |
-| `NERV` komutu | Sen çalıştırınca | Bütün parçaları listeler, tek tek yönetir |
+| `nerv-boot` service | Once per boot (root) | Binds parts that have a driver but are not attached to it, writes the result to `/run/nerv/boot` |
+| `nerv-rescue` service | Once per boot (root) | Resets an Ethernet card that came up dead (see below) |
+| `nerv-notify` service | Once per login (user) | Sends a notification if there is something to say; silent when all is well |
+| `nerv-watch` timer | 45 s after login, then every 2 minutes (user) | Looks for stuck parts (`⚠ STUCK`) and tells about each one once (see below) |
+| `NERV` command | When you run it | Lists all parts and controls them one by one |
 
-**Makine hafızası yoktur.** `/run/nerv` tmpfs'tedir; her açılışta NERV makineyi sıfırdan tanır. Sistem bir sürü farklı bilgisayara takılacağı için bilinçli olarak böyle.
+**It has no memory of a computer.** `/run/nerv` is on tmpfs; at every boot NERV meets the computer for the first time. That is on purpose, because the system is plugged into many different computers.
 
-## Kullanım
+## Usage
 
 ```bash
-NERV                          # bütün rapor
-NERV BT                       # tek bölüm
-NERV GPU 2 INFO               # bir parçanın ayrıntıları
-sudo NERV BT 1 ENABLE         # aç (bağlanmamışsa sürücüsünü bağla)
-sudo NERV CAM 1 DISABLE       # kapat
-sudo NERV WF 1 RESET          # sürücüyü ayırıp yeniden bağla
-sudo NERV ETH 1 RESET         # takılan (⚠ STUCK) ethernet kartını kurtar
-sudo NERV CONSOLE             # NERV ▸ istemi; NERV yazmadan komut gir
+NERV                          # full report
+NERV BT                       # one section
+NERV GPU 2 INFO               # details of one part
+sudo NERV BT 1 ENABLE         # switch on (binds the driver if it is missing)
+sudo NERV CAM 1 DISABLE       # switch off
+sudo NERV WF 1 RESET          # detach the driver and attach it again
+sudo NERV ETH 1 RESET         # rescue a stuck (⚠ STUCK) Ethernet card
+sudo NERV CONSOLE             # NERV ▸ prompt: commands without typing NERV
 NERV HELP
 ```
 
-Komut yapısı her zaman aynı: **`NERV <PARÇA> <N> <EYLEM>`**. `<N>`, listede o bölümdeki sıra numarası. Büyük/küçük harf fark etmez (`nerv bt 1 enable` da çalışır). Okumak herkese açık; değiştirmek `sudo` ister.
+A command always looks the same: **`NERV <PART> <N> <ACTION>`**. `<N>` is the number in that section of the list. Upper or lower case makes no difference (`nerv bt 1 enable` works too). Everybody may read; changing needs `sudo`.
 
-### Parçalar
+### Parts
 
-| Uzun | Kısa | | Uzun | Kısa |
+| Long | Short | | Long | Short |
 | --- | --- | --- | --- | --- |
 | `GPU` | | | `TOUCHPAD` | `TP` |
 | `AUDIO` | `AUD` | | `KEYBOARD` | `KB` |
@@ -41,93 +42,100 @@ Komut yapısı her zaman aynı: **`NERV <PARÇA> <N> <EYLEM>`**. `<N>`, listede 
 | `CAMERA` | `CAM` | | `BATTERY` | `BAT` |
 | `FINGERPRINT` | `FP` | | | |
 
-### Eylemler ve nasıl yapıldıkları
+### Actions and how they work
 
-| Parça | ENABLE / DISABLE | RESET |
+| Part | ENABLE / DISABLE | RESET |
 | --- | --- | --- |
-| Wi-Fi, Bluetooth | Radyo anahtarı (rfkill); Bluetooth ayrıca açılır/kapanır | Sürücüyü ayırıp yeniden bağlar |
-| Kamera, parmak izi, USB | USB yetkisi (`authorized`): çekirdek aygıtı takılı değilmiş gibi görür | Yetkiyi alıp geri verir (yeniden takmak gibi) |
-| Ethernet | PCI: sürücü ayır/bağla; USB: USB yetkisi | Sürücüyü ayırıp yeniden bağlar |
-| Dokunmatik yüzey, klavye | Çekirdeğin giriş susturması (`inhibited`) | Sustur ve aç |
-| Disk (yalnızca USB) | DISABLE: bölümleri ayırır, sürücüyü kapatır (`udisksctl`). Geri açmak için yeniden tak | — |
-| Ses kartı | — | Sürücüyü ayırıp yeniden bağlar (susan sesi kurtarır) |
-| Ekran kartı, pil, Thunderbolt | Yalnızca `INFO` | — |
+| Wi-Fi, Bluetooth | Radio switch (rfkill); Bluetooth is also powered on or off | Detaches the driver and attaches it again |
+| Camera, fingerprint, USB | USB authorisation (`authorized`): the kernel acts as if the device were not plugged in | Takes the authorisation away and gives it back (like plugging it in again) |
+| Ethernet | PCI: detach/attach the driver; USB: USB authorisation | Detaches the driver and attaches it again |
+| Touchpad, keyboard | The kernel's input switch (`inhibited`) | Off and on |
+| Disk (USB only) | DISABLE: unmounts the partitions and powers the drive off (`udisksctl`). Plug it in again to use it | — |
+| Sound card | — | Detaches the driver and attaches it again (brings lost sound back) |
+| Graphics card, battery, Thunderbolt | `INFO` only | — |
 
-Bağlanmamış (`✖`) bir parçada `ENABLE`, sürücüsünü yüklemeyi ve bağlamayı dener.
+On a part that is not bound (`✖`), `ENABLE` tries to load and attach its driver.
 
-### Kurallar
+### Rules
 
-- **Değişiklikler yeniden başlatınca sıfırlanır.** Radyo anahtarları istisna: onları systemd hatırlar, KDE'deki düğme gibi.
-- **Sistemi öldürecek şeyleri reddeder:** THORNS'un çalıştığı disk ve ona giden USB yolu, ekran kartları, tek kalan klavye. Dahili diskler kapatılmaz.
-- **Politikaya saygı duyar:** `hardening.nix` kara listesindeki sürücüler (FireWire gibi) hiçbir zaman yüklenmez; bu parçalar `⊘ BLOCKED BY POLICY` olarak görünür.
-- **Açılışta yalnızca ekler:** eksik sürücüyü bağlar, hiçbir şeyi ayırmaz.
+- **Changes are gone after a reboot.** Radio switches are the exception: systemd remembers them, like the button in KDE.
+- **It refuses what would kill the system:** the disk THORNS runs from and the USB path to it, graphics cards, the only keyboard. Internal disks are never switched off.
+- **It respects policy:** drivers blacklisted in `hardening.nix` (FireWire, for example) are never loaded; such parts show up as `⊘ BLOCKED BY POLICY`.
+- **At boot it only adds,** with one exception: it binds missing drivers and detaches nothing, except from an Ethernet card that is dead anyway (`nerv-rescue`).
 
-## Rapordaki işaretler
+## Signs in the report
 
-| İşaret | Anlamı |
+| Sign | Meaning |
 | --- | --- |
-| `●` | Çalışıyor |
-| `○` | Bilerek kapalı |
-| `◐` | Sürücüsü eksikti, NERV açılışta bağladı |
-| `✖` | Görüldü ama bağlanamadı (nedeni `INFO`'da ve raporun altında) |
-| `⊘` | Sürücüsü `hardening.nix` tarafından engellendi |
-| `⚠` | **STUCK:** bağlı ama çalışmıyor. Şimdilik ağ kartları: link var, paket gönderilmiş, hiç alınmamış. Çözüm `RESET` (komutu raporun altında ve bildirimde) |
+| `●` | Works |
+| `○` | Off on purpose |
+| `◐` | Its driver was missing, NERV attached it at boot |
+| `✖` | Seen but not bound (the reason is in `INFO` and under the report) |
+| `⊘` | Its driver is blocked by `hardening.nix` |
+| `⚠` | **STUCK:** connected but not working. For now network cards: link up, packets sent, none received. The cure is `RESET` (the command is under the report and in the notification) |
 
-## Ekran kartı önerisi
+## Which graphics entry
 
-NERV, NVIDIA kartın kuşağını `pci.ids` veritabanındaki çip adından (veritabanında yoksa PCI kimlik aralığından) bulur:
+NERV finds the generation of an NVIDIA card from the chip name in the `pci.ids` database (or from the range of the PCI id if it is not listed):
 
-| Kuşak | Örnek | Önerilen girdi |
+| Generation | Example | Recommended entry |
 | --- | --- | --- |
-| NVIDIA yok | Intel, AMD | DESK |
-| Kepler ve öncesi | GTX 600/700 | DESK (nouveau) |
+| No NVIDIA | Intel, AMD | DESK |
+| Kepler and older | GTX 600/700 | DESK (nouveau) |
 | Maxwell, Pascal, Volta | GTX 900/1000 | NVIDIA-L |
-| Turing ve sonrası | GTX 16, RTX 20–50 | NVIDIA |
-| Turing ve sonrası, bu laptop | RTX 4050 + Intel, adresler `prime-bus.nix` ile aynı | PRIME |
+| Turing and newer | GTX 16, RTX 20–50 | NVIDIA |
+| Turing and newer, this laptop | RTX 4050 + Intel, addresses as in `prime-bus.nix` | PRIME |
 
-Şu anki girdiyi NERV kendisi bilir: NixOS modülü her girdi için `/etc/nerv/nerv.conf`'a `session=` yazar.
+NERV knows the current entry by itself: the NixOS module writes `session=` into `/etc/nerv/nerv.conf` for each of them.
 
-## Giriş bildirimleri
+## Notifications
 
-Kendi kanalı var (SPINE'dan bağımsız). Gönderdikleri:
+They have a channel of their own, independent of SPINE:
 
-- `NVIDIA PASCAL DETECTED` — `NVIDIA-L RECOMMENDED (current: DESK)`: yanlış girdiyle açıldıysan (ekranda kalır)
-- `2 DEVICES SEEN BUT NOT BOUND` — bağlanamayan parçalar (ekranda kalır)
-- `1 DEVICE BOUND AT BOOT` — açılışta NERV'in bağladıkları
-- `FINGERPRINT READER DETECTED` — parmak izi okuyucu varsa
-- `ETHERNET 1 STUCK` — `link up, nothing received ── sudo NERV ETH 1 RESET` (ekranda kalır)
+- `NVIDIA PASCAL DETECTED` — `NVIDIA-L RECOMMENDED (current: DESK)`: you booted the wrong entry (stays on screen)
+- `2 DEVICES SEEN BUT NOT BOUND` — parts that could not be bound (stays on screen)
+- `1 DEVICE BOUND AT BOOT` — what NERV bound at boot
+- `FINGERPRINT READER DETECTED` — if there is one
+- `ETHERNET 1 STUCK` — `link up, nothing received ── sudo NERV ETH 1 RESET` (stays on screen)
+- `ETHERNET WAS STUCK, FIXED` — `nerv-rescue` reset the card at boot and it works again
+- `ETHERNET RESET DID NOT HELP` — it reset the card in vain (stays on screen)
 
-**Takılma bekçisi (`nerv-watch`, 0.0.3):** girişten 45 sn sonra, sonra 2 dakikada bir takılan parça arar. Her takılmayı **bir kez** bildirir; parça düzelip yeniden takılırsa yeniden bildirir. Kendisi düzeltmez, düzeltme komutunu verir: kontrol sende. Sadece okur (sysfs), root gerekmez. Neden var: 29 Kasım 2026'da RTL8168h ethernet (`r8169`) bazı açılışlarda alma tarafı ölü başladı. Link 1 Gbps, DHCP istekleri gidiyor, `rx_packets` 0 kalıyordu. Sürücüyü ayırıp yeniden bağlamak düzeltti. Elle denemek: `NERV WATCH --DRY`.
+To see what it would send: `NERV NOTIFY --DRY`.
 
-**SOF ses kartları (0.0.4):** Intel'in yeni ses sürücüsü (SOF, `sof-audio-pci-*`) ses kartını PCI aygıtının kendisine değil, altındaki bir makine sürücüsüne bağlar (`…/0000:00:1f.3/skl_hda_dsp_generic/sound/card0`). 0.0.3 sadece doğrudan bağlı kartı arıyordu ve çalışan sesi `NO SOUND CARD` diye gösteriyordu (ThinkCentre M920s, 30 Kasım 2026). Artık PCI aygıtının altındaki kartlar da sayılıyor. Aynı gün ikinci bir açılışta kart gerçekten oluşmadı: LKRG tam o sırada yükleniyordu ve ses çiplerinin sürücüleri yüklenemedi (bkz. ana README, "LKRG ve modül yükleme yarışı"). `sudo NERV AUD 1 RESET` kartı geri getirdi; NERV artık bu durumda düzeltme olarak RESET'i önerir.
+**Ethernet rescue (`nerv-rescue`, 0.0.5).** On some boots the RTL8168h Ethernet card (`r8169`) comes up with a dead receive side: link at 1 Gbps, DHCP requests go out, `rx_packets` stays 0 (29 Nov and 23 Dec 2026; 3 of the 23 boots in the log had no network in time). Detaching the driver and attaching it again repairs it, so NERV now does that itself. It looks at wired PCI cards for up to 2 minutes after boot and resets a card only if it has a link, has sent at least 5 packets, has **never** received one, and looked like that twice in a row. At most once per card and boot. Its log: `journalctl -b -u nerv-rescue`.
 
-Ne göndereceğini görmek için: `NERV NOTIFY --DRY`.
+**Watcher (`nerv-watch`, 0.0.3).** 45 s after login, then every 2 minutes, it looks for stuck parts. It tells about each one **once**, and again if the part recovers and gets stuck again. It does not repair anything, it gives you the command: after boot, control is yours. It only reads (sysfs) and needs no root. To try it: `NERV WATCH --DRY`.
 
-## Başlık
+**SOF sound cards (0.0.4).** Intel's newer sound driver (SOF, `sof-audio-pci-*`) attaches the sound card to a machine driver below the PCI device, not to the PCI device itself (`…/0000:00:1f.3/skl_hda_dsp_generic/sound/card0`). 0.0.3 only looked for a card attached directly and showed working sound as `NO SOUND CARD` (ThinkCentre M920s, 30 Nov 2026). Cards below the PCI device now count as well. On another boot that day the card really was missing: LKRG was being loaded at that very moment and the drivers of the sound chips could not be loaded (see the main README, "LKRG ve modül yükleme yarışı"). `sudo NERV AUD 1 RESET` brought it back; NERV now suggests RESET in that case.
 
-Kitty'de başlık **ƝΞᚱꝞ** olarak çizilir: Ɲ (kancalı N), Ξ (Yunan), ᚱ (rün R), Ꝟ (çizgili V). Dört harf de **Junicode** yazı tipinden gelir (`terminal.nix`: `fonts.packages` + kitty `symbol_map`), böylece boyları eşit olur. TTY'de ve boru (`|`) çıktısında düz `NERV` yazılır.
+## Title
 
-## Dosyalar
+In Kitty the title is drawn as **ƝΞᚱꝞ**: Ɲ (N with hook), Ξ (Greek), ᚱ (rune R), Ꝟ (V with stroke). All four letters come from the **Junicode** font (`terminal.nix`: `fonts.packages` + kitty `symbol_map`), so they have the same height. On a TTY and in a pipe (`|`) it is plain `NERV`.
 
-| Dosya | Ne |
+## Files
+
+| File | What |
 | --- | --- |
-| `default.nix` | NixOS modülü: servisler, `/etc/nerv/nerv.conf` |
-| `package.nix` | Rust paketi; çalışma anı araçları (modprobe, bluetoothctl, nmcli, udisksctl, notify-send) ve `pci.ids` |
-| `source/src/main.rs` | Komut satırı ve konsol |
-| `source/src/scan.rs` | Tarama: başlık bilgileri, PCI/USB listesi, sürücü politikası |
-| `source/src/probe.rs` | Her parça türü için ayrı tarayıcı |
-| `source/src/gpu.rs` | NVIDIA kuşakları ve girdi önerisi |
-| `source/src/action.rs` | ENABLE / DISABLE / RESET ve güvenlik kuralları |
-| `source/src/boot.rs` | Açılış taraması |
-| `source/src/notify.rs` | Giriş bildirimleri |
-| `source/src/report.rs` | Renkler ve bütün çıktı biçimi |
-| `source/src/state.rs` | `/run/nerv` dosyaları |
-| `source/src/model.rs` | Parça, durum ve aygıt tanımları |
-| `source/src/sys.rs` | sysfs okuma, komut çalıştırma, parça adları |
+| `default.nix` | NixOS module: services, `/etc/nerv/nerv.conf` |
+| `package.nix` | Rust package; tools used at run time (modprobe, bluetoothctl, nmcli, udisksctl, notify-send) and `pci.ids` |
+| `source/src/main.rs` | Command line and console |
+| `source/src/scan.rs` | Scan: header facts, PCI/USB list, driver policy |
+| `source/src/probe.rs` | One scanner for each kind of part |
+| `source/src/gpu.rs` | NVIDIA generations and recommended entry |
+| `source/src/action.rs` | ENABLE / DISABLE / RESET and the safety rules |
+| `source/src/boot.rs` | Boot scan |
+| `source/src/rescue.rs` | Rescue of a stuck Ethernet card |
+| `source/src/notify.rs` | Notifications |
+| `source/src/report.rs` | Colours and the form of all output |
+| `source/src/state.rs` | Files in `/run/nerv` |
+| `source/src/model.rs` | Definitions of part, state and device |
+| `source/src/sys.rs` | Reading sysfs, running commands, names of parts |
 
-## Sınırlar
+Tests: `cd source && cargo test` (23 tests).
 
-- Parmak izi okuyucular yalnızca görünür; THORNS'ta parmak izi desteği (`services.fprintd`) şimdilik kapalı.
-- Ekran kartları NERV'den açılıp kapatılmaz; doğru sürücü için GRUB girdisi seçilir.
-- Kapatılan USB diski tekrar açmak için çıkarıp takmak gerekir.
-- Bilinen sorunlar için otomatik çözüm (`FIX`) sonraki sürümde: önce gerçek vakalar toplanacak.
+## Limits
+
+- Fingerprint readers are only shown; fingerprint support (`services.fprintd`) is off in THORNS for now.
+- Graphics cards are not switched on or off by NERV; the right driver comes from choosing a GRUB entry.
+- A USB disk that was switched off has to be unplugged and plugged in again.
+- The rescue covers wired PCI cards at boot; Wi-Fi, USB adapters and a card that gets stuck later are only reported. Other known problems follow once there are real cases.

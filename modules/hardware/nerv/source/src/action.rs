@@ -194,6 +194,13 @@ fn pci_probe(path: &Path) -> Result<(), String> {
     Err("driver did not attach (journalctl -k)".into())
 }
 
+/// Takes the driver off a PCI card and puts it back.
+pub fn rebind(path: &Path) -> Result<(), String> {
+    pci_unbind(path)?;
+    sys::sleep_ms(500);
+    pci_probe(path)
+}
+
 fn mounted_partitions(disk: &str) -> Vec<String> {
     let mountinfo = sys::read(&p("/proc/self/mountinfo")).unwrap_or_default();
     sys::list(&p(&format!("/sys/block/{disk}")))

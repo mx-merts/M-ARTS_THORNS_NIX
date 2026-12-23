@@ -3,8 +3,9 @@
 //!
 //! NERV WATCH: runs every few minutes (nerv-watch user timer). Only looks for
 //! STUCK parts and tells about each one once, when it gets stuck; a part that
-//! recovers and sticks again is told about again. Remembers what it told in
-//! $XDG_RUNTIME_DIR/nerv-watch (gone at logout).
+//! recovers and sticks again is told about again. It also tells once what NERV
+//! RESCUE did at boot. Remembers what it told in $XDG_RUNTIME_DIR/nerv-watch
+//! (gone at logout).
 //!
 //! --DRY prints the notifications instead of sending them.
 
@@ -96,6 +97,26 @@ pub fn stuck_notes(scan: &Scan) -> Vec<(String, Note)> {
     out
 }
 
+/// One note per network card that NERV RESCUE has reset at boot.
+fn rescue_notes(list: &[state::Rescue]) -> Vec<(String, Note)> {
+    list.iter()
+        .map(|r| {
+            let fixed = r.outcome == state::FIXED;
+            let note = Note {
+                title: format!("ETHERNET {}", if fixed { "WAS STUCK, FIXED" } else { "RESET DID NOT HELP" }),
+                body: if fixed {
+                    format!("{} ({}): came up receiving nothing ── reset at boot, works again", r.name, r.iface)
+                } else {
+                    format!("{} ({}): {} ── shut down, wait 10 seconds, start again", r.name, r.iface, r.outcome)
+                },
+                sticky: !fixed,
+                icon: if fixed { "network-wired" } else { "network-error" },
+            };
+            (format!("rescue {}", r.path.display()), note)
+        })
+        .collect()
+}
+
 /// Notes to send now: stuck parts not told about yet. Returns them and the
 /// new "told" list (only parts still stuck stay in it).
 pub fn fresh(stuck: Vec<(String, Note)>, told: &[String]) -> (Vec<Note>, Vec<String>) {
@@ -109,16 +130,18 @@ pub fn watch(dry: bool) -> i32 {
         .map(|d| std::path::PathBuf::from(d).join("nerv-watch"))
         .unwrap_or_else(|| std::env::temp_dir().join("nerv-watch"));
     let told: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect();
-    let (notes, now) = fresh(stuck_notes(&scan::scan()), &told);
+    let mut all = stuck_notes(&scan::scan());
+    all.extend(rescue_notes(&state::load_rescues()));
+    let (notes, now) = fresh(all, &told);
     for n in &notes {
         if dry {
-            println!("[sticky] {}\n    {}", n.title, n.body);
+            println!("[{}] {}\n    {}", if n.sticky { "sticky" } else { "normal" }, n.title, n.body);
         } else {
             send(n);
         }
     }
     if dry && notes.is_empty() {
-        println!("(nothing stuck)");
+        println!("(nothing stuck, nothing rescued)");
     }
     if !dry {
         let _ = std::fs::write(&file, now.join("\n"));
@@ -173,6 +196,20 @@ mod tests {
 
     fn note(t: &str) -> Note {
         Note { title: t.into(), body: String::new(), sticky: true, icon: "x" }
+    }
+
+    #[test]
+    fn a_rescue_is_told_in_plain_words() {
+        let r = |outcome: &str| state::Rescue {
+            path: "/sys/eth".into(),
+            name: "Realtek RTL8168".into(),
+            iface: "enp4s0".into(),
+            outcome: outcome.into(),
+        };
+        let n = rescue_notes(&[r(state::FIXED), r("still receives nothing")]);
+        assert_eq!(n[0].1.title, "ETHERNET WAS STUCK, FIXED");
+        assert!(!n[0].1.sticky && n[1].1.sticky);
+        assert!(n[1].1.body.contains("still receives nothing"));
     }
 
     #[test]

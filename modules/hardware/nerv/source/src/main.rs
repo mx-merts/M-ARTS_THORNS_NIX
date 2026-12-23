@@ -4,7 +4,7 @@
 //!   NERV <PART>                   one section          (NERV BT)
 //!   NERV <PART> <N> <ACTION>      INFO | ENABLE | DISABLE | RESET
 //!   NERV CONSOLE                  interactive prompt
-//!   NERV BOOT / NOTIFY / WATCH    used by the systemd services
+//!   NERV BOOT / RESCUE / NOTIFY / WATCH    used by the systemd services
 //!
 //! Part and action names are not case sensitive.
 
@@ -15,6 +15,7 @@ mod model;
 mod notify;
 mod probe;
 mod report;
+mod rescue;
 mod scan;
 mod state;
 mod sys;
@@ -143,6 +144,7 @@ fn main() {
     let paint = Paint::detect();
     let code = match args.first().map(|a| a.to_ascii_uppercase()).as_deref() {
         Some("BOOT") => boot::run(),
+        Some("RESCUE") => rescue::run(),
         Some("NOTIFY") => notify::run(args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("--dry"))),
         Some("WATCH") => notify::watch(args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("--dry"))),
         Some("CONSOLE") => console(&paint),
