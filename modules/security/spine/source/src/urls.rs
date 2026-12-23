@@ -3,7 +3,11 @@
 //! The list is published as ClamAV signatures, but every one of them is just an
 //! address ("http..."). ClamAV searches them slowly: 288,000 addresses took 2.3 s
 //! for 5 MB (23 Dec 2026), nine tenths of the whole scan. Here a file is searched
-//! for "http" and only what follows is looked up in the sorted list.
+//! for "http" and only what follows is looked up.
+//!
+//! The addresses themselves are not kept, only a 64-bit fingerprint of each one:
+//! 2.3 MB of memory instead of 28. Two addresses share a fingerprint by accident
+//! once in 10^19 tries, and the report quotes the address from the file.
 //!
 //! Every published address also ends with a line break. ClamAV wants to see that
 //! byte in the file, so it missed "curl http://... | sh" and every link in a web
@@ -26,11 +30,11 @@ const SHORTEST: usize = 12;
 const LONGEST: usize = 4096;
 const CHUNK: usize = 1 << 20;
 
-/// All addresses in one block of memory, sorted.
-#[derive(Default)]
+/// The fingerprints of all addresses, sorted.
 pub struct List {
-    text: Vec<u8>,
-    at: Vec<(u32, u32)>,
+    prints: Vec<u64>,
+    /// Bytes that occur in a listed address: any other one ends the search.
+    used: [bool; 256],
     longest: usize,
     /// When the file was downloaded (seconds since 1970).
     pub from: u64,
@@ -38,25 +42,35 @@ pub struct List {
     pub skipped: usize,
 }
 
-impl List {
-    fn get(&self, i: usize) -> &[u8] {
-        let (a, b) = self.at[i];
-        &self.text[a as usize..b as usize]
+impl Default for List {
+    fn default() -> Self {
+        List { prints: Vec::new(), used: [false; 256], longest: 0, from: 0, skipped: 0 }
     }
+}
 
+/// FNV-1a: the fingerprint grows byte by byte, so one pass over a text gives
+/// the fingerprint of each of its beginnings.
+const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn grow(print: u64, byte: u8) -> u64 {
+    (print ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+}
+
+impl List {
     pub fn len(&self) -> usize {
-        self.at.len()
+        self.prints.len()
     }
 
     pub fn read(path: &Path) -> io::Result<List> {
         let file = File::open(path)?;
         let from = u64::try_from(file.metadata()?.mtime()).unwrap_or(0);
         let mut l = List { from, ..List::default() };
-        let (mut line, mut r) = (Vec::new(), BufReader::with_capacity(1 << 16, file));
+        let (mut line, mut url) = (Vec::new(), Vec::new());
+        let mut r = BufReader::with_capacity(1 << 16, file);
         while r.read_until(b'\n', &mut line)? > 0 {
             let row = line.trim_ascii();
             if !row.is_empty() && !row.starts_with(b"#") {
-                l.add(row);
+                l.add(row, &mut url);
             }
             line.clear();
         }
@@ -65,67 +79,52 @@ impl List {
     }
 
     /// "Name:0:*:687474703a2f2f...0a:73"; the 0a (line break) is not part of it.
-    fn add(&mut self, row: &[u8]) {
-        let from = self.text.len();
+    /// `url` is only room to work in, so that not every line needs its own.
+    fn add(&mut self, row: &[u8], url: &mut Vec<u8>) {
+        url.clear();
         let ok = row.split(|b| *b == b':').nth(3).is_some_and(|hex| {
             hex.len() % 2 == 0
                 && hex.chunks_exact(2).all(|p| {
                     let byte = digit(p[0]).zip(digit(p[1])).map(|(a, b)| a << 4 | b);
-                    byte.map(|b| self.text.push(b)).is_some()
+                    byte.map(|b| url.push(b)).is_some()
                 })
         });
-        let end = from + self.text[from..].trim_ascii_end().len();
-        self.text.truncate(end);
-        let new = &self.text[from..];
-        let fits = (SHORTEST..=LONGEST).contains(&new.len()) && new.starts_with(START);
-        match (u32::try_from(from), u32::try_from(self.text.len())) {
-            (Ok(a), Ok(b)) if ok && fits => {
-                self.longest = self.longest.max((b - a) as usize);
-                self.at.push((a, b));
-            }
-            _ => {
-                self.text.truncate(from);
-                self.skipped += 1;
-            }
+        let new = url.trim_ascii_end();
+        if !(ok && (SHORTEST..=LONGEST).contains(&new.len()) && new.starts_with(START)) {
+            self.skipped += 1;
+            return;
         }
+        self.longest = self.longest.max(new.len());
+        new.iter().for_each(|b| self.used[usize::from(*b)] = true);
+        self.prints.push(new.iter().fold(EMPTY, |p, b| grow(p, *b)));
     }
 
     fn sort(&mut self) {
-        self.text.shrink_to_fit();
-        let text = &self.text;
-        let word = |&(a, b): &(u32, u32)| &text[a as usize..b as usize];
-        self.at.sort_unstable_by(|x, y| word(x).cmp(word(y)));
-        self.at.dedup_by(|x, y| word(x) == word(y));
-        self.at.shrink_to_fit();
+        self.prints.sort_unstable();
+        self.prints.dedup();
+        self.prints.shrink_to_fit();
     }
 
     /// The listed address this text starts with. An address that goes on is
     /// another one: "http://a/b" does not find "http://a/bc". `last`: nothing
     /// comes after `text`; otherwise its end is left for the next piece.
-    fn begins(&self, text: &[u8], last: bool) -> Option<&[u8]> {
-        let mut part = text;
-        loop {
-            let k = self.at.partition_point(|&(a, b)| &self.text[a as usize..b as usize] <= part);
-            let entry = self.get(k.checked_sub(1)?);
-            let same = entry.iter().zip(part).take_while(|(x, y)| x == y).count();
-            let mut next = same;
-            if same == entry.len() {
-                let rest = &text[same..];
-                if (last || rest.len() >= 2) && ends(rest) {
-                    return Some(entry);
-                }
-                next -= 1;
-            }
-            // Every listed beginning of `text` is also a beginning of `entry`,
-            // so it is not longer than what the two have in common.
-            if next < SHORTEST {
+    fn begins<'a>(&self, text: &'a [u8], last: bool) -> Option<&'a [u8]> {
+        let mut print = EMPTY;
+        for (i, b) in text.iter().take(self.longest).enumerate() {
+            if !self.used[usize::from(*b)] {
                 return None;
             }
-            part = &text[..next];
+            print = grow(print, *b);
+            let (len, rest) = (i + 1, &text[i + 1..]);
+            let whole = len >= SHORTEST && (last || rest.len() >= 2) && ends(rest);
+            if whole && self.prints.binary_search(&print).is_ok() {
+                return Some(&text[..len]);
+            }
         }
+        None
     }
 
-    fn find(&self, data: &[u8], last: bool) -> Option<&[u8]> {
+    fn find<'a>(&self, data: &'a [u8], last: bool) -> Option<&'a [u8]> {
         let mut at = 0;
         while let Some(i) = next_start(&data[at..]) {
             at += i;
@@ -138,8 +137,8 @@ impl List {
     }
 
     /// Reads with positions: the file handle is shared with the other witness.
-    fn search(&self, file: &File) -> io::Result<Option<&[u8]>> {
-        if self.at.is_empty() {
+    fn search(&self, file: &File) -> io::Result<Option<Vec<u8>>> {
+        if self.prints.is_empty() {
             return Ok(None);
         }
         let mut buf = vec![0u8; CHUNK + self.longest + 1];
@@ -147,12 +146,12 @@ impl List {
         loop {
             let n = file.read_at(&mut buf[kept..], pos)?;
             if n == 0 {
-                return Ok(self.find(&buf[..kept], true));
+                return Ok(self.find(&buf[..kept], true).map(<[u8]>::to_vec));
             }
             pos += n as u64;
             let have = kept + n;
             if let Some(hit) = self.find(&buf[..have], false) {
-                return Ok(Some(hit));
+                return Ok(Some(hit.to_vec()));
             }
             // An address, or the two bytes that show its end, may continue in
             // the next piece.
@@ -253,7 +252,7 @@ impl Witness for Arc<Urls> {
             Ok(None) => Opinion::Clean,
             // "hxxp": terminals turn a real address into a link.
             Ok(Some(url)) => Opinion::Bad {
-                name: String::from_utf8_lossy(url).replacen("http", "hxxp", 1),
+                name: String::from_utf8_lossy(&url).replacen("http", "hxxp", 1),
                 grade: "medium",
                 kind: "contains the address of a malware site",
             },
@@ -276,7 +275,7 @@ mod tests {
 
     fn list(urls: &[&str]) -> List {
         let mut l = List::default();
-        urls.iter().for_each(|u| l.add(row(u).trim().as_bytes()));
+        urls.iter().for_each(|u| l.add(row(u).trim().as_bytes(), &mut Vec::new()));
         l.sort();
         l
     }
@@ -308,7 +307,7 @@ mod tests {
     fn damaged_lines_are_skipped() {
         let mut l = List::default();
         for bad in ["", "x", "a:0:*:", "a:0:*:6874747", "a:0:*:68747470", "a:0:*:zz747470", "a:0:*:6162636465666768696a6b6c6d"] {
-            l.add(bad.as_bytes());
+            l.add(bad.as_bytes(), &mut Vec::new());
         }
         l.sort();
         assert_eq!((l.len(), l.skipped), (0, 7));

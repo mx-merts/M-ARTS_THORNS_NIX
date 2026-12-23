@@ -2,7 +2,7 @@
 //! something. Reading needs no sudo (wheel group); changing does.
 
 use crate::allow;
-use crate::event::{book_of, parse_line, read_events, str_of, threats, u64_of, Hub, ThreatView};
+use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_of, threats, u64_of, Hub, ThreatView};
 use crate::grade;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
@@ -13,6 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 const WEEK: u64 = 7 * 86_400;
 
@@ -227,11 +229,12 @@ pub fn report() -> i32 {
     }
 
     let flaws: Vec<&Value> =
-        events.iter().filter(|e| book_of(e) == "flaws" && t0.saturating_sub(u64_of(e, "ts")) < WEEK).collect();
+        open_flaws(&events).into_iter().filter(|e| t0.saturating_sub(u64_of(e, "ts")) < WEEK).collect();
     if !flaws.is_empty() {
-        println!("\n{}   {}", c.bold("FLAWS"), flaws.len());
-        for e in &flaws[flaws.len().saturating_sub(3)..] {
-            println!("  {}  {} {}", local_time(u64_of(e, "ts")), c.grade(str_of(e, "sev"), 9), printable(str_of(e, "title")));
+        println!("\n{}   {} not solved", c.bold("FLAWS"), flaws.len());
+        for e in &flaws[flaws.len().saturating_sub(5)..] {
+            let (id, title) = (id_text(u64_of(e, "id")), printable(str_of(e, "title")));
+            println!("  {id:<5} {} {}  {title}", c.grade(str_of(e, "sev"), 9), local_time(u64_of(e, "ts")));
         }
     }
     match list.iter().find(|(t, s, _)| waiting(t, s)) {
@@ -274,14 +277,16 @@ pub fn threats_book(args: &[String]) -> i32 {
     0
 }
 
-fn print_event(c: &Paint, e: &Value) {
+/// `status`: what became of it, "" = nothing yet.
+fn print_event(c: &Paint, e: &Value, status: &str) {
     let head = format!("{}  ", local_time(u64_of(e, "ts")));
     println!(
-        "{head}{} {:<18} {} {}",
+        "{head}{} {:<18} {} {}{}",
         c.grade(str_of(e, "sev"), 9),
         printable(str_of(e, "src")),
         if u64_of(e, "id") > 0 { id_text(u64_of(e, "id")) } else { String::new() },
-        printable(str_of(e, "title"))
+        printable(str_of(e, "title")),
+        if status.is_empty() { String::new() } else { format!("   [{}]", printable(status).to_uppercase()) }
     );
     for l in str_of(e, "detail").lines() {
         println!("{}{}", " ".repeat(28), printable(l));
@@ -295,10 +300,11 @@ pub fn book(book: Option<&str>, args: &[String]) -> i32 {
         Err(e) => return e,
     };
     let c = Paint::new();
-    let all: Vec<Value> =
-        load_events(&Paths::system()).into_iter().filter(|e| book.map_or(true, |b| book_of(e) == b)).collect();
+    let events = load_events(&Paths::system());
+    let status = statuses(&events);
+    let all: Vec<&Value> = events.iter().filter(|e| book.map_or(true, |b| book_of(e) == b)).collect();
     for e in &all[all.len().saturating_sub(n)..] {
-        print_event(&c, e);
+        print_event(&c, e, status.get(&u64_of(e, "id")).copied().unwrap_or(""));
     }
     if all.is_empty() {
         println!("The book is empty.");
@@ -326,7 +332,11 @@ pub fn show(args: &[String]) -> i32 {
         return 1;
     };
     let Some(t) = threats(&events).into_iter().find(|t| t.id == id) else {
-        print_event(&c, e);
+        let status = statuses(&events).get(&id).copied().unwrap_or("");
+        print_event(&c, e, status);
+        if status.is_empty() {
+            println!("\n  It is marked as solved by itself when it is over. Dealt with it? sudo SPINE CLEAR {id}");
+        }
         return 0;
     };
     let state = state_now(&t, mode::read(&paths.mode), &GateView::read(&paths));
@@ -390,6 +400,9 @@ pub fn set_mode(m: Mode) -> i32 {
     if old != m {
         act(&Hub::new(paths.clone()), &format!("Mode changed: {} -> {}", old.name(), m.name()));
     }
+    // The gate looks at the mode once a second: when this command is done, the
+    // new mode is in force.
+    thread::sleep(Duration::from_millis(1200));
     match m {
         Mode::Watch => println!("WATCH: everything is reported, nothing is stopped. The next boot starts with HOLD."),
         Mode::Hold => println!("HOLD: malware cannot be opened in Downloads, Desktop and on USB drives."),
@@ -459,13 +472,15 @@ pub fn clear(args: &[String]) -> i32 {
     }
     let paths = Paths::system();
     let hub = Hub::new(paths.clone());
+    let events = load_events(&paths);
+    let open = threats(&events).into_iter().filter(|t| !matches!(t.status.as_str(), "cleared" | "allowed")).map(|t| t.id);
+    let ids: Vec<u64> = open.chain(open_flaws(&events).into_iter().map(|e| u64_of(e, "id"))).collect();
     let mut n = 0;
-    for t in threats(&load_events(&paths)) {
-        let wanted = t.id > 0 && (Some(t.id) == id || all) && !matches!(t.status.as_str(), "cleared" | "allowed");
-        if !wanted {
+    for i in ids {
+        if i == 0 || !(all || Some(i) == id) {
             continue;
         }
-        if let Err(e) = hub.set_status(t.id, "cleared", &format!("#{} marked as dealt with", t.id), None) {
+        if let Err(e) = hub.set_status(i, "cleared", &format!("#{i} marked as dealt with"), None) {
             eprintln!("spine: {e}");
             return 1;
         }

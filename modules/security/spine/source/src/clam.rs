@@ -4,14 +4,17 @@
 //! One infected file is mentioned several times: clamd and its client both log
 //! it, and the gate records it as well. So a line waits a few seconds before it
 //! is written: the gate knows more (blocked or not) and should come first.
+//!
+//! The journal is asked twice a minute (3 ms each time) instead of being followed
+//! by a journalctl that runs all day. Nothing waits for these lines: whatever is
+//! opened in the guarded folders was judged by the gate long before.
 
 use crate::event::{Hub, Threat};
 use crate::grade;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +23,7 @@ const UNITS: [&str; 3] = [
     "clamav-clamonacc.service",
     "clamav-weekly-scan.service",
 ];
+const ASK: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(4);
 /// clamd may log only "fd[12]"; the client's line with the path is close by.
 const NEAR: Duration = Duration::from_secs(15);
@@ -30,9 +34,8 @@ pub struct Hit {
     pub name: String,
 }
 
-/// Returns the detection in this journal JSON line, if it is one.
-pub fn detection(line: &str) -> Option<Hit> {
-    let v: Value = serde_json::from_str(line).ok()?;
+/// Returns the detection in this journal entry, if it is one.
+fn detection(v: &Value) -> Option<Hit> {
     let msg = v.get("MESSAGE")?.as_str()?.trim(); // binary messages are arrays: skipped
     let (path, name) = msg.strip_suffix(" FOUND")?.rsplit_once(": ")?;
     let path = path.starts_with('/').then(|| path.to_string());
@@ -84,44 +87,57 @@ fn record(hub: &Hub, h: Hit) {
     }
 }
 
-/// Never returns: restarts journalctl if it ever exits.
+/// Reads what is new in the journal. `after` is the last entry seen.
+struct Journal {
+    after: Option<String>,
+}
+
+impl Journal {
+    fn entries(args: &[&str]) -> io::Result<Vec<Value>> {
+        let out = Command::new("journalctl").args(["-q", "-o", "json"]).args(args).stderr(Stdio::null()).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!("journalctl: {}", out.status)));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    }
+
+    fn cursor(v: &Value) -> Option<String> {
+        v.get("__CURSOR").and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn new_hits(&mut self) -> io::Result<Vec<Hit>> {
+        let Some(after) = &self.after else {
+            // First time: start at the end, whoever wrote the last entry.
+            self.after = Self::entries(&["-n", "1"])?.last().and_then(Self::cursor);
+            return Ok(Vec::new());
+        };
+        let mut args = vec!["--after-cursor", after.as_str()];
+        for u in UNITS {
+            args.extend(["-u", u]);
+        }
+        let new = Self::entries(&args)?;
+        if let Some(c) = new.last().and_then(Self::cursor) {
+            self.after = Some(c);
+        }
+        Ok(new.iter().filter_map(detection).collect())
+    }
+}
+
+/// Never returns.
 pub fn run(hub: &Hub) {
-    let (tx, rx) = mpsc::channel::<Hit>();
-    thread::spawn(move || follow(&tx));
+    let mut journal = Journal { after: None };
     let mut m = Merger::default();
     loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(h) => m.add(Instant::now(), h),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        match journal.new_hits() {
+            Ok(hits) => hits.into_iter().for_each(|h| m.add(Instant::now(), h)),
+            Err(e) => {
+                hub.emit("medium", "spine", "SPINE cannot read the journal", &e.to_string(), Some(("journal-error", 3600)));
+            }
         }
         for h in m.due(Instant::now()) {
             record(hub, h);
         }
-    }
-}
-
-fn follow(tx: &mpsc::Sender<Hit>) {
-    loop {
-        let mut cmd = Command::new("journalctl");
-        cmd.args(["-f", "-n", "0", "-o", "json"]);
-        for u in UNITS {
-            cmd.args(["-u", u]);
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            if let Some(out) = child.stdout.take() {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    if let Some(h) = detection(&line) {
-                        if tx.send(h).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            let _ = child.wait();
-        }
-        thread::sleep(Duration::from_secs(30));
+        thread::sleep(if m.waiting.is_empty() { ASK } else { WAIT });
     }
 }
 
@@ -131,6 +147,10 @@ mod tests {
 
     fn hit(path: Option<&str>, name: &str) -> Hit {
         Hit { path: path.map(String::from), name: name.into() }
+    }
+
+    fn detection(line: &str) -> Option<Hit> {
+        super::detection(&serde_json::from_str(line).ok()?)
     }
 
     #[test]

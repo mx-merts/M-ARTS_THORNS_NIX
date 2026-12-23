@@ -1,7 +1,7 @@
 //! `spine daemon`: the root-side collector (runs as the spined service).
 
 use crate::audit::AuditTail;
-use crate::event::{self, Hub};
+use crate::event::{self, str_of, Hub};
 use crate::flaws::{self, FailedUnits};
 use crate::paths::Paths;
 use crate::{clam, kernel, lkrg, state, util, VERSION};
@@ -19,6 +19,8 @@ pub fn run() -> i32 {
         eprintln!("spine: cannot shorten the log: {e}");
     }
     hub.emit("info", "spine", "SPINE daemon started", &format!("version {VERSION}"), None);
+    // Its own troubles get a fresh try; what is still wrong is reported again.
+    hub.solve(|e| str_of(e, "src") == "spine");
     if let Err(e) = flaws::check_last_shutdown(&paths, &hub) {
         eprintln!("spine: cannot write {}: {e}", paths.alive.display());
     }
@@ -34,7 +36,8 @@ pub fn run() -> i32 {
 
     let started = util::now();
     let mut tail = AuditTail::new(paths.audit_log.clone());
-    let mut failed = FailedUnits::default();
+    let mut failed = FailedUnits::new(&paths);
+    let mut k = None;
     let mut last_slow: Option<Instant> = None;
     loop {
         if let Err(e) = tail.poll(&hub) {
@@ -42,11 +45,12 @@ pub fn run() -> i32 {
         }
         if last_slow.map_or(true, |t| t.elapsed() >= SLOW) {
             last_slow = Some(Instant::now());
-            let k = kernel::check(&paths, &hub);
+            k = kernel::check(&paths, &hub, k.as_ref());
             failed.poll(&hub);
             if let Err(e) = state::write(&paths, &hub, &k, started) {
                 hub.emit("medium", "spine", "State update error", &e.to_string(), Some(("state-error", 3600)));
             }
+            util::give_back_memory();
         }
         thread::sleep(POLL);
     }

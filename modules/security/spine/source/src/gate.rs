@@ -24,7 +24,7 @@
 //! root would EXECUTE it; files above the size limit; a file somewhere else.
 
 use crate::allow;
-use crate::event::{Hub, Recorded, Threat};
+use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
 use crate::urls::Urls;
@@ -53,7 +53,8 @@ const REST: Duration = Duration::from_secs(60);
 /// Clean answers are forgotten after this, even if the signatures look the same.
 const FORGET: Duration = Duration::from_secs(6 * 3600);
 const WORKERS: usize = 4;
-const CACHE_MAX: usize = 200_000;
+/// About 5 MB of memory when full.
+const CACHE_MAX: usize = 50_000;
 const BACKLOG_MAX: usize = 20_000;
 
 const PERM: u64 = libc::FAN_OPEN_PERM | libc::FAN_OPEN_EXEC_PERM;
@@ -173,7 +174,20 @@ enum Report {
     Threat(Arc<BadFile>, bool),
     Blocked { bad: Arc<BadFile>, program: String },
     Flaw(&'static str, &'static str, String, &'static str),
+    /// The scanner answers: flaws with this title are over ("" = all the gate
+    /// reported before it was started).
+    Solved(&'static str, u64),
 }
+
+const SCANNER_DOWN: &str = "Virus scanner is not answering: nothing can be blocked";
+/// Everything the gate itself can report as a flaw.
+const FLAWS: [&str; 5] = [
+    SCANNER_DOWN,
+    "Virus scanner too slow: HOLD paused for a minute",
+    "SPINE cannot guard a folder",
+    "SPINE cannot guard a drive",
+    "SPINE cannot read the URLhaus list",
+];
 
 struct Gate {
     fan: OwnedFd,
@@ -250,7 +264,9 @@ impl Gate {
             q.later.push_back(job);
         }
         drop(q);
-        self.bell.notify_one();
+        // All of them: the one that is kept free for waiting programs would
+        // leave a background file lying there.
+        self.bell.notify_all();
     }
 
     /// One kernel event. Runs in the main loop, so it must not wait for
@@ -349,7 +365,7 @@ impl Gate {
                 self.slow_in_a_row.store(0, Relaxed);
                 self.report(Report::Flaw(
                     "medium",
-                    "Virus scanner too slow: HOLD paused for a minute",
+                    FLAWS[1],
                     format!("three files in a row took over {} s; they were opened unchecked", DEADLINE.as_secs()),
                     "gate-slow",
                 ));
@@ -369,7 +385,7 @@ impl Gate {
                     return j;
                 }
             }
-            q = self.bell.wait_timeout(q, Duration::from_secs(1)).unwrap_or_else(|p| p.into_inner()).0;
+            q = self.bell.wait(q).unwrap_or_else(|p| p.into_inner());
         }
     }
 
@@ -623,7 +639,7 @@ impl Cover {
                     }
                     Err(e) => self.gate.report(Report::Flaw(
                         "high",
-                        "SPINE cannot guard a folder",
+                        FLAWS[2],
                         format!("{}: {e}", f.display()),
                         "gate-folder",
                     )),
@@ -649,7 +665,7 @@ impl Cover {
                 }
                 Err(e) => self.gate.report(Report::Flaw(
                     "high",
-                    "SPINE cannot guard a drive",
+                    FLAWS[3],
                     format!("{}: {e}", p.display()),
                     "gate-mount",
                 )),
@@ -711,6 +727,10 @@ fn write_reports(hub: &Hub, rx: mpsc::Receiver<Report>) {
                 let key = format!("blocked|{program}|{}", bad.path);
                 hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
             }
+            Report::Solved(what, until) => hub.solve(|e| {
+                let title = str_of(e, "title");
+                if what.is_empty() { u64_of(e, "ts") < until && FLAWS.contains(&title) } else { title == what }
+            }),
             Report::Flaw(sev, title, detail, key) => hub.emit(sev, "system", title, &detail, Some((key, 6 * 3600))),
         }
     }
@@ -739,13 +759,16 @@ fn record(hub: &Hub, b: &BadFile, now_held: bool) -> Option<u64> {
 fn refresh_urls(g: &Gate, wait: bool) -> bool {
     let Some(urls) = &g.urls else { return false };
     urls.refresh(wait).unwrap_or_else(|e| {
-        g.report(Report::Flaw("medium", "SPINE cannot read the URLhaus list", e.to_string(), "gate-urls"));
+        g.report(Report::Flaw("medium", FLAWS[4], e.to_string(), "gate-urls"));
         false
     })
 }
 
 /// Is the scanner there, and is there a new list or are there new signatures?
 fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
+    let started = util::now();
+    let mut first = true;
+    let mut scanned = 0;
     let mut down_since = Some(Instant::now());
     let mut version = None;
     let mut forgot = Instant::now();
@@ -757,8 +780,13 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
         let up = g.witnesses.iter().all(|w| w.ready());
         g.scanner_up.store(up, Relaxed);
         if up {
+            if first {
+                g.report(Report::Solved("", started));
+                first = false;
+            }
             if told {
                 g.report(Report::Flaw("info", "Virus scanner answers again", String::new(), "gate-up"));
+                g.report(Report::Solved(SCANNER_DOWN, 0));
                 told = false;
             }
             down_since = None;
@@ -776,11 +804,16 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
                 told = true;
                 g.report(Report::Flaw(
                     "high",
-                    "Virus scanner is not answering: nothing can be blocked",
+                    SCANNER_DOWN,
                     "check: systemctl status clamav-daemon".into(),
                     "gate-down",
                 ));
             }
+        }
+        let n = g.scanned.load(Relaxed);
+        if n != scanned && held(&g.busy).is_empty() {
+            scanned = n;
+            util::give_back_memory();
         }
         thread::sleep(Duration::from_secs(if up { 10 } else { 3 }));
     }
@@ -788,7 +821,7 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
 
 fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
     let mut seen = (0, Instant::now());
-    let mut n = 0u32;
+    let mut last: Option<Instant> = None;
     loop {
         g.hold.store(mode::read(&g.paths.mode) == Mode::Hold, Relaxed);
         g.overdue();
@@ -797,7 +830,8 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
             seen = (loops, Instant::now());
         }
         // Every 5 s: tell systemd we are alive, but only if the main loop is.
-        if n % 20 == 0 {
+        if last.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+            last = Some(Instant::now());
             if seen.1.elapsed() < Duration::from_secs(10) {
                 tell_systemd("WATCHDOG=1");
             }
@@ -821,8 +855,8 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
                 let _ = fs::rename(&tmp, &g.paths.gate);
             }
         }
-        n = n.wrapping_add(1);
-        thread::sleep(Duration::from_millis(250));
+        // Look closely only while a program is waiting.
+        thread::sleep(Duration::from_millis(if held(&g.waiting).is_empty() { 1000 } else { 250 }));
     }
 }
 
@@ -844,6 +878,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn serve(cfg: Config) -> io::Result<()> {
+    util::return_big_buffers();
     let paths = Paths::system();
     // SAFETY: plain system call; the result is checked before use.
     let fd = unsafe {
@@ -888,6 +923,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         paths: paths.clone(),
     });
     refresh_urls(&gate, false);
+    util::give_back_memory();
     if !paths.mode.exists() {
         mode::write(&paths.mode, Mode::Hold)?;
     }

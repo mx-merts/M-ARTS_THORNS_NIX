@@ -291,7 +291,19 @@ impl Hub {
         Ok(Recorded::New(id))
     }
 
-    /// The user decided about a threat: "allowed", "held" (again) or "cleared".
+    /// A flaw is over: marks every open one that `fixed` recognises.
+    pub fn solve(&self, fixed: impl Fn(&Value) -> bool) {
+        let events = read_events(&self.paths.events).unwrap_or_default();
+        for e in open_flaws(&events).into_iter().filter(|e| fixed(e)) {
+            let id = u64_of(e, "id");
+            if let Err(e) = self.set_status(id, "solved", &format!("#{id} solved: {}", str_of(e, "title")), None) {
+                eprintln!("spine: cannot write event: {e}");
+            }
+        }
+    }
+
+    /// Something new about an entry: a threat is "allowed", "held" (again) or
+    /// "cleared", a flaw "solved" or "cleared".
     pub fn set_status(&self, id: u64, status: &str, title: &str, sha256: Option<&str>) -> io::Result<()> {
         let _guard = lock(&self.paths.events)?;
         let mut rec = json!({"ts": util::now(), "sev": "info", "src": "spine", "ref": id, "status": status,
@@ -377,6 +389,21 @@ pub fn threats(events: &[Value]) -> Vec<ThreatView> {
         });
     }
     out
+}
+
+/// The newest status of every entry that got one after it was written.
+pub fn statuses(events: &[Value]) -> HashMap<u64, &str> {
+    events.iter().filter_map(|e| Some((e.get("ref")?.as_u64()?, str_of(e, "status")))).collect()
+}
+
+/// Flaws nobody has solved or cleared. Those from before 0.3 have no number and
+/// cannot be marked, so only the book shows them.
+pub fn open_flaws(events: &[Value]) -> Vec<&Value> {
+    let done = statuses(events);
+    events
+        .iter()
+        .filter(|e| book_of(e) == "flaws" && u64_of(e, "id") > 0 && !done.contains_key(&u64_of(e, "id")))
+        .collect()
 }
 
 /// One log line -> event. Zero bytes left by a power cut are skipped.
@@ -515,6 +542,31 @@ mod tests {
         // Cleared and back again: a new entry.
         gate.set_status(2, "cleared", "x", None).unwrap();
         assert_eq!(gate.threat(&virus("/d/b.exe", true)).unwrap(), Recorded::New(4));
+    }
+
+    #[test]
+    fn solved_flaws_are_no_longer_open() {
+        let p = Paths::temp("solve");
+        fs::write(&p.events, "{\"sev\":\"medium\",\"src\":\"kernel\",\"title\":\"old, no number\"}\n").unwrap();
+        let hub = Hub::new(p.clone());
+        hub.emit("medium", "kernel", "Kernel update pending", "", None);
+        hub.emit("medium", "system", "Service failed: a.service", "", None);
+        hub.emit("medium", "audit:autostart", "a threat, not a flaw", "", None);
+        let open = |p: &Paths| -> Vec<u64> {
+            open_flaws(&read_events(&p.events).unwrap()).iter().map(|e| u64_of(e, "id")).collect()
+        };
+        assert_eq!(open(&p), [1, 2]);
+        hub.solve(|e| str_of(e, "src") == "kernel");
+        hub.solve(|e| str_of(e, "src") == "kernel"); // nothing left to mark
+        assert_eq!(open(&p), [2]);
+        hub.set_status(2, "cleared", "x", None).unwrap();
+        assert!(open(&p).is_empty());
+        let ev = read_events(&p.events).unwrap();
+        assert_eq!(ev.len(), 6);
+        assert_eq!((statuses(&ev)[&1], statuses(&ev)[&2]), ("solved", "cleared"));
+        // A flaw that comes back is a new entry.
+        hub.emit("medium", "kernel", "Kernel update pending", "", None);
+        assert_eq!(open(&p), [4]);
     }
 
     #[test]

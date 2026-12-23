@@ -10,6 +10,20 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Big buffers (256 KB and more) go back to the system the moment they are freed.
+/// By default the C library starts to keep them after the first one.
+pub fn return_big_buffers() {
+    // SAFETY: mallopt only changes a setting of the allocator.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024) };
+}
+
+/// Freed memory stays with the process until it is asked for again; a service
+/// that sleeps most of the day hands it back to the system instead.
+pub fn give_back_memory() {
+    // SAFETY: malloc_trim has no preconditions.
+    unsafe { libc::malloc_trim(0) };
+}
+
 /// Local time as "YYYY-MM-DD HH:MM" (uses the system time zone).
 pub fn local_time(ts: u64) -> String {
     let t = ts as libc::time_t;

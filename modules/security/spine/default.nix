@@ -66,7 +66,7 @@ in
         Nice = 10;
         # 29 Nov 2026: 0 GB of real use, 2.3 GB of file cache (the logs it
         # reads). Harmless, but system monitors show "2.3 GB"; above this limit
-        # the cache is emptied first.
+        # the cache is emptied first. The program itself needs about 3 MB.
         MemoryHigh = "512M";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
