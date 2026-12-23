@@ -7,14 +7,14 @@
 
 rustPlatform.buildRustPackage {
   pname = "spine";
-  version = "0.3.0";
+  version = "0.3.1";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
 
   nativeBuildInputs = [ makeWrapper ];
 
-  # The unit tests (cargo test, 50 of them) were run during development. They
+  # The unit tests (cargo test, 56 of them) were run during development. They
   # read /etc/passwd and use temp directories, which the Nix build sandbox does
   # not reliably provide, so they are not part of the package build.
   doCheck = false;

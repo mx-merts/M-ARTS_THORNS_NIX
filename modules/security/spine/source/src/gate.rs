@@ -10,12 +10,13 @@
 //! 23 Dec 2026 with ClamAV 1.5.5: reading a clean 20 MB file went from 0.005 s
 //! to 4 s, because every single read() scans the whole file again and all scans
 //! share one lock. Here a file is examined once, when it is opened, and the
-//! answer is remembered until the file changes.
+//! answer is remembered until the file changes. Whoever opens it during that
+//! scan waits for the same one.
 //!
 //! The gate must never freeze the computer. In every doubt the file OPENS:
 //!   - scanner starting, stopped or broken: answer at once, look later
 //!   - scan slower than DEADLINE: open, finish the scan in the background
-//!   - three slow scans in a row: stop waiting for a minute
+//!   - three slow files in a row: stop waiting for a minute
 //!   - this process hangs: systemd's watchdog kills it, and the kernel lets
 //!     every waiting program continue as soon as the gate is gone
 //!
@@ -26,10 +27,11 @@ use crate::allow;
 use crate::event::{Hub, Recorded, Threat};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
+use crate::urls::Urls;
 use crate::util;
 use crate::witness::{judge, ClamAv, Verdict, Witness};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -46,7 +48,7 @@ use std::time::{Duration, Instant};
 
 /// The longest a program waits for one file.
 const DEADLINE: Duration = Duration::from_secs(8);
-/// After three missed deadlines in a row nobody waits for this long.
+/// After three files in a row that missed it nobody waits for this long.
 const REST: Duration = Duration::from_secs(60);
 /// Clean answers are forgotten after this, even if the signatures look the same.
 const FORGET: Duration = Duration::from_secs(6 * 3600);
@@ -64,6 +66,8 @@ pub struct Config {
     pub mounts: Option<PathBuf>,
     pub max_bytes: u64,
     pub scanner_user: String,
+    /// List of malware addresses (URLhaus); it may be missing.
+    pub urls: Option<PathBuf>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Config, String> {
@@ -73,6 +77,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         mounts: None,
         max_bytes: 25 << 20,
         scanner_user: "clamav".into(),
+        urls: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -85,6 +90,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
                 let mb: u64 = v.parse().map_err(|_| format!("--max-mb: not a number: {v}"))?;
                 c.max_bytes = mb << 20;
             }
+            "--urls" => c.urls = Some(v.into()),
             "--scanner-user" => c.scanner_user = v.clone(),
             _ => return Err(format!("unknown option {a}")),
         }
@@ -146,9 +152,17 @@ struct Queue {
     later: VecDeque<Job>,
 }
 
+/// A file that is being examined right now. Whoever opens it meanwhile joins
+/// the same scan, and its time counts from the start of that scan.
+struct Busy {
+    since: Instant,
+    waiters: Vec<u64>,
+}
+
 struct Waiting {
     /// Kept open until the answer: the kernel finds the question by this number.
     fd: OwnedFd,
+    key: Key,
     until: Instant,
     exec: bool,
     uid: u32,
@@ -167,7 +181,9 @@ struct Gate {
     max_bytes: u64,
     scanner_uid: Option<u32>,
     witnesses: Vec<Box<dyn Witness>>,
+    urls: Option<Arc<Urls>>,
     known: Mutex<HashMap<Key, Known>>,
+    busy: Mutex<HashMap<Key, Busy>>,
     queue: Mutex<Queue>,
     bell: Condvar,
     waiting: Mutex<HashMap<u64, Waiting>>,
@@ -281,7 +297,8 @@ impl Gate {
                     self.answer(m.fd, true);
                     return;
                 }
-                let wait = asks && self.hold.load(Relaxed) && self.ready();
+                let until = held(&self.busy).get(&key).map_or_else(Instant::now, |b| b.since) + DEADLINE;
+                let wait = asks && self.hold.load(Relaxed) && self.ready() && Instant::now() < until;
                 if asks && !wait {
                     self.answer(m.fd, true);
                 }
@@ -293,7 +310,7 @@ impl Gate {
                 };
                 let id = wait.then(|| {
                     let id = self.next.fetch_add(1, Relaxed);
-                    let w = Waiting { fd: file.into(), until: Instant::now() + DEADLINE, exec, uid, pid: m.pid };
+                    let w = Waiting { fd: file.into(), key, until, exec, uid, pid: m.pid };
                     held(&self.waiting).insert(id, w);
                     id
                 });
@@ -317,11 +334,15 @@ impl Gate {
 
     fn overdue(&self) {
         let now = Instant::now();
-        let late: Vec<(u64, i32)> =
-            held(&self.waiting).iter().filter(|(_, w)| now >= w.until).map(|(i, w)| (*i, w.pid)).collect();
-        for (id, _) in late {
+        let late: Vec<u64> = held(&self.waiting).iter().filter(|(_, w)| now >= w.until).map(|(i, _)| *i).collect();
+        // Several programs waiting for one big file are one slow file.
+        let mut files = HashSet::new();
+        for id in late {
             let Some(w) = held(&self.waiting).remove(&id) else { continue };
             self.answer(w.fd.as_raw_fd(), true);
+            files.insert(w.key);
+        }
+        for _ in files {
             self.slow.fetch_add(1, Relaxed);
             if self.slow_in_a_row.fetch_add(1, Relaxed) + 1 >= 3 {
                 *held(&self.rest_until) = Some(now + REST);
@@ -355,11 +376,23 @@ impl Gate {
     fn work(&self, urgent_only: bool) -> ! {
         loop {
             let job = self.next_job(urgent_only);
+            let mut waiters: Vec<u64> = job.wait.into_iter().collect();
+            let mut busy = held(&self.busy);
+            // Asked while holding `busy`: a scan that just ended is not repeated.
             let mut known = held(&self.known).get(&job.key).cloned();
             if known.is_none() {
+                if let Some(b) = busy.get_mut(&job.key) {
+                    b.waiters.append(&mut waiters);
+                    continue;
+                }
+                busy.insert(job.key, Busy { since: Instant::now(), waiters });
+                drop(busy);
                 known = self.examine(&job);
+                waiters = held(&self.busy).remove(&job.key).map_or_else(Vec::new, |b| b.waiters);
+            } else {
+                drop(busy);
             }
-            if let Some(id) = job.wait {
+            for id in waiters {
                 if self.settle(id, &known) {
                     self.slow_in_a_row.store(0, Relaxed);
                 }
@@ -435,11 +468,25 @@ fn uid_of(pid: i32) -> u32 {
 }
 
 fn program_of(pid: i32) -> String {
-    fs::read_link(format!("/proc/{pid}/exe"))
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .or_else(|| fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "?".into())
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
+    program_name(exe, comm).unwrap_or_else(|| "?".into())
+}
+
+/// The file that runs is harder to fake than the name a process gives itself,
+/// so the name counts only for programs that are many commands in one file.
+fn program_name(exe: Option<String>, comm: Option<String>) -> Option<String> {
+    match exe {
+        Some(e) if matches!(e.as_str(), "coreutils" | "busybox" | "toybox") => comm.or(Some(e)),
+        // NixOS hides the real program behind a small starter: ".kate-wrapped"
+        Some(e) => match e.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")) {
+            Some(n) => Some(n.to_string()),
+            None => Some(e),
+        },
+        None => comm,
+    }
 }
 
 fn mark(fan: &OwnedFd, flags: u32, mask: u64, path: &Path) -> io::Result<()> {
@@ -688,13 +735,25 @@ fn record(hub: &Hub, b: &BadFile, now_held: bool) -> Option<u64> {
     }
 }
 
-/// Is the scanner there, and does it have new signatures?
+/// Loads the address list if it is new. True = answers given before are old.
+fn refresh_urls(g: &Gate, wait: bool) -> bool {
+    let Some(urls) = &g.urls else { return false };
+    urls.refresh(wait).unwrap_or_else(|e| {
+        g.report(Report::Flaw("medium", "SPINE cannot read the URLhaus list", e.to_string(), "gate-urls"));
+        false
+    })
+}
+
+/// Is the scanner there, and is there a new list or are there new signatures?
 fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
     let mut down_since = Some(Instant::now());
     let mut version = None;
     let mut forgot = Instant::now();
     let mut told = false;
     loop {
+        if refresh_urls(g, true) {
+            held(&g.known).retain(|_, k| matches!(k, Known::Bad(_)));
+        }
         let up = g.witnesses.iter().all(|w| w.ready());
         g.scanner_up.store(up, Relaxed);
         if up {
@@ -743,6 +802,7 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
                 tell_systemd("WATCHDOG=1");
             }
             let (folders, mounts) = held(status).clone();
+            let urls = g.urls.as_ref().map(|u| u.list());
             let st = json!({
                 "heartbeat": util::now(),
                 "ready": g.ready(),
@@ -752,6 +812,9 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
                 "blocked": g.blocked.load(Relaxed),
                 "slow": g.slow.load(Relaxed),
                 "max_mb": g.max_bytes >> 20,
+                "urls": urls.as_ref().map_or(0, |l| l.len()),
+                "urls_skipped": urls.as_ref().map_or(0, |l| l.skipped),
+                "urls_from": urls.as_ref().map_or(0, |l| l.from),
             });
             let tmp = g.paths.gate.with_extension("tmp");
             if fs::write(&tmp, st.to_string()).is_ok() {
@@ -793,13 +856,21 @@ fn serve(cfg: Config) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let (tx, rx) = mpsc::channel();
+    let urls = cfg.urls.clone().map(|p| Arc::new(Urls::new(p)));
+    let mut witnesses: Vec<Box<dyn Witness>> = Vec::new();
+    if let Some(u) = &urls {
+        witnesses.push(Box::new(Arc::clone(u))); // the quick one first
+    }
+    witnesses.push(Box::new(ClamAv { socket: cfg.socket.clone() }));
     let gate = Arc::new(Gate {
         // SAFETY: just created, owned by nobody else.
         fan: unsafe { OwnedFd::from_raw_fd(fd) },
         max_bytes: cfg.max_bytes,
         scanner_uid: util::uid_of_user(&cfg.scanner_user),
-        witnesses: vec![Box::new(ClamAv { socket: cfg.socket.clone() })],
+        witnesses,
+        urls,
         known: Mutex::default(),
+        busy: Mutex::default(),
         queue: Mutex::default(),
         bell: Condvar::new(),
         waiting: Mutex::default(),
@@ -816,6 +887,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         reports: Mutex::new(tx),
         paths: paths.clone(),
     });
+    refresh_urls(&gate, false);
     if !paths.mode.exists() {
         mode::write(&paths.mode, Mode::Hold)?;
     }
@@ -900,6 +972,7 @@ mod tests {
         let c = parse_args(&a).unwrap();
         assert_eq!((c.folders.len(), c.max_bytes), (2, 10 << 20));
         assert_eq!(c.mounts.as_deref(), Some(Path::new("/run/media")));
+        assert!(c.urls.is_none());
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&["--folder".to_string()]).is_err());
         assert!(parse_args(&["--nope".to_string(), "x".to_string()]).is_err());
@@ -936,5 +1009,15 @@ mod tests {
         assert_eq!(uid_of(std::process::id() as i32), unsafe { libc::geteuid() });
         assert_eq!(uid_of(-1), u32::MAX);
         assert_ne!(program_of(std::process::id() as i32), "?");
+    }
+
+    #[test]
+    fn names_programs_the_way_people_do() {
+        let name = |e: &str, c: &str| program_name(Some(e.into()), Some(c.into())).unwrap();
+        assert_eq!(name("coreutils", "cat"), "cat");
+        assert_eq!(name(".kate-wrapped", ".kate-wrapped"), "kate");
+        assert_eq!(name("evil", "cat"), "evil", "a process can call itself anything");
+        assert_eq!(program_name(None, Some("x".into())).unwrap(), "x");
+        assert_eq!(program_name(None, None), None);
     }
 }

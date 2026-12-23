@@ -1,6 +1,7 @@
 //! Witnesses: independent opinions about one file. SPINE is the judge, a
-//! scanner is only a witness. 0.3 has one (ClamAV); the next ones only have to
-//! implement `Witness` and join the list in `gate.rs`.
+//! scanner is only a witness. There are two: ClamAV (here) and the list of
+//! malware addresses (`urls.rs`). The next ones only have to implement `Witness`
+//! and join the list in `gate.rs`.
 
 use crate::grade;
 use std::fs::File;

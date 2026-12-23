@@ -1,22 +1,23 @@
 { config, lib, pkgs, ... }:
 let
-  # Bugun Pazar degilse cikis 1: systemd birimi "skipped" sayar (hata degil).
+  # Exit code 1 if today is not Sunday: systemd then calls the unit "skipped",
+  # which is not a failure.
   sundayOnly = pkgs.writeShellScript "sunday-only"
     ''[ "$(${pkgs.coreutils}/bin/date +%u)" = 7 ]'';
 in
 {
-  # PAZAR KURALI (29 Kasim 2026): haftalik/aylik isler Pazar evde calisir.
-  # "weekly" systemd'de Pazartesi 00:00 demek; bilgisayar o saatte kapali
-  # oldugu icin Persistent=true kacirilan isi Pazartesi ILK acilista, yani
-  # okul bilgisayarinda calistiriyordu. Simdi: Pazar ogleden sonra; Pazar
-  # gec acilirsa ayni gun yine calisir (Persistent), ama Pazartesi'ye
-  # sarkan is sundayOnly kosuluyla ATLANIR (birim "skipped", hata degil),
-  # bir sonraki Pazar yapilir.
-  # AMAC: ClamAV gercek-zamanli koruma (sadece risk giris noktalari:
-  # Downloads, Desktop, USB). Oyun/Steam klasorleri izlenmez.
-  # Haftalik tarama home'u tarar (clamd uzerinden, hizli). Lynis haftalik log.
-  # Aylik: Nix store butunluk dogrulamasi. Hepsi Pazar (asagidaki PAZAR KURALI).
-  # fangfrisch: resmi ClamAV imzalarina ek, topluluk imza kaynaklari.
+  # SUNDAY RULE (29 Nov 2026): weekly and monthly jobs run on Sunday, at home.
+  # In systemd "weekly" means Monday 00:00. The computer is off at that hour,
+  # so Persistent=true started the missed job at the FIRST boot on Monday, on
+  # the school computer. Now: Sunday afternoon. If the computer is switched on
+  # later on Sunday the job still runs that day (Persistent), but a job left
+  # over for Monday is SKIPPED by sundayOnly (the unit is "skipped", not failed)
+  # and runs next Sunday.
+  # PURPOSE: ClamAV real-time protection, only where danger comes in: Downloads,
+  # Desktop, USB. Game and Steam folders are not watched. The weekly scan covers
+  # the home folder (through clamd, fast). Lynis writes a weekly log. Monthly:
+  # the integrity of the Nix store. All on Sunday (see SUNDAY RULE).
+  # fangfrisch: community signatures in addition to the official ones.
 
   environment.systemPackages = with pkgs; [ clamav lynis ];
 
@@ -26,8 +27,8 @@ in
     daemon.enable = true;
     clamonacc.enable = true;
     daemon.settings = {
-      # i5-13420H: 12 is parcacigi (4P+HT, 4E). Yarisi: tarama sirasinda
-      # sistem akici kalir. (Eski yorum 16 diyordu, deger 8'di = 2/3.)
+      # i5-13420H: 12 threads (4P+HT, 4E). Half of them: the system stays
+      # smooth during a scan. (An older comment said 16, the value was 8 = 2/3.)
       MaxThreads = 6;
       MaxQueue = 200;
 
@@ -41,54 +42,58 @@ in
         "/home/m-arts/Desktop"
         "/run/media"
       ];
-      # Asenkron anlik tarama: Dolphin'i bloklamaz, zararliyi SPINE'a bildirir.
-      # Engellemeyi SPINE yapar (spine-gate, HOLD). Buradaki engelleme bilerek
-      # KAPALI: dosyayi HER okuma adiminda bastan tarar ve tek siradan gecirir
-      # (23 Aralik 2026 olcumu, 1.5.5: 20 MB temiz dosya 0.005 sn -> 4 sn).
+      # Asynchronous scan: does not hold up Dolphin, tells SPINE about malware.
+      # Blocking is the job of SPINE (spine-gate, HOLD). ClamAV's own blocking
+      # is OFF on purpose: it scans the file from the start at EVERY read and
+      # sends all scans through one queue (measured on 23 Dec 2026 with 1.5.5:
+      # a clean 20 MB file went from 0.005 s to 4 s).
       OnAccessPrevention = false;
       OnAccessExcludeUname = "clamav";
       OnAccessExcludeRootUID = true;
-      OnAccessMaxFileSize = "25M";   # anlik tarama siniri (buyuk arsivler kuyrugu tikamasin)
+      OnAccessMaxFileSize = "25M";   # so that big archives do not block the queue
       ConcurrentDatabaseReload = true;
 
     };
 
-    # fangfrisch: resmi imzalara EK imza kaynaklari indirir (saatlik).
-    # nixpkgs'in kendi ClamAV modulunun parcasi; root yetkisi gerektirmez,
-    # clamav kullanicisi olarak calisir. clamd yeni imzalari SelfCheck ile
-    # (varsayilan 10 dk) kendiliginden yukler, yeniden baslatma gerekmez.
-    # Sanesecurity: varsayilan olarak acik (zararli/phishing/dolandiricilik).
-    # URLhaus burada KAPALI: otomatik indirilmez (asagidaki thorns-urlhaus).
+    # fangfrisch: downloads signature sources in ADDITION to the official ones
+    # (hourly). Part of the ClamAV module of nixpkgs; needs no root, runs as the
+    # clamav user. clamd loads new signatures by itself (SelfCheck, every 10
+    # minutes), no restart needed.
+    # Sanesecurity: on by default (malware, phishing, scam).
+    # URLhaus is OFF here: never downloaded by itself (thorns-urlhaus below).
     fangfrisch.enable = true;
   };
 
-  # URLhaus (abuse.ch): su an AKTIF dagitilan zararlilarin ClamAV imzalari.
-  # Liste buyuk (1 Aralik 2026: 29.4 MB) ve baglanti yavas, bu yuzden saatlik
-  # fangfrisch'e EKLENMEDI: sadece elle indirilir. rebuild.sh guncelleme
-  # adiminda boyutu ve son indirmeyi gosterip sorar; elle de:
+  # URLhaus (abuse.ch): addresses that spread malware RIGHT NOW. ClamAV does not
+  # load this list any more, SPINE searches it (urls.rs): all 288,000 entries
+  # begin with "http", and that alone was 9/10 of ClamAV's scan time (23 Dec
+  # 2026: 2.3 s of 2.5 s for 5 MB). It therefore has its own folder.
+  # The list is big (23 Dec 2026: 66 MB) and the connection slow, so it is only
+  # downloaded by hand: rebuild.sh offers it in the update step, with its size
+  # and age, or:
   #   sudo systemctl start thorns-urlhaus
-  # Anahtar /var/lib/secrets/urlhaus.key (root, 0600; repoda ve Nix store'da
-  # DEGIL): servise LoadCredential ile verilir, sadece calisma anindaki
-  # yapilandirma kopyasina yazilir. Dosya yoksa servis calismaz (atlanir).
-  # Ayri veritabani: saatlik fangfrisch'te urlhaus kapali oldugu icin, ayni
-  # veritabanini kullansaydi "kapali saglayici" diye listeyi silerdi
-  # (fangfrisch cleanup = automatic).
+  # The key is in /var/lib/secrets/urlhaus.key (root, 0600; NOT in the repo or
+  # the Nix store). The service gets it through LoadCredential and writes it
+  # only into a copy of the configuration that lives while it runs. Without the
+  # key file the service does not run (skipped).
+  # Its own database: the hourly fangfrisch has urlhaus turned off and would
+  # delete the list as "provider disabled" (fangfrisch cleanup = automatic).
   systemd.tmpfiles.rules = [ "d /var/lib/secrets 0700 root root -" ];
 
   systemd.services.thorns-urlhaus = let
     template = pkgs.writeText "thorns-urlhaus.conf" ''
       [DEFAULT]
-      db_url = sqlite:////var/lib/clamav/fangfrisch-urlhaus.sqlite
-      local_directory = /var/lib/clamav
+      db_url = sqlite:////var/lib/urlhaus/fangfrisch.sqlite
+      local_directory = /var/lib/urlhaus
       log_level = INFO
 
       [urlhaus]
       enabled = yes
-      max_size = 60MB
+      max_size = 200MB
       interval = 1m
     '';
   in {
-    description = "URLhaus ClamAV list, manual download (abuse.ch)";
+    description = "URLhaus list for SPINE, manual download (abuse.ch)";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     unitConfig.ConditionPathExists = "/var/lib/secrets/urlhaus.key";
@@ -99,7 +104,7 @@ in
       { cat ${template}
         printf 'auth_key = %s\n' "$(head -n1 "$CREDENTIALS_DIRECTORY/urlhaus-auth-key")"
       } > "$conf"
-      if [ ! -f /var/lib/clamav/fangfrisch-urlhaus.sqlite ]; then
+      if [ ! -f /var/lib/urlhaus/fangfrisch.sqlite ]; then
         ${pkgs.fangfrisch}/bin/fangfrisch --conf "$conf" initdb
       fi
       ${pkgs.fangfrisch}/bin/fangfrisch --conf "$conf" refresh
@@ -108,7 +113,7 @@ in
       Type = "oneshot";
       User = "clamav";
       Group = "clamav";
-      StateDirectory = "clamav";
+      StateDirectory = "urlhaus";
       RuntimeDirectory = "thorns-urlhaus";
       RuntimeDirectoryMode = "0700";
       LoadCredential = "urlhaus-auth-key:/var/lib/secrets/urlhaus.key";
@@ -119,13 +124,13 @@ in
     };
   };
 
-  # Acilis: nixpkgs'in modulu clamd'yi imza guncellemesinin (freshclam) BITMESINE
-  # siraliyor; freshclam acilista internetten indirme yapiyor (29 Kasim 2026
-  # olcumu: 22 sn) ve multi-user.target clamd'yi bekledigi icin acilis ~30 sn
-  # uzuyordu. Artik clamd diskteki MEVCUT imzalarla hemen baslar, freshclam
-  # arka planda yine calisir (wants korunuyor); yeni imzalari clamd SelfCheck
-  # ile (10 dk) kendisi yukler. Hic imza yokken (ilk kurulum) clamd baslayamaz:
-  # 30 sn'de bir yeniden dener, freshclam bitince ayaga kalkar.
+  # Boot: the nixpkgs module starts clamd only after the signature update
+  # (freshclam) has FINISHED. freshclam downloads from the internet (29 Nov
+  # 2026: 22 s), and multi-user.target waits for clamd, so booting took ~30 s
+  # longer. Now clamd starts at once with the signatures ON DISK; freshclam
+  # still runs in the background (wants is kept) and clamd loads what is new by
+  # itself (SelfCheck, 10 minutes). Without any signatures (first install) clamd
+  # cannot start: it tries again every 30 s and comes up once freshclam is done.
   systemd.services.clamav-daemon = {
     after = lib.mkForce [ ];
     serviceConfig = {
@@ -134,11 +139,11 @@ in
     };
   };
 
-  # freshclam basarisiz olursa yeniden dene. Acilista DNS / WARP daha hazir
-  # degilken basliyor, 10 sn'de pes ediyordu; gunluk zamanlayici gece 00:00'da
-  # ve kacirilani telafi etmiyor, yani o gun hic guncelleme olmuyordu
-  # (21-22 Aralik 2026: 5 acilis). 2 dk arayla, bir saatte en fazla 5 deneme;
-  # hepsi basarisizsa birim "failed" kalir.
+  # Try freshclam again when it fails. At boot it starts before DNS / WARP are
+  # ready and gave up after 10 s; the daily timer runs at 00:00 and does not
+  # make up for a missed run, so that day had no update at all (21-22 Dec 2026:
+  # 5 boots). Every 2 minutes, at most 5 tries an hour; if all of them fail the
+  # unit stays "failed".
   systemd.services.clamav-freshclam = {
     startLimitIntervalSec = 3600;
     startLimitBurst = 5;
@@ -148,19 +153,19 @@ in
     };
   };
 
-  # Yanlis alarm listesi (.ign2): buradaki imza ADLARI tum taramalarda yok sayilir.
-  # Sadece dogrulanmis yanlis alarmlar eklenir; her satira neden + tarih yazilir.
-  #   Porcupine.Malware.58887 (Sanesecurity, UNOFFICIAL): Valve'in Proton
-  #     Experimental'indaki wine-mono .NET araclarini (sgen.exe, wsdl.exe) ve
-  #     GOG'un Quake II Enhanced exe'sini isaretliyor. 2026-11-09.
-  # clamd yeni listeyi SelfCheck ile (10 dk) kendiliginden yukler.
+  # False alarms (.ign2): the signature NAMES in this list are ignored by every
+  # scan. Only confirmed false alarms, each with a reason and a date.
+  #   Porcupine.Malware.58887 (Sanesecurity, UNOFFICIAL): flags the wine-mono
+  #     .NET tools (sgen.exe, wsdl.exe) in Valve's Proton Experimental and the
+  #     Quake II Enhanced exe from GOG. 2026-11-09.
+  # clamd loads a changed list by itself (SelfCheck, 10 minutes).
   systemd.tmpfiles.settings."10-clamav-ignore"."/var/lib/clamav/thorns.ign2"."L+".argument =
     toString (pkgs.writeText "thorns.ign2" ''
       Porcupine.Malware.58887
     '');
 
   systemd.services.clamav-weekly-scan = {
-    description = "Haftalik ClamAV home taramasi (sadece log)";
+    description = "Weekly ClamAV scan of the home folder (log only)";
     after = [ "clamav-daemon.service" ];
     requires = [ "clamav-daemon.service" ];
     script = ''
@@ -184,7 +189,7 @@ in
   };
 
   systemd.services.lynis-audit = {
-    description = "Haftalik Lynis guvenlik denetimi (sadece log)";
+    description = "Weekly Lynis security audit (log only)";
     script = "${pkgs.lynis}/bin/lynis audit system --quiet || true";
     serviceConfig = {
       Type = "oneshot";
@@ -199,21 +204,21 @@ in
   };
 
   systemd.services.nix-store-verify = {
-    description = "Aylik Nix store butunluk dogrulamasi (ayin ilk Pazari, sadece log)";
+    description = "Monthly integrity check of the Nix store (first Sunday, log only)";
     script = "${config.nix.package}/bin/nix-store --verify --check-contents || true";
     serviceConfig = {
       Type = "oneshot";
       ExecCondition = sundayOnly;
       Nice = 19;
       IOSchedulingClass = "idle";
-      # Butun /nix/store'u okur: onbellek GB'larca sisebilir. Tavanin
-      # ustundeki onbellek once bosaltilir (gercek kullanim kucuk).
+      # Reads all of /nix/store: the file cache can grow by gigabytes. Above
+      # this limit the cache is emptied first (real memory use is small).
       MemoryHigh = "1G";
     };
   };
   systemd.timers.nix-store-verify = {
     wantedBy = [ "timers.target" ];
-    # Ayin ilk Pazari (1-7 arasindaki Pazar)
+    # First Sunday of the month (a Sunday between the 1st and the 7th)
     timerConfig = { OnCalendar = "Sun *-*-01..07 15:30"; Persistent = true; };
   };
 }

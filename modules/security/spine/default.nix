@@ -30,6 +30,16 @@ in
         opening of large files slower.
       '';
     };
+
+    urlList = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/urlhaus/urlhaus_clamav.ndb";
+      description = ''
+        List of addresses that spread malware (URLhaus, in ClamAV's format). A
+        file that contains one of them counts as malware. The list may be
+        missing, and a new one is loaded without a restart.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -54,9 +64,9 @@ in
         Restart = "on-failure";
         RestartSec = 10;
         Nice = 10;
-        # 29 Kasim 2026: 0 GB gercek kullanim, 2.3 GB dosya onbellegi (okudugu
-        # loglar). Zararsiz ama sistem izleyicilerde "2.3 GB" diye gorunuyor;
-        # tavanin ustundeki onbellek once bosaltilir.
+        # 29 Nov 2026: 0 GB of real use, 2.3 GB of file cache (the logs it
+        # reads). Harmless, but system monitors show "2.3 GB"; above this limit
+        # the cache is emptied first.
         MemoryHigh = "512M";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
@@ -88,6 +98,7 @@ in
           "--clamd" clam.settings.LocalSocket
           "--mounts" cfg.mounts
           "--max-mb" cfg.maxFileSizeMB
+          "--urls" cfg.urlList
         ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders);
         Restart = "always";
         RestartSec = 2;

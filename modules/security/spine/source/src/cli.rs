@@ -152,6 +152,27 @@ fn waiting(t: &ThreatView, state: &str) -> bool {
     t.id > 0 && matches!(state, "OPEN" | "SEEN") && grade::rank(t.sev) >= grade::rank("medium")
 }
 
+/// Events from before 0.3 have no number and need no decision: those that say
+/// the same become one line, with the newest time. Numbered ones all stay.
+fn together<'a>(all: &'a [(ThreatView, &'a str)]) -> Vec<(&'a ThreatView, &'a str, usize)> {
+    let mut list: Vec<(&ThreatView, &str, usize)> = Vec::new();
+    for (t, s) in all {
+        let same = list.iter_mut().find(|(o, os, _)| {
+            t.id == 0 && o.id == 0 && (&o.title, &o.path, o.sev, *os) == (&t.title, &t.path, t.sev, *s)
+        });
+        match same {
+            Some(o) => {
+                o.2 += 1;
+                if t.ts > o.0.ts {
+                    o.0 = t;
+                }
+            }
+            None => list.push((t, s, 1)),
+        }
+    }
+    list
+}
+
 pub fn report() -> i32 {
     let paths = Paths::system();
     let c = Paint::new();
@@ -196,10 +217,10 @@ pub fn report() -> i32 {
         if open > 0 { c.with("1;31", &open.to_string()) } else { "0".into() }
     );
     // What needs a decision first, then the newest.
-    let mut list: Vec<&(ThreatView, &str)> = all.iter().collect();
-    list.sort_by_key(|(t, s)| (!waiting(t, s), std::cmp::Reverse(t.ts)));
-    for (t, s) in list.iter().take(8) {
-        println!("  {}", threat_line(&c, t, s));
+    let mut list = together(&all);
+    list.sort_by_key(|(t, s, _)| (!waiting(t, s), std::cmp::Reverse(t.ts)));
+    for (t, s, n) in list.iter().take(8) {
+        println!("  {}{}", threat_line(&c, t, s), if *n > 1 { format!("  x{n}") } else { String::new() });
     }
     if list.len() > 8 {
         println!("  ... {} more: SPINE THREATS", list.len() - 8);
@@ -213,8 +234,8 @@ pub fn report() -> i32 {
             println!("  {}  {} {}", local_time(u64_of(e, "ts")), c.grade(str_of(e, "sev"), 9), printable(str_of(e, "title")));
         }
     }
-    match list.iter().find(|(t, s)| waiting(t, s)) {
-        Some((t, _)) => println!("\nNEXT   SPINE SHOW {}", t.id),
+    match list.iter().find(|(t, s, _)| waiting(t, s)) {
+        Some((t, ..)) => println!("\nNEXT   SPINE SHOW {}", t.id),
         None => println!("\nBOOKS  SPINE THREATS | ACTIONS | FLAWS | LOG"),
     }
     0
@@ -481,6 +502,16 @@ pub fn status() -> i32 {
         u64_of(&g, "slow"),
         u64_of(&g, "max_mb")
     );
+    println!(
+        "URL list   : {}",
+        match (u64_of(&g, "urls"), u64_of(&g, "urls_from")) {
+            (0, _) => "none (download: sudo systemctl start thorns-urlhaus)".to_string(),
+            (n, from) => format!("{n} malware addresses, {} old", span(now().saturating_sub(from))),
+        }
+    );
+    if let n @ 1.. = u64_of(&g, "urls_skipped") {
+        println!("             {n} lines of the list were not understood");
+    }
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });
     if let Some(k) = st.get("kernel").filter(|k| k.is_object()) {
@@ -583,6 +614,19 @@ mod tests {
         assert_eq!(state_now(&view("/no/such/file", "held"), Mode::Hold, &gate(true, &dir)), "GONE");
         assert_eq!(state_now(&view(&file, "allowed"), Mode::Hold, &gate(true, &dir)), "ALLOWED");
         assert_eq!(state_now(&view("", ""), Mode::Hold, &gate(true, &dir)), "SEEN");
+    }
+
+    #[test]
+    fn old_repeats_become_one_line() {
+        let old = |ts: u64, title: &str| json!({"ts":ts,"sev":"crit","src":"lkrg","title":title,"detail":"x"});
+        let new = |id: u64| json!({"id":id,"ts":9,"sev":"high","src":"clamav","book":"threats","title":"A","path":"/x"});
+        let all: Vec<_> = threats(&[old(1, "A"), old(5, "B"), old(3, "A"), new(1), new(2)])
+            .into_iter()
+            .map(|t| (t, "SEEN"))
+            .collect();
+        let got: Vec<_> = together(&all).iter().map(|(t, _, n)| (t.id, t.title.clone(), t.ts, *n)).collect();
+        assert_eq!(got.len(), all.len() - 1, "{got:?}");
+        assert!(got.contains(&(0, "A".into(), 3, 2)), "{got:?}");
     }
 
     #[test]

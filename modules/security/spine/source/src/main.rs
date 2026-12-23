@@ -28,6 +28,7 @@ mod mode;
 mod notify;
 mod paths;
 mod state;
+mod urls;
 mod util;
 mod witness;
 

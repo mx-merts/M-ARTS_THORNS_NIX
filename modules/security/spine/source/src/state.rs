@@ -1,4 +1,4 @@
-//! state.json: a heartbeat plus a few counters, read by `SPINE and SPINE STATUS`.
+//! state.json: a heartbeat plus a few counters, read by `SPINE` and `SPINE STATUS`.
 
 use crate::event::Hub;
 use crate::kernel::KernelInfo;

@@ -1,64 +1,73 @@
-# SPINE-0.3.0 — Security Spine
+# SPINE-0.3.1 — Security Spine
 
-> THORNS'un omurgası: güvenlikle ilgili her şeyi görür, derecelendirir, yazar ve haber verir. `HOLD` modunda virüslü dosyanın açılmasını da engeller. SKIN ağı, NERV donanımı izler.
+> The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened. SKIN watches the network, NERV the hardware.
 
-## Kullanım
+## Usage
 
 ```bash
-SPINE                  # rapor
-SPINE THREATS          # tehditler        (hepsinde: -n 50)
-SPINE ACTIONS          # yapılan müdahaleler
-SPINE FLAWS            # sistemin sorunları
-SPINE LOG              # hepsi, süzülmemiş
-SPINE SHOW 12          # tek kayıt
-SPINE STATUS           # parçalar çalışıyor mu?
-sudo SPINE WATCH       # her şeyi haber ver, hiçbir şeyi durdurma
-sudo SPINE HOLD        # virüslü dosya açılmasın (her açılışta bu)
-sudo SPINE ALLOW 12    # yanlış alarm; geri: DENY 12
-sudo SPINE CLEAR 12    # ilgilendim; hepsi: CLEAR ALL
+SPINE                  # report
+SPINE THREATS          # threats        (all books: -n 50)
+SPINE ACTIONS          # what was done about them
+SPINE FLAWS            # problems of the system itself
+SPINE LOG              # all of it, unfiltered
+SPINE SHOW 12          # one entry
+SPINE STATUS           # is every part running?
+sudo SPINE WATCH       # report everything, stop nothing
+sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
+sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
+sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
 ```
 
-Büyük/küçük harf fark etmez. Okumak `sudo` istemez, değiştirmek ister.
+Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
 
-## Dereceler
+## Grades
 
-| Derece | Örnek | Bildirim |
+| Grade | Example | Notification |
 | --- | --- | --- |
-| INFO | Mod değişti, uykudaki bilinen LKRG yanlış alarmı | Yok |
-| LOW | İstenmeyen program, test dosyası | Kendiliğinden kaybolur |
-| MEDIUM | Başlangıç kaydı değişti, oltalama, kripto madencisi, düzgün olmayan kapanma | Sen kapatana kadar kalır |
-| HIGH | Truva atı, şifre çalan, fidye yazılımı, **türü anlaşılamayan her virüs** | Kalır, belirgin |
-| CRITICAL | Çekirdeğe saldırı, Nix deposu dışından sürücü | Kalır, en üstte |
+| INFO | Mode changed, the known LKRG false alarm during sleep | None |
+| LOW | Unwanted program, test file | Disappears by itself |
+| MEDIUM | Autostart entry changed, phishing, crypto miner, address of a malware site, unclean shutdown | Stays until you close it |
+| HIGH | Trojan, password stealer, ransomware, **any virus of unknown type** | Stays, prominent |
+| CRITICAL | Attack on the kernel, driver from outside the Nix store | Stays, on top |
 
-Virüsün türü imzanın adından okunur (`grade.rs`); ad bir ipucudur, yanılabilir. Diğer araçların eski adları (`notice`, `warn`, `crit`) kabul edilir.
+The type of a virus is read from the name of its signature (`grade.rs`). A name is only a hint and can be wrong. The old names used by other tools (`notice`, `warn`, `crit`) are accepted.
 
-Raporda durum: `HELD` şu an açılamaz · `OPEN` engele güvenme · `SEEN` dosya değil, bir olay · `GONE` dosya yerinde yok · `ALLOWED` / `CLEARED` senin kararın. `HELD` yalnızca engel **şu an gerçekten çalışıyorsa** yazar.
+States in the report: `HELD` cannot be opened right now · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
 
-## Kapı (`spine-gate`)
+## The gate (`spine-gate`)
 
-Bir program korunan yerde dosya açınca çekirdek SPINE'a sorar (fanotify). SPINE dosyayı tanıklara gösterir, virüs diyen varsa açtırmaz. Cevap dosya değişene kadar hatırlanır, yani her dosya **bir kez** taranır. Yeni gelen dosyalar kimse açmadan arkada taranır.
+When a program opens a file in a guarded place, the kernel asks SPINE first (fanotify). SPINE shows the file to its witnesses; if one of them calls it malware, it is not opened. The answer is remembered until the file changes, so every file is examined **once**. New files are examined in the background before anybody opens them, and whoever opens a file during its scan waits for that same scan.
 
-- **Korunan yerler:** ClamAV'ın `OnAccessIncludePath` listesi (İndirilenler, Masaüstü; alt klasörlerle) ve `/run/media` altına bağlanan her sürücü. Virüslü bulunan dosya korunan yerin dışına taşınsa da kapı yeniden başlayana kadar açılamaz.
-- **Neden ClamAV'ın kendi engellemesi değil?** Her okuma adımında dosyayı baştan tarıyor: 20 MB temiz dosya 0.005 sn'den 4 sn'ye çıktı. Aynı deneyde SPINE: ilk açılış 0.4 sn, sonrakiler 0.004 sn (23 Aralık 2026, küçük imza listesiyle).
-- **Bilgisayarı kilitlemez.** Tarayıcı kapalıysa dosya hemen açılır. Tarama 8 sn'yi aşarsa açılır; üç kez üst üste olursa bir dakika kimse beklemez. Kapı donarsa systemd 20 sn'de öldürür, çekirdek bekleyenleri bırakır.
+- **Guarded places:** ClamAV's `OnAccessIncludePath` (Downloads and Desktop, with everything below them) and every drive mounted below `/run/media`. A file found to be malware stays blocked when it is moved somewhere else, until the gate restarts.
+- **Why not ClamAV's own blocking?** It scans the file from the start at every read: a clean 20 MB file went from 0.005 s to 4 s (23 Dec 2026).
+- **It does not freeze the computer.** If the scanner is off, files open at once. A scan that takes longer than 8 s stops holding the program; after three such files in a row nobody waits for a minute. If the gate hangs, systemd kills it after 20 s and the kernel lets everybody continue.
 
-**Durduramadıkları:** 25 MB üstü dosyalar (`programs.spine.maxFileSizeMB`), başka klasörler, tarayıcının tanımadığı virüs. Root dosyayı okuyabilir (tarayıcılar root), çalıştıramaz.
+**What it cannot stop:** files above 25 MB (`programs.spine.maxFileSizeMB`), other folders, malware no witness knows. Root can read a blocked file (the scanners run as root) but not run it.
 
-**Tanıklar** (`witness.rs`): karar SPINE'ındır, tarayıcı yalnızca tanıktır. Şimdilik bir tane var (ClamAV). İki tanık aynı dosyaya virüs derse derece bir basamak yükselir.
+## Witnesses
 
-## Kayıt
+SPINE decides, scanners are only witnesses (`witness.rs`). If two of them call the same file malware, the grade goes up one step.
 
-Tek dosya: `/var/lib/spine/events.jsonl`; defterler onun görünümleridir. Her satır yazıldığı anda diske indirilir. Güç kesilince başına sıfır baytlar yapışan satırlar da okunur (0.2 bunları sessizce atlıyordu). 10000 satırı aşınca eskiler silinir, defterlere ait olanlar kalır. İzin verilen dosyalar içeriğiyle (SHA-256) `/var/lib/spine/allowed`'da tutulur: bir baytı değişse izin düşer.
+| Witness | Knows | Note |
+| --- | --- | --- |
+| ClamAV | Viruses, by signature | Looks into archives |
+| URLhaus (`urls.rs`) | Addresses that spread malware, inside any file: a script that would download a virus | Does not look into archives (their files are checked once unpacked); the weekly scan of the home folder does not use it |
 
-## Dosyalar
+ClamAV used to search the URLhaus list as well. All of its 288,000 entries begin with `http`, and that alone was nine tenths of the scan time; SPINE needs about 0.02 s for 20 MB. The published entries also end with a line break, so ClamAV only noticed an address at the very end of a line and missed `curl http://... | sh` and every link in a web page. SPINE finds it anywhere. The list is only downloaded by hand: `rebuild.sh` asks in its update step, or `sudo systemctl start thorns-urlhaus`. SPINE loads a new list within half a minute. `SPINE STATUS` shows its size and age.
 
-| Dosya | Ne |
+## The log
+
+One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line is on the disk the moment it is written. Lines that start with zero bytes after a power cut are still read. Above 10000 lines the oldest are removed, but not those that belong to a book. Allowed files are remembered by content (SHA-256) in `/var/lib/spine/allowed`: change one byte and the permission is gone.
+
+## Files
+
+| File | What |
 | --- | --- |
-| `default.nix` | Servisler (`spined`, `spine-gate`, `spine-notify`) ve seçenekler |
-| `source/src/gate.rs` | Kapı |
-| `source/src/witness.rs`, `grade.rs` | Tanıklar ve hüküm, dereceler |
-| `source/src/event.rs` | Kayıt ve defterler |
-| `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Olay kaynakları |
-| `source/src/cli.rs`, `notify.rs` | Rapor ve komutlar, bildirimler |
+| `default.nix` | Services (`spined`, `spine-gate`, `spine-notify`) and options |
+| `source/src/gate.rs` | The gate |
+| `source/src/witness.rs`, `urls.rs`, `grade.rs` | Witnesses and verdict, address list, grades |
+| `source/src/event.rs` | Log and books |
+| `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
+| `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Testler: `cd source && cargo test` (50 test).
+Tests: `cd source && cargo test` (56 tests).

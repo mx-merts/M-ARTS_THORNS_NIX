@@ -437,21 +437,22 @@ nixpkgs_only_update() {
   return 1
 }
 
-# URLhaus (abuse.ch): ClamAV list of malware being spread right now. Big
-# (1 Dec 2026: 29.4 MB, the whole list every time) and the connection is
-# slow, so it is never downloaded on a timer: only here, when asked, after
+# URLhaus (abuse.ch): addresses that spread malware right now, searched by
+# SPINE. Big (23 Dec 2026: 66 MB, the whole list every time) and the connection
+# is slow, so it is never downloaded on a timer: only here, when asked, after
 # showing the sizes. Unit: thorns-urlhaus (scanning.nix).
-#   CURRENTLY = all ClamAV databases on disk now
+#   CURRENTLY = all virus lists on disk now (ClamAV + URLhaus)
 #   NEW       = this download (asked from the server; else the last size)
 #   WILL BE   = after it: the old list is REPLACED, not added
 # The size request carries the key in its URL: curl reads that URL from
 # stdin (--config -), so it never appears in the process list.
 # fangfrisch exits 0 even when a download fails, so success = the file's
 # modification time changed.
-URLHAUS_FILE=/var/lib/clamav/urlhaus_clamav.ndb
+URLHAUS_FILE=/var/lib/urlhaus/urlhaus_clamav.ndb
 URLHAUS_KEY=/var/lib/secrets/urlhaus.key
 mb() { echo $(( ($1 + 500000) / 1000000 )); }
 fsize() { stat -c %s "$1" 2>/dev/null || echo 0; }
+lists_size() { du -scb /var/lib/clamav /var/lib/urlhaus 2>/dev/null | tail -n1 | cut -f1; }
 urlhaus_remote_size() {
   command -v curl >/dev/null 2>&1 || return 1
   printf 'url = "https://urlhaus-api.abuse.ch/v2/files/exports/%s/urlhaus_clamav.ndb"\n' \
@@ -462,12 +463,13 @@ urlhaus_remote_size() {
 urlhaus_step() {
   local before after old new total age note nnote
   [ -f "$URLHAUS_KEY" ] || return 0
-  if ! systemctl cat thorns-urlhaus >/dev/null 2>&1; then
-    return 0  # unit arrives with this rebuild; asked from the next one on
+  # Before 0.3.1 the unit wrote into ClamAV's folder, which made every scan slow.
+  if ! systemctl cat thorns-urlhaus 2>/dev/null | grep '^StateDirectory=urlhaus$' >/dev/null; then
+    return 0  # the new unit arrives with this rebuild; asked from the next one on
   fi
   old=$(fsize "$URLHAUS_FILE")
   before=$(stat -c %Y "$URLHAUS_FILE" 2>/dev/null || echo 0)
-  total=$(du -sb /var/lib/clamav 2>/dev/null | cut -f1)
+  total=$(lists_size)
   note="never downloaded"
   if [ "$before" != 0 ]; then
     age=$(( ($(date +%s) - before) / 86400 ))
@@ -481,7 +483,7 @@ urlhaus_step() {
   fi
   echo ""
   echo "=============== URLHAUS (ABUSE.CH) UPDATE ==============="
-  printf "CURRENTLY : %4s MB   (ClamAV databases; %s)\n" "$(mb "$total")" "$note"
+  printf "CURRENTLY : %4s MB   (all virus lists; %s)\n" "$(mb "$total")" "$note"
   printf "NEW       : %4s MB   (%s)\n" "$(mb "$new")" "$nnote"
   printf "WILL BE   : %4s MB   (the old list is replaced, not added)\n" "$(mb $(( total - old + new )))"
   if ! ask "Update URLhaus?"; then
@@ -491,8 +493,8 @@ urlhaus_step() {
   systemctl start thorns-urlhaus || true
   after=$(stat -c %Y "$URLHAUS_FILE" 2>/dev/null || echo 0)
   if [ "$after" != "$before" ] && [ "$after" != 0 ]; then
-    total=$(du -sb /var/lib/clamav 2>/dev/null | cut -f1)
-    echo ">>> URLhaus updated: $(mb "$(fsize "$URLHAUS_FILE")") MB downloaded, ClamAV databases now $(mb "$total") MB."
+    total=$(lists_size)
+    echo ">>> URLhaus updated: $(mb "$(fsize "$URLHAUS_FILE")") MB downloaded, all virus lists now $(mb "$total") MB."
     UPDATE_RESULT="${UPDATE_RESULT}, urlhaus: $(mb "$(fsize "$URLHAUS_FILE")") MB"
   else
     echo ">>> URLhaus NOT updated. Log: sudo journalctl -u thorns-urlhaus"
@@ -508,7 +510,7 @@ echo "=============== 2/6 UPDATE (optional) ==============="
 echo "y     : update ALL flake inputs (nixpkgs, nix-flatpak, serpantinum,"
 echo "        excalibur-wmi...) + Flatpak apps, then build with the new versions."
 echo "        Third-party inputs (all but nixpkgs) are listed and need a 2nd y."
-echo "        URLhaus list (ClamAV, ~30 MB) is offered separately, with sizes."
+echo "        URLhaus list (SPINE, ~66 MB) is offered separately, with sizes."
 echo "Enter : skip, build with the current versions (nothing is downloaded)."
 if ask "Update packages before building?"; then
   # Optional: downloads over WARP are slow (new connections stall for seconds;
