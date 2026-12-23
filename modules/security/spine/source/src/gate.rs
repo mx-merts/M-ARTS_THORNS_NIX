@@ -1,0 +1,940 @@
+//! `spine gate`: stands at the door of the risky folders (Downloads, Desktop,
+//! USB). When a program opens a file there, the kernel waits for this service's
+//! answer (fanotify permission events).
+//!
+//!   HOLD   a file a witness calls malware is not opened ("Operation not
+//!          permitted"); everything else opens as usual
+//!   WATCH  everything opens at once; files are looked at in the background
+//!
+//! ClamAV has a blocking mode of its own (OnAccessPrevention). Measured on
+//! 23 Dec 2026 with ClamAV 1.5.5: reading a clean 20 MB file went from 0.005 s
+//! to 4 s, because every single read() scans the whole file again and all scans
+//! share one lock. Here a file is examined once, when it is opened, and the
+//! answer is remembered until the file changes.
+//!
+//! The gate must never freeze the computer. In every doubt the file OPENS:
+//!   - scanner starting, stopped or broken: answer at once, look later
+//!   - scan slower than DEADLINE: open, finish the scan in the background
+//!   - three slow scans in a row: stop waiting for a minute
+//!   - this process hangs: systemd's watchdog kills it, and the kernel lets
+//!     every waiting program continue as soon as the gate is gone
+//!
+//! Not stopped: root opening a file (the scanners run as root), except when
+//! root would EXECUTE it; files above the size limit; a file somewhere else.
+
+use crate::allow;
+use crate::event::{Hub, Recorded, Threat};
+use crate::mode::{self, Mode};
+use crate::paths::Paths;
+use crate::util;
+use crate::witness::{judge, ClamAv, Verdict, Witness};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::mem;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The longest a program waits for one file.
+const DEADLINE: Duration = Duration::from_secs(8);
+/// After three missed deadlines in a row nobody waits for this long.
+const REST: Duration = Duration::from_secs(60);
+/// Clean answers are forgotten after this, even if the signatures look the same.
+const FORGET: Duration = Duration::from_secs(6 * 3600);
+const WORKERS: usize = 4;
+const CACHE_MAX: usize = 200_000;
+const BACKLOG_MAX: usize = 20_000;
+
+const PERM: u64 = libc::FAN_OPEN_PERM | libc::FAN_OPEN_EXEC_PERM;
+const MASK: u64 = PERM | libc::FAN_CLOSE_WRITE;
+
+pub struct Config {
+    pub socket: PathBuf,
+    pub folders: Vec<PathBuf>,
+    /// Every file system mounted below this folder is covered (USB drives).
+    pub mounts: Option<PathBuf>,
+    pub max_bytes: u64,
+    pub scanner_user: String,
+}
+
+pub fn parse_args(args: &[String]) -> Result<Config, String> {
+    let mut c = Config {
+        socket: "/run/clamav/clamd.ctl".into(),
+        folders: Vec::new(),
+        mounts: None,
+        max_bytes: 25 << 20,
+        scanner_user: "clamav".into(),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--clamd" => c.socket = v.into(),
+            "--folder" => c.folders.push(v.into()),
+            "--mounts" => c.mounts = Some(v.into()),
+            "--max-mb" => {
+                let mb: u64 = v.parse().map_err(|_| format!("--max-mb: not a number: {v}"))?;
+                c.max_bytes = mb << 20;
+            }
+            "--scanner-user" => c.scanner_user = v.clone(),
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    if c.folders.is_empty() && c.mounts.is_none() {
+        return Err("nothing to guard: give --folder or --mounts".into());
+    }
+    Ok(c)
+}
+
+/// The same content at the same place; any write changes the times.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Key {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Key {
+    fn of(m: &fs::Metadata) -> Key {
+        Key {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+struct BadFile {
+    sha256: Option<String>,
+    path: String,
+    says: Vec<(String, String)>,
+    grade: &'static str,
+    kind: String,
+}
+
+#[derive(Clone)]
+enum Known {
+    Clean,
+    Bad(Arc<BadFile>),
+}
+
+struct Job {
+    /// The waiting program, or None for a look in the background.
+    wait: Option<u64>,
+    file: File,
+    key: Key,
+    pid: i32,
+}
+
+/// Programs that wait first, background files after them.
+#[derive(Default)]
+struct Queue {
+    urgent: VecDeque<Job>,
+    later: VecDeque<Job>,
+}
+
+struct Waiting {
+    /// Kept open until the answer: the kernel finds the question by this number.
+    fd: OwnedFd,
+    until: Instant,
+    exec: bool,
+    uid: u32,
+    pid: i32,
+}
+
+enum Report {
+    Threat(Arc<BadFile>, bool),
+    Blocked { bad: Arc<BadFile>, program: String },
+    Flaw(&'static str, &'static str, String, &'static str),
+}
+
+struct Gate {
+    fan: OwnedFd,
+    paths: Paths,
+    max_bytes: u64,
+    scanner_uid: Option<u32>,
+    witnesses: Vec<Box<dyn Witness>>,
+    known: Mutex<HashMap<Key, Known>>,
+    queue: Mutex<Queue>,
+    bell: Condvar,
+    waiting: Mutex<HashMap<u64, Waiting>>,
+    allowed: Mutex<(Option<(i64, i64)>, BTreeSet<String>)>,
+    next: AtomicU64,
+    hold: AtomicBool,
+    scanner_up: AtomicBool,
+    slow_in_a_row: AtomicU64,
+    rest_until: Mutex<Option<Instant>>,
+    loops: AtomicU64,
+    scanned: AtomicU64,
+    blocked: AtomicU64,
+    slow: AtomicU64,
+    reports: Mutex<mpsc::Sender<Report>>,
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Gate {
+    fn ready(&self) -> bool {
+        self.scanner_up.load(Relaxed) && held(&self.rest_until).map_or(true, |t| Instant::now() >= t)
+    }
+
+    fn report(&self, r: Report) {
+        let _ = held(&self.reports).send(r);
+    }
+
+    /// Answers the kernel. Closing the file afterwards is the caller's job.
+    fn answer(&self, fd: RawFd, allow: bool) {
+        let r = libc::fanotify_response { fd, response: if allow { libc::FAN_ALLOW } else { libc::FAN_DENY } };
+        // SAFETY: writes one plain C struct to a descriptor we own.
+        let n = unsafe { libc::write(self.fan.as_raw_fd(), (&raw const r).cast(), mem::size_of_val(&r)) };
+        if n < 0 {
+            eprintln!("spine gate: cannot answer the kernel: {}", io::Error::last_os_error());
+        }
+    }
+
+    fn is_allowed(&self, bad: &BadFile) -> bool {
+        let Some(sum) = &bad.sha256 else { return false };
+        let stamp = fs::metadata(&self.paths.allowed).ok().map(|m| (m.ctime(), m.ctime_nsec()));
+        let mut a = held(&self.allowed);
+        if a.0 != stamp {
+            *a = (stamp, allow::read(&self.paths.allowed));
+        }
+        a.1.contains(sum)
+    }
+
+    /// Would HOLD refuse this program? Root may read (scanners, CSCAN, cleanup)
+    /// but nobody may run it.
+    fn refuses(&self, bad: &BadFile, uid: u32, exec: bool) -> bool {
+        if !self.hold.load(Relaxed) || self.is_allowed(bad) {
+            return false;
+        }
+        exec || !(uid == 0 || Some(uid) == self.scanner_uid)
+    }
+
+    fn enqueue(&self, job: Job) {
+        let mut q = held(&self.queue);
+        if job.wait.is_some() {
+            q.urgent.push_back(job);
+        } else if q.later.len() < BACKLOG_MAX {
+            q.later.push_back(job);
+        }
+        drop(q);
+        self.bell.notify_one();
+    }
+
+    /// One kernel event. Runs in the main loop, so it must not wait for
+    /// anything: no scanning, no log writing, no opening of guarded files.
+    fn event(&self, m: &libc::fanotify_event_metadata) {
+        if m.fd < 0 {
+            return;
+        }
+        // SAFETY: the kernel gave us this new descriptor with the event.
+        let file = unsafe { File::from_raw_fd(m.fd) };
+        let asks = m.mask & PERM != 0;
+        let exec = m.mask & libc::FAN_OPEN_EXEC_PERM != 0;
+        let ours = m.pid == std::process::id() as i32;
+        let meta = file.metadata().ok().filter(|x| x.is_file() && x.size() > 0 && x.size() <= self.max_bytes);
+        let (Some(meta), false) = (meta, ours) else {
+            if asks {
+                self.answer(m.fd, true);
+            }
+            return;
+        };
+        let key = Key::of(&meta);
+        let known = held(&self.known).get(&key).cloned();
+        match known {
+            Some(Known::Clean) => {
+                if asks {
+                    self.answer(m.fd, true);
+                }
+            }
+            Some(Known::Bad(bad)) => {
+                if asks {
+                    let refuse = self.refuses(&bad, uid_of(m.pid), exec);
+                    let program = if refuse { program_of(m.pid) } else { String::new() };
+                    self.answer(m.fd, !refuse);
+                    if refuse {
+                        self.blocked.fetch_add(1, Relaxed);
+                        self.report(Report::Blocked { bad, program });
+                    }
+                }
+            }
+            None => {
+                let uid = if asks { uid_of(m.pid) } else { 0 };
+                let exempt = !exec && asks && (uid == 0 || Some(uid) == self.scanner_uid);
+                if exempt {
+                    self.answer(m.fd, true);
+                    return;
+                }
+                let wait = asks && self.hold.load(Relaxed) && self.ready();
+                if asks && !wait {
+                    self.answer(m.fd, true);
+                }
+                let Ok(copy) = file.try_clone() else {
+                    if wait {
+                        self.answer(m.fd, true);
+                    }
+                    return;
+                };
+                let id = wait.then(|| {
+                    let id = self.next.fetch_add(1, Relaxed);
+                    let w = Waiting { fd: file.into(), until: Instant::now() + DEADLINE, exec, uid, pid: m.pid };
+                    held(&self.waiting).insert(id, w);
+                    id
+                });
+                self.enqueue(Job { wait: id, file: copy, key, pid: m.pid });
+            }
+        }
+    }
+
+    /// Answers a waiting program, unless the deadline already did.
+    fn settle(&self, id: u64, known: &Option<Known>) -> bool {
+        let Some(w) = held(&self.waiting).remove(&id) else { return false };
+        let refuse = matches!(known, Some(Known::Bad(b)) if self.refuses(b, w.uid, w.exec));
+        let program = if refuse { program_of(w.pid) } else { String::new() };
+        self.answer(w.fd.as_raw_fd(), !refuse);
+        if let (true, Some(Known::Bad(bad))) = (refuse, known) {
+            self.blocked.fetch_add(1, Relaxed);
+            self.report(Report::Blocked { bad: Arc::clone(bad), program });
+        }
+        true
+    }
+
+    fn overdue(&self) {
+        let now = Instant::now();
+        let late: Vec<(u64, i32)> =
+            held(&self.waiting).iter().filter(|(_, w)| now >= w.until).map(|(i, w)| (*i, w.pid)).collect();
+        for (id, _) in late {
+            let Some(w) = held(&self.waiting).remove(&id) else { continue };
+            self.answer(w.fd.as_raw_fd(), true);
+            self.slow.fetch_add(1, Relaxed);
+            if self.slow_in_a_row.fetch_add(1, Relaxed) + 1 >= 3 {
+                *held(&self.rest_until) = Some(now + REST);
+                self.slow_in_a_row.store(0, Relaxed);
+                self.report(Report::Flaw(
+                    "medium",
+                    "Virus scanner too slow: HOLD paused for a minute",
+                    format!("three files in a row took over {} s; they were opened unchecked", DEADLINE.as_secs()),
+                    "gate-slow",
+                ));
+            }
+        }
+    }
+
+    fn next_job(&self, urgent_only: bool) -> Job {
+        let mut q = held(&self.queue);
+        loop {
+            if let Some(j) = q.urgent.pop_front() {
+                return j;
+            }
+            // Background files wait until the scanner is up.
+            if !urgent_only && self.scanner_up.load(Relaxed) {
+                if let Some(j) = q.later.pop_front() {
+                    return j;
+                }
+            }
+            q = self.bell.wait_timeout(q, Duration::from_secs(1)).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    fn work(&self, urgent_only: bool) -> ! {
+        loop {
+            let job = self.next_job(urgent_only);
+            let mut known = held(&self.known).get(&job.key).cloned();
+            if known.is_none() {
+                known = self.examine(&job);
+            }
+            if let Some(id) = job.wait {
+                if self.settle(id, &known) {
+                    self.slow_in_a_row.store(0, Relaxed);
+                }
+            }
+        }
+    }
+
+    fn examine(&self, job: &Job) -> Option<Known> {
+        // Longer than DEADLINE on purpose: a late answer is still worth knowing.
+        let limit = Duration::from_secs(120);
+        let opinions = self.witnesses.iter().map(|w| (w.name(), w.examine(&job.file, limit))).collect();
+        self.scanned.fetch_add(1, Relaxed);
+        let known = match judge(opinions) {
+            Verdict::Unknown(why) => {
+                eprintln!("spine gate: no verdict (pid {}): {why}", job.pid);
+                return None;
+            }
+            Verdict::Clean => Known::Clean,
+            Verdict::Bad { says, grade, kind } => {
+                let path = fs::read_link(format!("/proc/self/fd/{}", job.file.as_raw_fd()))
+                    .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+                    .unwrap_or_default();
+                Known::Bad(Arc::new(BadFile { sha256: allow::sha256(&job.file).ok(), path, says, grade, kind }))
+            }
+        };
+        // Changed while it was being read: the answer is about something else.
+        if job.file.metadata().map(|m| Key::of(&m)).ok() != Some(job.key) {
+            return matches!(known, Known::Bad(_)).then_some(known);
+        }
+        if let Known::Bad(bad) = &known {
+            // Follow the file itself, so moving it out of the folder does not help.
+            let own = format!("/proc/self/fd/{}", job.file.as_raw_fd());
+            if let Err(e) = mark(&self.fan, libc::FAN_MARK_ADD, PERM, Path::new(&own)) {
+                eprintln!("spine gate: cannot follow {}: {e}", bad.path);
+            }
+            if !self.is_allowed(bad) {
+                self.report(Report::Threat(Arc::clone(bad), self.hold.load(Relaxed)));
+            }
+        }
+        let mut k = held(&self.known);
+        if k.len() >= CACHE_MAX {
+            k.retain(|_, v| matches!(v, Known::Bad(_)));
+        }
+        k.insert(job.key, known.clone());
+        Some(known)
+    }
+
+    /// Looks at a file nobody is opening (new in a folder).
+    fn look_at(&self, path: &Path) {
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        else {
+            return;
+        };
+        let Ok(m) = file.metadata() else { return };
+        if m.is_file() && m.size() > 0 && m.size() <= self.max_bytes {
+            self.enqueue(Job { wait: None, file, key: Key::of(&m), pid: 0 });
+        }
+    }
+}
+
+/// Real user of a process (from its status, not from file ownership).
+fn uid_of(pid: i32) -> u32 {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            // "Uid:  real  effective  saved  filesystem"
+            s.lines().find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(u32::MAX) // gone or unreadable: an ordinary user
+}
+
+fn program_of(pid: i32) -> String {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "?".into())
+}
+
+fn mark(fan: &OwnedFd, flags: u32, mask: u64, path: &Path) -> io::Result<()> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: valid descriptor and NUL-terminated path.
+    let r = unsafe { libc::fanotify_mark(fan.as_raw_fd(), flags, mask, libc::AT_FDCWD, c.as_ptr()) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Folders and USB drives the gate covers. fanotify watches one folder at a
+/// time, so inotify tells about new subfolders.
+struct Cover {
+    gate: Arc<Gate>,
+    ino: OwnedFd,
+    dirs: HashMap<i32, PathBuf>,
+    folders: Vec<PathBuf>,
+    present: BTreeSet<PathBuf>,
+    mount_root: Option<PathBuf>,
+    /// mount point -> device ("8:17")
+    mounts: BTreeMap<PathBuf, String>,
+}
+
+impl Cover {
+    fn new(gate: Arc<Gate>, cfg: &Config) -> io::Result<Cover> {
+        // SAFETY: plain system call; the result is checked before use.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Cover {
+            gate,
+            // SAFETY: just created, owned by nobody else.
+            ino: unsafe { OwnedFd::from_raw_fd(fd) },
+            dirs: HashMap::new(),
+            folders: cfg.folders.clone(),
+            present: BTreeSet::new(),
+            mount_root: cfg.mounts.clone(),
+            mounts: BTreeMap::new(),
+        })
+    }
+
+    /// Covers a folder and everything below it. `look`: its files arrived
+    /// before the watch did, so look at them now.
+    fn add_tree(&mut self, top: &Path, look: bool) -> io::Result<()> {
+        let mut todo = vec![top.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            if let Err(e) = self.add_dir(&dir) {
+                if dir == top {
+                    return Err(e);
+                }
+                continue; // vanished meanwhile
+            }
+            let Ok(list) = fs::read_dir(&dir) else { continue };
+            for entry in list.flatten() {
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => todo.push(entry.path()),
+                    Ok(t) if t.is_file() && look => self.gate.look_at(&entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_dir(&mut self, dir: &Path) -> io::Result<()> {
+        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR | libc::FAN_MARK_DONT_FOLLOW;
+        mark(&self.gate.fan, flags, MASK | libc::FAN_EVENT_ON_CHILD, dir)?;
+        let c = CString::new(dir.as_os_str().as_bytes())?;
+        let want = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
+        // SAFETY: valid descriptor and NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(self.ino.as_raw_fd(), c.as_ptr(), want) };
+        if wd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.dirs.insert(wd, dir.to_path_buf());
+        Ok(())
+    }
+
+    fn read_inotify(&mut self) {
+        let mut buf = [0u64; 2048]; // aligned for inotify_event
+        loop {
+            // SAFETY: reads at most the size of the buffer.
+            let n = unsafe { libc::read(self.ino.as_raw_fd(), buf.as_mut_ptr().cast(), mem::size_of_val(&buf)) };
+            if n <= 0 {
+                return;
+            }
+            let (base, n) = (buf.as_ptr().cast::<u8>(), n as usize);
+            let head = mem::size_of::<libc::inotify_event>();
+            let mut at = 0;
+            while at + head <= n {
+                // SAFETY: the kernel writes whole events; bounds checked above and below.
+                let ev: libc::inotify_event = unsafe { base.add(at).cast::<libc::inotify_event>().read_unaligned() };
+                let end = at + head + ev.len as usize;
+                if end > n {
+                    break;
+                }
+                // SAFETY: inside the bytes the kernel just wrote.
+                let raw = unsafe { std::slice::from_raw_parts(base.add(at + head), ev.len as usize) };
+                at = end;
+                if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                    for f in self.folders.clone() {
+                        let _ = self.add_tree(&f, true);
+                    }
+                    continue;
+                }
+                if ev.mask & libc::IN_IGNORED != 0 {
+                    self.dirs.remove(&ev.wd);
+                    continue;
+                }
+                let name = OsStr::from_bytes(raw.split(|b| *b == 0).next().unwrap_or(&[]));
+                let Some(path) = self.dirs.get(&ev.wd).map(|d| d.join(name)) else { continue };
+                if ev.mask & libc::IN_ISDIR != 0 {
+                    let _ = self.add_tree(&path, true);
+                } else if ev.mask & libc::IN_MOVED_TO != 0 {
+                    self.gate.look_at(&path);
+                }
+            }
+        }
+    }
+
+    /// A folder can be missing at start (or be deleted and made again).
+    fn check_folders(&mut self) {
+        for f in self.folders.clone() {
+            let there = fs::symlink_metadata(&f).is_ok_and(|m| m.is_dir());
+            if !there {
+                self.present.remove(&f);
+            } else if !self.present.contains(&f) {
+                match self.add_tree(&f, false) {
+                    Ok(()) => {
+                        self.present.insert(f);
+                    }
+                    Err(e) => self.gate.report(Report::Flaw(
+                        "high",
+                        "SPINE cannot guard a folder",
+                        format!("{}: {e}", f.display()),
+                        "gate-folder",
+                    )),
+                }
+            }
+        }
+    }
+
+    fn check_mounts(&mut self) {
+        let Some(root) = &self.mount_root else { return };
+        let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let now = mounts_below(&text, root);
+        self.mounts.retain(|p, dev| now.get(p) == Some(dev));
+        for (p, dev) in now {
+            if self.mounts.contains_key(&p) {
+                continue;
+            }
+            // The whole file system, not this one mount: sandboxed programs
+            // (Flatpak, JRUN, LRUN) see the drive through another mount.
+            match mark(&self.gate.fan, libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM, MASK, &p) {
+                Ok(()) => {
+                    self.mounts.insert(p, dev);
+                }
+                Err(e) => self.gate.report(Report::Flaw(
+                    "high",
+                    "SPINE cannot guard a drive",
+                    format!("{}: {e}", p.display()),
+                    "gate-mount",
+                )),
+            }
+        }
+    }
+
+    fn status(&self) -> (Vec<String>, Vec<String>) {
+        let s = |p: &PathBuf| p.to_string_lossy().into_owned();
+        (self.present.iter().map(s).collect(), self.mounts.keys().map(s).collect())
+    }
+}
+
+/// Mount points below `root`, without the file system THORNS itself runs from.
+fn mounts_below(mountinfo: &str, root: &Path) -> BTreeMap<PathBuf, String> {
+    let rows: Vec<(PathBuf, &str)> = mountinfo
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ');
+            let dev = f.nth(2)?;
+            let point = f.nth(1)?;
+            Some((PathBuf::from(unescape(point)), dev))
+        })
+        .collect();
+    let own: Vec<&str> =
+        rows.iter().filter(|(p, _)| p == Path::new("/") || p == Path::new("/boot")).map(|(_, d)| *d).collect();
+    rows.iter()
+        .filter(|(p, d)| p.starts_with(root) && p != root && !own.contains(d))
+        .map(|(p, d)| (p.clone(), d.to_string()))
+        .collect()
+}
+
+/// mountinfo writes space, tab, newline and backslash as \040 \011 \012 \134.
+fn unescape(s: &str) -> String {
+    let mut out = s.to_string();
+    for (code, c) in [("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")] {
+        out = out.replace(code, c);
+    }
+    out
+}
+
+/// Tells systemd "READY=1" or "WATCHDOG=1" (Type=notify, WatchdogSec).
+fn tell_systemd(what: &str) {
+    let Some(addr) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    if let Ok(s) = UnixDatagram::unbound() {
+        let _ = s.send_to(what.as_bytes(), Path::new(&addr));
+    }
+}
+
+fn write_reports(hub: &Hub, rx: mpsc::Receiver<Report>) {
+    for r in rx {
+        match r {
+            Report::Threat(b, now_held) => {
+                let _ = record(hub, &b, now_held);
+            }
+            Report::Blocked { bad, program } => {
+                let id = record(hub, &bad, true);
+                let what = id.map_or(String::new(), |i| format!("#{i} "));
+                let key = format!("blocked|{program}|{}", bad.path);
+                hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
+            }
+            Report::Flaw(sev, title, detail, key) => hub.emit(sev, "system", title, &detail, Some((key, 6 * 3600))),
+        }
+    }
+}
+
+fn record(hub: &Hub, b: &BadFile, now_held: bool) -> Option<u64> {
+    let t = Threat {
+        path: (!b.path.is_empty()).then(|| b.path.clone()),
+        says: b.says.clone(),
+        grade: b.grade,
+        kind: b.kind.clone(),
+        held: now_held,
+        sha256: b.sha256.clone(),
+    };
+    match hub.threat(&t) {
+        Ok(Recorded::New(i) | Recorded::NowHeld(i) | Recorded::Known(i)) => Some(i),
+        Ok(Recorded::Dropped) => None,
+        Err(e) => {
+            eprintln!("spine gate: cannot record a threat: {e}");
+            None
+        }
+    }
+}
+
+/// Is the scanner there, and does it have new signatures?
+fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
+    let mut down_since = Some(Instant::now());
+    let mut version = None;
+    let mut forgot = Instant::now();
+    let mut told = false;
+    loop {
+        let up = g.witnesses.iter().all(|w| w.ready());
+        g.scanner_up.store(up, Relaxed);
+        if up {
+            if told {
+                g.report(Report::Flaw("info", "Virus scanner answers again", String::new(), "gate-up"));
+                told = false;
+            }
+            down_since = None;
+            g.bell.notify_all();
+            let v = clam.version();
+            if (v.is_some() && v != version) || forgot.elapsed() > FORGET {
+                held(&g.known).retain(|_, k| matches!(k, Known::Bad(_)));
+                forgot = Instant::now();
+                version = v.or(version);
+            }
+        } else {
+            let since = *down_since.get_or_insert_with(Instant::now);
+            // clamd needs a while to load its signatures at boot.
+            if since.elapsed() > Duration::from_secs(300) && !told {
+                told = true;
+                g.report(Report::Flaw(
+                    "high",
+                    "Virus scanner is not answering: nothing can be blocked",
+                    "check: systemctl status clamav-daemon".into(),
+                    "gate-down",
+                ));
+            }
+        }
+        thread::sleep(Duration::from_secs(if up { 10 } else { 3 }));
+    }
+}
+
+fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
+    let mut seen = (0, Instant::now());
+    let mut n = 0u32;
+    loop {
+        g.hold.store(mode::read(&g.paths.mode) == Mode::Hold, Relaxed);
+        g.overdue();
+        let loops = g.loops.load(Relaxed);
+        if loops != seen.0 {
+            seen = (loops, Instant::now());
+        }
+        // Every 5 s: tell systemd we are alive, but only if the main loop is.
+        if n % 20 == 0 {
+            if seen.1.elapsed() < Duration::from_secs(10) {
+                tell_systemd("WATCHDOG=1");
+            }
+            let (folders, mounts) = held(status).clone();
+            let st = json!({
+                "heartbeat": util::now(),
+                "ready": g.ready(),
+                "folders": folders,
+                "mounts": mounts,
+                "scanned": g.scanned.load(Relaxed),
+                "blocked": g.blocked.load(Relaxed),
+                "slow": g.slow.load(Relaxed),
+                "max_mb": g.max_bytes >> 20,
+            });
+            let tmp = g.paths.gate.with_extension("tmp");
+            if fs::write(&tmp, st.to_string()).is_ok() {
+                let _ = fs::rename(&tmp, &g.paths.gate);
+            }
+        }
+        n = n.wrapping_add(1);
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let cfg = match parse_args(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("spine gate: {e}");
+            return 2;
+        }
+    };
+    match serve(cfg) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("spine gate: {e}");
+            1
+        }
+    }
+}
+
+fn serve(cfg: Config) -> io::Result<()> {
+    let paths = Paths::system();
+    // SAFETY: plain system call; the result is checked before use.
+    let fd = unsafe {
+        libc::fanotify_init(
+            libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_UNLIMITED_QUEUE | libc::FAN_UNLIMITED_MARKS,
+            (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC | libc::O_NOATIME) as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (tx, rx) = mpsc::channel();
+    let gate = Arc::new(Gate {
+        // SAFETY: just created, owned by nobody else.
+        fan: unsafe { OwnedFd::from_raw_fd(fd) },
+        max_bytes: cfg.max_bytes,
+        scanner_uid: util::uid_of_user(&cfg.scanner_user),
+        witnesses: vec![Box::new(ClamAv { socket: cfg.socket.clone() })],
+        known: Mutex::default(),
+        queue: Mutex::default(),
+        bell: Condvar::new(),
+        waiting: Mutex::default(),
+        allowed: Mutex::default(),
+        next: AtomicU64::new(0),
+        hold: AtomicBool::new(mode::read(&paths.mode) == Mode::Hold),
+        scanner_up: AtomicBool::new(false),
+        slow_in_a_row: AtomicU64::new(0),
+        rest_until: Mutex::new(None),
+        loops: AtomicU64::new(0),
+        scanned: AtomicU64::new(0),
+        blocked: AtomicU64::new(0),
+        slow: AtomicU64::new(0),
+        reports: Mutex::new(tx),
+        paths: paths.clone(),
+    });
+    if !paths.mode.exists() {
+        mode::write(&paths.mode, Mode::Hold)?;
+    }
+    let status = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+
+    let hub = Hub::new(paths);
+    thread::spawn(move || write_reports(&hub, rx));
+    for i in 0..WORKERS {
+        let g = Arc::clone(&gate);
+        // One worker is always free for programs that wait.
+        thread::spawn(move || g.work(i == 0));
+    }
+    {
+        let g = Arc::clone(&gate);
+        let clam = ClamAv { socket: cfg.socket.clone() };
+        thread::spawn(move || watch_scanner(&g, &clam));
+    }
+    {
+        let (g, s) = (Arc::clone(&gate), Arc::clone(&status));
+        thread::spawn(move || tick(&g, &s));
+    }
+    {
+        let mut cover = Cover::new(Arc::clone(&gate), &cfg)?;
+        thread::spawn(move || loop {
+            cover.check_folders();
+            cover.check_mounts();
+            *held(&status) = cover.status();
+            let mut p = libc::pollfd { fd: cover.ino.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut p, 1, 1000) };
+            cover.read_inotify();
+        });
+    }
+    tell_systemd("READY=1");
+
+    let mut buf = [0u64; 1024]; // aligned for fanotify_event_metadata
+    let size = mem::size_of::<libc::fanotify_event_metadata>();
+    loop {
+        gate.loops.fetch_add(1, Relaxed);
+        let mut p = libc::pollfd { fd: gate.fan.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, 1000) } <= 0 {
+            continue;
+        }
+        // SAFETY: reads at most the size of the buffer.
+        let n = unsafe { libc::read(gate.fan.as_raw_fd(), buf.as_mut_ptr().cast(), mem::size_of_val(&buf)) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR | libc::EAGAIN | libc::EACCES | libc::ETXTBSY | libc::EMFILE | libc::ENXIO) => {
+                    continue
+                }
+                _ => return Err(e),
+            }
+        }
+        let mut at = 0;
+        while at + size <= n as usize {
+            // SAFETY: the kernel writes whole events; bounds checked.
+            let m: libc::fanotify_event_metadata =
+                unsafe { buf.as_ptr().cast::<u8>().add(at).cast::<libc::fanotify_event_metadata>().read_unaligned() };
+            if m.vers != libc::FANOTIFY_METADATA_VERSION {
+                return Err(io::Error::other("the kernel speaks another fanotify version"));
+            }
+            if (m.event_len as usize) < size {
+                break;
+            }
+            gate.event(&m);
+            at += m.event_len as usize;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_options() {
+        let a: Vec<String> = ["--folder", "/a", "--folder", "/b", "--mounts", "/run/media", "--max-mb", "10"]
+            .map(String::from)
+            .to_vec();
+        let c = parse_args(&a).unwrap();
+        assert_eq!((c.folders.len(), c.max_bytes), (2, 10 << 20));
+        assert_eq!(c.mounts.as_deref(), Some(Path::new("/run/media")));
+        assert!(parse_args(&[]).is_err());
+        assert!(parse_args(&["--folder".to_string()]).is_err());
+        assert!(parse_args(&["--nope".to_string(), "x".to_string()]).is_err());
+    }
+
+    #[test]
+    fn finds_usb_drives_but_not_our_own_disk() {
+        let info = "\
+22 1 8:2 / / rw - ext4 /dev/sda2 rw
+23 22 8:1 / /boot rw - vfat /dev/sda1 rw
+40 22 0:44 / /run rw - tmpfs tmpfs rw
+90 40 8:17 / /run/media/m-arts/MY\\040USB rw - exfat /dev/sdb1 rw
+91 40 8:2 / /run/media/m-arts/again rw - ext4 /dev/sda2 rw
+92 22 0:50 / /run/mediastuff rw - tmpfs tmpfs rw
+";
+        let m = mounts_below(info, Path::new("/run/media"));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[Path::new("/run/media/m-arts/MY USB")], "8:17");
+    }
+
+    #[test]
+    fn a_write_makes_a_new_key() {
+        let p = Paths::temp("key");
+        fs::write(&p.state, "a").unwrap();
+        let k1 = Key::of(&fs::metadata(&p.state).unwrap());
+        assert_eq!(k1, Key::of(&fs::metadata(&p.state).unwrap()));
+        thread::sleep(Duration::from_millis(15));
+        fs::write(&p.state, "b").unwrap(); // same size
+        assert_ne!(k1, Key::of(&fs::metadata(&p.state).unwrap()));
+    }
+
+    #[test]
+    fn knows_who_asks() {
+        assert_eq!(uid_of(std::process::id() as i32), unsafe { libc::geteuid() });
+        assert_eq!(uid_of(-1), u32::MAX);
+        assert_ne!(program_of(std::process::id() as i32), "?");
+    }
+}

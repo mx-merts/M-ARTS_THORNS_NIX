@@ -68,7 +68,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 
 nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 
-- **SPINE - güvenlik olay toplayıcı ve bildirim servisi (Rust).** `modules/security/spine/` altındadır. LKRG, AIDE, auditd ve ClamAV'dan gelen olayları toplar ve masaüstü bildirimine çevirir. Hiçbir şeyi engellemez, sadece haber verir. `warn` ve `crit` seviyesindeki bildirimler sen kapatana kadar ekranda kalır.
+- **SPINE - güvenlik omurgası (Rust).** `modules/security/spine/` altındadır. LKRG, AIDE, auditd ve ClamAV'dan gelen olayları toplar, derecelendirir, dört deftere yazar ve bildirir. `HOLD` modunda (her açılışta) İndirilenler, Masaüstü ve USB'deki virüslü dosyanın **açılmasını engeller**; hiçbir şeyi silmez, taşımaz, kapatmaz. `SPINE` yazınca rapor verir. Ayrıntılar için [kendi README dosyasına](modules/security/spine/README.md) bakın.
 - **NOCER - NixOS sertifika yöneticisi (Rust).** `modules/security/nocer/` altındadır. Okul (MEB) gibi kurumların ağ sertifikalarını rebuild yapmadan açıp kapatır; Firefox politikalarını da buna göre günceller. Ayrıntılar için [kendi README dosyasına](modules/security/nocer/README.md) bakın.
 - **NERV - donanım sinir sistemi (Rust).** `modules/hardware/nerv/` altındadır. Açılışta bütün donanımı tarar, sürücüsü eksik parçaları bağlar; girişte hangi GRUB girdisinin uygun olduğunu ve bağlanamayan parçaları bildirir. `NERV` komutu bağlı parçaları listeler, `NERV <PARÇA> <N> ENABLE | DISABLE | INFO | RESET` ile parçalar yönetilir. Ayrıntılar için [kendi README dosyasına](modules/hardware/nerv/README.md) bakın.
 - **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (kafe giriş sayfası için, 10 dk) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
@@ -80,7 +80,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 
 ## Güvenlik
 
-**Felsefe:** azami koruma, ama günlük kullanıma dokunmadan. Program kurarken, oyun oynarken ya da internette gezinirken araya soru ya da engel girmez. Bunun yerine sistem şüpheli bir şey gördüğünde **SPINE üzerinden bildirim gönderir**; tıpkı Windows Defender gibi "kur ve unut" mantığıyla çalışır. Bu yüzden katmanların çoğu engelleme değil, **tespit ve bildirim** modundadır.
+**Felsefe:** azami koruma, ama günlük kullanıma dokunmadan. Program kurarken, oyun oynarken ya da internette gezinirken araya soru ya da engel girmez. Bunun yerine sistem şüpheli bir şey gördüğünde **SPINE üzerinden bildirim gönderir**; tıpkı Windows Defender gibi "kur ve unut" mantığıyla çalışır. Bu yüzden katmanların çoğu engelleme değil, **tespit ve bildirim** modundadır. İstisna: virüs olduğu bilinen dosya riskli klasörlerde açılamaz (SPINE `HOLD`; kapatmak: `sudo SPINE WATCH`).
 
 | Katman | Ne yapar? | Dosya |
 | --- | --- | --- |
@@ -89,6 +89,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 | AIDE | `/boot` ve kalıcılık noktalarındaki değişiklikleri yakalar | `aide/` |
 | auditd | Kritik dosyalara ve modül yüklemelerine kimin dokunduğunu kaydeder | `auditing.nix` |
 | ClamAV | Downloads, Desktop ve USB'yi anlık tarar. Haftalık `/home` taraması yapar. fangfrisch ile Sanesecurity imzalarını da ekler. URLhaus listesi (~30 MB, şu an yayılan zararlılar) sadece elle: `rebuild.sh` güncellemede boyutlarıyla sorar | `scanning.nix` |
+| SPINE kapısı | İndirilenler, Masaüstü ve USB'de bir dosya açılırken tarayıcıya bir kez sorar; virüsse açtırmaz (`Operation not permitted`). Şüphede ya da arızada dosya açılır, bilgisayar kilitlenmez. 25 MB üstü denetlenmez | `spine/` |
 | Oyun sandbox'ı | Lutris ve Heroic Flatpak'te ev dizinine erişemez; sadece oyun klasörlerini (`~/OYUNLAR`, `~/GAMES`, `~/Games`), USB'yi ve kendi klasörlerini görür (Lutris ayrıca İndirilenler'i salt okunur). Kalkanın dışında komut çalıştıramazlar (Lutris'in `flatpak-spawn --host` izni kapalı). Bir oyun ya da hileyle gelen token çalıcı Discord, Firefox ve `~/.ssh` dosyalarını göremez | `flatpak.nix` |
 | Firefox | Telemetri kapalı, sadece HTTPS, takip koruması, uBlock Origin, Safe Browsing kilitli, punycode adresler açıkça gösterilir, PDF içindeki JavaScript kapalı | `firefox.nix` |
 | Ağ | Şifreli ve zararlı alan adı filtreli DNS (Cloudflare Security + Quad9). LLMNR, mDNS ve DHCP'de hostname gönderimi kapalı. Ping'e cevap verilmez. MAC adresi her ağda farklı (Wi-Fi'da her açılışta da yeni) | `network/`, `firewall.nix` |
@@ -111,8 +112,11 @@ Doğrulanmış yanlış alarm imzaları `scanning.nix` içindeki `.ign2` listesi
 ### Güvenlik komutları
 
 ```bash
-spine                          # SPINE durumu
-spine log                      # Son güvenlik olayları
+SPINE                          # Rapor: ne bulundu, ne durduruldu, ne bekliyor
+SPINE THREATS                  # Tehdit defteri (diğerleri: ACTIONS, FLAWS, LOG)
+SPINE SHOW 12                  # Tek kaydın ayrıntısı
+sudo SPINE ALLOW 12            # Yanlış alarm: bu dosya açılabilsin (geri: DENY 12)
+sudo SPINE WATCH               # Engellemeyi bırak, sadece haber ver (geri: sudo SPINE HOLD)
 sudo thorns-aide check all     # AIDE kontrolünü elle çalıştır
 sudo thorns-aide accept persist  # Kalıcılık noktalarındaki BİLİNEN bir değişikliği onayla
 sudo CSCAN -HOME               # /home'u elle tara
@@ -241,6 +245,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 - **Başka bilgisayarda `libvirtd` açılmıyor (`status=243/CREDENTIALS`, `Key most likely does not belong to this TPM`):** libvirt 12.x gizli bilgi şifreleme anahtarını varsayılan olarak makinenin TPM çipine mühürlüyordu; laptopta üretilen anahtar okul bilgisayarında açılamadı. `vm.nix` yeni anahtarı sadece SSD'deki host anahtarıyla şifreletir (`--with-key=host`). Eski (TPM'li) anahtarı bir kez değiştirmek: `sudo mv /var/lib/libvirt/secrets/secrets-encryption-key{,.tpm-eski} && sudo systemctl restart virt-secret-init-encryption libvirtd`. Bunu yapmadan önce `/var/lib/libvirt/secrets/` içinde anahtardan başka dosya olmadığından emin ol (libvirt'te saklanan secret yoksa kaybolan bir şey yok).
 - **Saat açılışta 3 saat ileri (Windows'lu makinelerde):** Windows donanım saatini (RTC) yerel saatle tutar; `locale.nix` THORNS'u da yerel saate ayarlar (`time.hardwareClockInLocalTime`). systemd düzeltmeyi açılışta uyguluyor ama RTC sürücüsü (`rtc_cmos`) bu çekirdekte modül, yarım saniye sonra yüklenip saati UTC sanarak yeniden kuruyordu (`journalctl -b | grep -iE 'localtime|setting system clock'`). `thorns-rtc-local` servisi `rtc0` gelince RTC'yi yerel saat olarak yeniden okur. RTC'de eski UTC değeri kalmışsa (yerel saate geçmeden önce Linux yazmıştı) saat bu sefer 3 saat **geri** başlar ve kendiliğinden düzelmez: systemd yerel saat ayarında RTC'ye bilerek yazmaz. O makinede bir kez: `sudo hwclock --systohc --localtime --noadjfile` (NTP senkronken). Servis yalnızca açılışta çalışır, rebuild'de yeniden başlamaz.
 - **Uykuda LKRG alarmı (`Stack base invalid ... systemd-sleep`):** yanlış alarm. Çekirdek S3 uykusuna girerken `systemd-sleep`'in yığın adresini geçici bir yığına çevirir, LKRG bunu saldırı sanır. SPINE 0.2.3 bu mesajları yalnızca uyku girişi ile çıkışı arasında "bilgi" sayar (`spine log`), başka her alarm kritik kalır.
+- **Dosya açılmıyor, `Operation not permitted`:** SPINE onu virüs sayıyor. `SPINE` yaz, numarasına bak: `SPINE SHOW <no>`. Yanlış alarmsa `sudo SPINE ALLOW <no>`; acil çıkış `sudo SPINE WATCH`, o da olmazsa `sudo systemctl stop spine-gate`.
 - **WARP'ın günlüğü nerede?** Ayrı: `sudo journalctl --namespace=warp` (`warp.nix`, 50 MB). Ana günlüğü günde ~50 bin satırla dolduruyordu.
 - **Proton'da Stealth / Smart görünmüyor:** Proton protocols, NetworkManager eklentisi `nm-protun` ister; nixpkgs eklentiyi pakete koyar ama kaydetmez. `vpn.nix`: `networking.networkmanager.plugins = [ pkgs.python3Packages.proton-vpn-api-core ];` Ardından uygulamada **Use Proton protocols** işaretlenir.
 - **Proton protocols `wg show`'da görünmez:** bağlantı kernel WireGuard değil, kullanıcı alanında çalışan bir tun aygıtı (`proton0`). SKIN 0.0.5'ten beri kill switch sunucu adresini etkin VPN bağlantısının ayarlarından (`nmcli -g vpn.data`, `"endpoint"`) okur; 0.0.6'dan beri adres yeniden bağlanma arasında düşmesin diye 2 dk hatırlanır. Kill switch'in neyi tuttuğu: `sudo journalctl -k -g skin-ks`.

@@ -42,6 +42,9 @@ in
         "/run/media"
       ];
       # Asenkron anlik tarama: Dolphin'i bloklamaz, zararliyi SPINE'a bildirir.
+      # Engellemeyi SPINE yapar (spine-gate, HOLD). Buradaki engelleme bilerek
+      # KAPALI: dosyayi HER okuma adiminda bastan tarar ve tek siradan gecirir
+      # (23 Aralik 2026 olcumu, 1.5.5: 20 MB temiz dosya 0.005 sn -> 4 sn).
       OnAccessPrevention = false;
       OnAccessExcludeUname = "clamav";
       OnAccessExcludeRootUID = true;

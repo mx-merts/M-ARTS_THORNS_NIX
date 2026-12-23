@@ -1,42 +1,68 @@
 // Copyright (c) 2026 M-ARTS (https://github.com/mx-merts)
 // SPDX-License-Identifier: CC-BY-NC-SA-4.0
 
-//! SPINE - local security event hub.
+//! SPINE - local security event hub, and a gate for malware.
 //!
-//! SPINE only observes and reports. It never blocks, kills or deletes anything.
+//! It sees and reports everything. In HOLD (the default) it also refuses to
+//! open a file that a scanner calls malware. It never deletes, moves or kills.
 //!
-//!   spine daemon   root service: audit log, ClamAV journal, LKRG, kernel state
-//!   spine notify   user service: desktop notifications
-//!   spine status   overview (default)
-//!   spine log      recent events
-//!   spine test     (sudo) write a test event
-//!   spine event    (sudo) write an event; used by other tools (thorns-aide)
+//!   SPINE            report
+//!   spine daemon     root service: audit log, ClamAV journal, LKRG, system state
+//!   spine gate       root service: answers when a program opens a file in the
+//!                    risky folders
+//!   spine notify     user service: desktop notifications
+//!   spine event      (sudo) write an event; used by other tools (thorns-aide)
 
+mod allow;
 mod audit;
 mod clam;
 mod cli;
 mod daemon;
 mod event;
+mod flaws;
+mod gate;
+mod grade;
 mod kernel;
 mod lkrg;
+mod mode;
 mod notify;
 mod paths;
 mod state;
 mod util;
+mod witness;
+
+use mode::Mode;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
-usage: spine <command>
+usage: SPINE [command]        (upper or lower case)
 
-  status          overview (default)
-  log [-n N]      recent events (default 20)
-  test            write a test event (needs sudo)
-  event <sev> <src> <title> [detail]
-                  write an event (needs sudo); sev: info|notice|warn|crit
-  daemon          run the collector (root service)
-  notify          run desktop notifications (user service)
-  version";
+  (nothing)       report: mode, what was found, what was stopped
+
+  books
+  THREATS         everything dangerous that was found
+  ACTIONS         everything SPINE (or you, through SPINE) did
+  FLAWS           problems of the system itself
+  LOG             all of it, unfiltered            each: [-n N]
+  SHOW <number>   one entry in detail
+
+  modes           (sudo; every boot starts with HOLD)
+  WATCH           report everything, stop nothing
+  HOLD            also refuse to open malware
+
+  decisions       (sudo)
+  ALLOW <number>  false alarm: let this exact file through
+  DENY <number>   take that back
+  CLEAR <number>  dealt with; CLEAR ALL for everything
+
+  STATUS          is every part running?
+  TEST            (sudo) write a test event
+  VERSION
+
+  for other programs and services
+  event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
+  daemon, gate, notify";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -50,26 +76,39 @@ fn restore_sigpipe() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The two services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(args.first().map(String::as_str), Some("daemon") | Some("notify")) {
+    let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
+    // The services keep Rust's default (write errors are handled, not fatal).
+    if !matches!(word.as_str(), "daemon" | "gate" | "notify") {
         restore_sigpipe();
     }
-    let code = match args.first().map(String::as_str) {
-        None | Some("status") => cli::status(),
-        Some("log") => cli::log(&args[1..]),
-        Some("test") => cli::test(),
-        Some("event") => cli::event(&args[1..]),
-        Some("daemon") => daemon::run(),
-        Some("notify") => notify::run(),
-        Some("version") | Some("--version") | Some("-V") => {
+    let rest = args.get(1..).unwrap_or_default();
+    let code = match word.as_str() {
+        "" | "report" => cli::report(),
+        "threats" => cli::threats_book(rest),
+        "actions" => cli::book(Some("actions"), rest),
+        "flaws" => cli::book(Some("flaws"), rest),
+        "log" => cli::book(None, rest),
+        "show" => cli::show(rest),
+        "watch" => cli::set_mode(Mode::Watch),
+        "hold" => cli::set_mode(Mode::Hold),
+        "allow" => cli::permit(rest, true),
+        "deny" => cli::permit(rest, false),
+        "clear" => cli::clear(rest),
+        "status" => cli::status(),
+        "test" => cli::test(),
+        "event" => cli::event(rest),
+        "daemon" => daemon::run(),
+        "gate" => gate::run(rest),
+        "notify" => notify::run(),
+        "version" | "--version" | "-v" => {
             println!("spine {VERSION}");
             0
         }
-        Some("help") | Some("--help") | Some("-h") => {
+        "help" | "--help" | "-h" => {
             println!("{USAGE}");
             0
         }
-        Some(other) => {
+        other => {
             eprintln!("spine: unknown command '{other}'\n\n{USAGE}");
             2
         }

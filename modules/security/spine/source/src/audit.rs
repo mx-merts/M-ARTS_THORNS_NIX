@@ -69,18 +69,18 @@ pub fn kv(text: &str) -> HashMap<String, String> {
 /// Title and severity for an audit key.
 fn classify(key: &str, from_store: bool, failed: bool) -> (String, &'static str) {
     let (mut title, mut sev) = match key {
-        "ssh" => ("/root/.ssh changed".to_string(), if from_store { "warn" } else { "crit" }),
-        "user-ssh" => ("~/.ssh changed".to_string(), "warn"),
-        "boot" => ("Boot partition changed".to_string(), if from_store { "notice" } else { "crit" }),
-        "nocer" => ("NOCER state changed".to_string(), if from_store { "notice" } else { "warn" }),
-        "autostart" => ("Autostart entry changed".to_string(), "warn"),
-        "user-systemd" => ("User systemd unit changed".to_string(), "warn"),
-        other => (format!("Audit event: {other}"), "notice"),
+        "ssh" => ("/root/.ssh changed".to_string(), if from_store { "medium" } else { "critical" }),
+        "user-ssh" => ("~/.ssh changed".to_string(), "medium"),
+        "boot" => ("Boot partition changed".to_string(), if from_store { "low" } else { "critical" }),
+        "nocer" => ("NOCER state changed".to_string(), if from_store { "low" } else { "medium" }),
+        "autostart" => ("Autostart entry changed".to_string(), "medium"),
+        "user-systemd" => ("User systemd unit changed".to_string(), "medium"),
+        other => (format!("Audit event: {other}"), "low"),
     };
     if failed {
         title.push_str(" (failed)");
-        if sev == "crit" {
-            sev = "warn";
+        if sev == "critical" {
+            sev = "medium";
         }
     }
     (title, sev)
@@ -143,7 +143,7 @@ pub fn handle_event(hub: &Hub, ev: &AuditEvent) {
         hub.count_module_load();
         if !from_store {
             let dk = format!("kernel-modules|{exe}");
-            hub.emit("crit", &src, "Kernel module loaded outside the Nix store", &detail, Some((&dk, 3600)));
+            hub.emit("critical", &src, "Kernel module loaded outside the Nix store", &detail, Some((&dk, 3600)));
         }
         return;
     }
@@ -308,7 +308,7 @@ mod tests {
         tail.poll(&hub).unwrap(); // NO new data this cycle: must still flush
         let ev = read_events(&p.events).unwrap();
         assert_eq!(ev.len(), 1, "second event has the same path: deduped");
-        assert_eq!(ev[0]["sev"], "warn");
+        assert_eq!(ev[0]["sev"], "medium");
         assert_eq!(ev[0]["src"], "audit:autostart");
         assert!(ev[0]["detail"].as_str().unwrap().contains("/home/m-arts/.config/autostart/.test"));
         assert_eq!(hub.stats().0, 1);
@@ -337,10 +337,10 @@ mod tests {
         run(&hub, 304, "ssh", "/usr/bin/x", "2F726F6F742F2E7373682F6D79206B6579", "no");
         let ev = read_events(&p.events).unwrap();
         let got: Vec<(&str, &str)> = ev.iter().map(|e| (e["sev"].as_str().unwrap(), e["title"].as_str().unwrap())).collect();
-        assert_eq!(got[0], ("crit", "Boot partition changed"));
-        assert_eq!(got[1], ("notice", "Boot partition changed"));
-        assert_eq!(got[2], ("crit", "Kernel module loaded outside the Nix store"));
-        assert_eq!(got[3], ("warn", "/root/.ssh changed (failed)"));
+        assert_eq!(got[0], ("critical", "Boot partition changed"));
+        assert_eq!(got[1], ("low", "Boot partition changed"));
+        assert_eq!(got[2], ("critical", "Kernel module loaded outside the Nix store"));
+        assert_eq!(got[3], ("medium", "/root/.ssh changed (failed)"));
         assert!(ev[3]["detail"].as_str().unwrap().contains("/root/.ssh/my key"));
         assert_eq!(ev.len(), 4);
         assert_eq!(hub.stats().1, 2);
@@ -358,7 +358,7 @@ mod tests {
         run(&hub, 4, "nocer", "/tmp/evil/nocer", "\"/var/lib/nocer/certs/x\"", "yes"); // not from store
         let ev = read_events(&p.events).unwrap();
         let sev: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
-        assert_eq!(sev, vec!["info", "info", "notice", "warn"]);
+        assert_eq!(sev, vec!["info", "info", "low", "medium"]);
     }
 
     #[test]
@@ -374,7 +374,7 @@ mod tests {
         run(&hub, 5, "user-ssh", STORE, "\"/home/m-arts/.ssh/authorized_keys\"", "yes");
         let ev = read_events(&p.events).unwrap();
         let sev: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
-        assert_eq!(sev, vec!["info", "info", "info", "warn", "warn"]);
+        assert_eq!(sev, vec!["info", "info", "info", "medium", "medium"]);
         assert_eq!(ev[4]["title"], "~/.ssh changed");
     }
 
@@ -383,7 +383,7 @@ mod tests {
         let p = Paths::temp("boot");
         let hub = Hub::new(p.clone());
         run(&hub, 1, "boot", STORE, "\"/boot/kernels/x\"", "yes");
-        assert_eq!(read_events(&p.events).unwrap()[0]["sev"], "notice");
+        assert_eq!(read_events(&p.events).unwrap()[0]["sev"], "low");
     }
 
     #[test]
@@ -417,7 +417,7 @@ mod tests {
         }
         let ev = read_events(&p.events).unwrap();
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0]["sev"], "warn");
+        assert_eq!(ev[0]["sev"], "medium");
     }
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
         run(&hub, 2, "boot", "/tmp/evil", "\"/boot/EFI/BOOT/BOOTX64.EFI\"", "yes");
         let ev = read_events(&p.events).unwrap();
         let sevs: Vec<&str> = ev.iter().map(|e| e["sev"].as_str().unwrap()).collect();
-        assert_eq!(sevs, vec!["notice", "crit"]);
+        assert_eq!(sevs, vec!["low", "critical"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::audit::AuditTail;
 use crate::event::{self, Hub};
+use crate::flaws::{self, FailedUnits};
 use crate::paths::Paths;
 use crate::{clam, kernel, lkrg, state, util, VERSION};
 use std::sync::Arc;
@@ -14,8 +15,13 @@ const SLOW: Duration = Duration::from_secs(60);
 pub fn run() -> i32 {
     let paths = Paths::system();
     let hub = Arc::new(Hub::new(paths.clone()));
-    event::trim_events(&paths.events);
+    if let Err(e) = event::trim_events(&paths.events) {
+        eprintln!("spine: cannot shorten the log: {e}");
+    }
     hub.emit("info", "spine", "SPINE daemon started", &format!("version {VERSION}"), None);
+    if let Err(e) = flaws::check_last_shutdown(&paths, &hub) {
+        eprintln!("spine: cannot write {}: {e}", paths.alive.display());
+    }
 
     {
         let hub = Arc::clone(&hub);
@@ -28,16 +34,18 @@ pub fn run() -> i32 {
 
     let started = util::now();
     let mut tail = AuditTail::new(paths.audit_log.clone());
+    let mut failed = FailedUnits::default();
     let mut last_slow: Option<Instant> = None;
     loop {
         if let Err(e) = tail.poll(&hub) {
-            hub.emit("warn", "spine", "Audit reader error", &e.to_string(), Some(("audit-error", 3600)));
+            hub.emit("medium", "spine", "Audit reader error", &e.to_string(), Some(("audit-error", 3600)));
         }
         if last_slow.map_or(true, |t| t.elapsed() >= SLOW) {
             last_slow = Some(Instant::now());
             let k = kernel::check(&paths, &hub);
+            failed.poll(&hub);
             if let Err(e) = state::write(&paths, &hub, &k, started) {
-                hub.emit("warn", "spine", "State update error", &e.to_string(), Some(("state-error", 3600)));
+                hub.emit("medium", "spine", "State update error", &e.to_string(), Some(("state-error", 3600)));
             }
         }
         thread::sleep(POLL);

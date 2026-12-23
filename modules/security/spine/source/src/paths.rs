@@ -6,6 +6,12 @@ use std::path::PathBuf;
 pub struct Paths {
     pub events: PathBuf,
     pub state: PathBuf,
+    /// Boot id while the daemon runs; left behind when power is cut.
+    pub alive: PathBuf,
+    /// SHA-256 sums of files the user allowed (false alarms).
+    pub allowed: PathBuf,
+    pub mode: PathBuf,
+    pub gate: PathBuf,
     pub audit_log: PathBuf,
     pub booted_kernel: PathBuf,
     pub latest_kernel: PathBuf,
@@ -15,9 +21,14 @@ impl Paths {
     /// The real locations on a NixOS system.
     pub fn system() -> Self {
         let dir = PathBuf::from("/var/lib/spine");
+        let run = PathBuf::from("/run/spine");
         Paths {
             events: dir.join("events.jsonl"),
             state: dir.join("state.json"),
+            alive: dir.join("alive"),
+            allowed: dir.join("allowed"),
+            mode: run.join("mode"),
+            gate: run.join("gate.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
             booted_kernel: PathBuf::from("/run/booted-system/kernel"),
             // Newest generation: what the next boot will run. Comparing with
@@ -35,6 +46,10 @@ impl Paths {
         Paths {
             events: dir.join("events.jsonl"),
             state: dir.join("state.json"),
+            alive: dir.join("alive"),
+            allowed: dir.join("allowed"),
+            mode: dir.join("mode"),
+            gate: dir.join("gate.json"),
             audit_log: dir.join("audit.log"),
             booted_kernel: dir.join("booted"),
             latest_kernel: dir.join("latest"),

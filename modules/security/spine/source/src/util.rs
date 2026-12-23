@@ -74,6 +74,32 @@ pub fn uname(v: Option<&str>) -> String {
     }
 }
 
+/// User name -> numeric uid.
+pub fn uid_of_user(name: &str) -> Option<u32> {
+    let text = fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|l| {
+        let mut p = l.split(':');
+        (p.next()? == name).then(|| p.nth(1)?.parse().ok()).flatten()
+    })
+}
+
+/// Text that came from outside (file names, program names) can hold control
+/// characters that would take over the terminal: show them as "?".
+pub fn printable(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// "3d 4h", "2h 5m", "40s"
+pub fn span(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
 fn lookup_user(uid: u64) -> Option<String> {
     let text = fs::read_to_string("/etc/passwd").ok()?;
     text.lines().find_map(|l| {
@@ -155,6 +181,15 @@ mod tests {
         assert_eq!(uname(Some("not-a-number")), "not-a-number");
         assert_eq!(uname(Some("3999999")), "3999999");
         assert_eq!(uname(Some("0")), "root");
+    }
+
+    #[test]
+    fn small_texts() {
+        assert_eq!(uid_of_user("root"), Some(0));
+        assert_eq!(uid_of_user("no-such-user"), None);
+        assert_eq!(printable("a\x1b[2Jb\n"), "a?[2Jb?");
+        assert_eq!((span(40), span(125), span(7500), span(90_000)),
+            ("40s".into(), "2m".into(), "2h 5m".into(), "1d 1h".into()));
     }
 
     #[test]

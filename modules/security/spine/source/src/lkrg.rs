@@ -4,11 +4,11 @@
 //! kernel exploit attempt becomes visible.
 //!
 //! Message prefixes (lkrg src/modules/print_log/p_lkrg_print_log.h):
-//!   "LKRG: ALERT: ..."  a detected violation or attack     -> crit
-//!   "LKRG: FATAL: ..."  LKRG itself failed fatally          -> warn
-//!   "LKRG: FAULT: ..."  an LKRG error                       -> warn
-//!   "LKRG: DYING: ..."  LKRG is being unloaded              -> warn
-//!   "LKRG: STATE: ..."  a setting was changed at runtime   -> notice
+//!   "LKRG: ALERT: ..."  a detected violation or attack     -> critical
+//!   "LKRG: FATAL: ..."  LKRG itself failed fatally          -> medium
+//!   "LKRG: FAULT: ..."  an LKRG error                       -> medium
+//!   "LKRG: DYING: ..."  LKRG is being unloaded              -> medium
+//!   "LKRG: STATE: ..."  a setting was changed at runtime   -> low
 //!                       (e.g. "Changing 'kint_enforce' from 0 to 2")
 //! Everything else (ALIVE/ISSUE/WATCH/DEBUG) is ignored.
 //!
@@ -18,7 +18,7 @@
 //! LKRG reports that as a corrupted stack. Those exact messages, for that
 //! process, are "info" ONLY between "PM: suspend entry (deep)" and
 //! "PM: suspend exit". A process can rename itself to "systemd-sleep", so the
-//! name alone is never enough; any other alert during sleep stays "crit".
+//! name alone is never enough; any other alert during sleep stays "critical".
 
 use crate::event::Hub;
 use serde_json::Value;
@@ -36,17 +36,17 @@ pub fn classify(line: &str) -> Option<(&'static str, &'static str, String)> {
     let (kind, detail) = rest.split_once(": ").unwrap_or((rest, ""));
     let detail = detail.trim().to_string();
     match kind {
-        "ALERT" => Some(("crit", "LKRG: kernel integrity violation / exploit attempt", detail)),
-        "FATAL" => Some(("warn", "LKRG fatal error", detail)),
-        "FAULT" => Some(("warn", "LKRG error", detail)),
-        "DYING" => Some(("warn", "LKRG is being unloaded", detail)),
-        "STATE" => Some(("notice", "LKRG setting changed", detail)),
+        "ALERT" => Some(("critical", "LKRG: kernel integrity violation / exploit attempt", detail)),
+        "FATAL" => Some(("medium", "LKRG fatal error", detail)),
+        "FAULT" => Some(("medium", "LKRG error", detail)),
+        "DYING" => Some(("medium", "LKRG is being unloaded", detail)),
+        "STATE" => Some(("low", "LKRG setting changed", detail)),
         _ => None,
     }
 }
 
 /// Where the kernel log is relative to a suspend. Starts (and restarts) as
-/// "awake", so a missed "entry" line can only cause an extra crit.
+/// "awake", so a missed "entry" line can only cause an extra alarm.
 #[derive(Default)]
 struct Sleep {
     deep: bool,
@@ -91,7 +91,7 @@ pub fn run(hub: &Hub) {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
                     sleep.track(&line);
                     if let Some((mut sev, mut title, detail)) = classify(&line) {
-                        if sev == "crit" && sleep.explains(&detail) {
+                        if sev == "critical" && sleep.explains(&detail) {
                             sev = "info";
                             title = "LKRG: known false alarm during sleep";
                         }
@@ -117,11 +117,11 @@ mod tests {
     #[test]
     fn classifies_lkrg_messages() {
         let (sev, _, d) = classify(&j("LKRG: ALERT: DETECT: Task: Credentials corruption for pid 1234")).unwrap();
-        assert_eq!(sev, "crit");
+        assert_eq!(sev, "critical");
         assert_eq!(d, "DETECT: Task: Credentials corruption for pid 1234");
-        assert_eq!(classify(&j("LKRG: DYING: LKRG unloaded")).unwrap().0, "warn");
-        assert_eq!(classify(&j("LKRG: FAULT: something")).unwrap().0, "warn");
-        assert_eq!(classify(&j("LKRG: STATE: Changing 'kint_enforce' from 0 (log) to 2 (panic)")).unwrap().0, "notice");
+        assert_eq!(classify(&j("LKRG: DYING: LKRG unloaded")).unwrap().0, "medium");
+        assert_eq!(classify(&j("LKRG: FAULT: something")).unwrap().0, "medium");
+        assert_eq!(classify(&j("LKRG: STATE: Changing 'kint_enforce' from 0 (log) to 2 (panic)")).unwrap().0, "low");
     }
 
     #[test]
@@ -130,7 +130,7 @@ mod tests {
         let size = "DETECT: Task: Stack size mismatch for pid 81061, name systemd-sleep";
         let pcfi = "ALLOW: Task: pCFI validation failed for pid 81061, name systemd-sleep";
         let mut s = Sleep::default();
-        assert!(!s.explains(base)); // awake: stays crit
+        assert!(!s.explains(base)); // awake: stays critical
         s.track(&j("PM: suspend entry (deep)"));
         for d in [base, size, pcfi] {
             assert!(s.explains(d), "{d}");

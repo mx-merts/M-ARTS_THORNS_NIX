@@ -2,8 +2,10 @@
 //! notifications. It remembers how far it has read (an offset file), so each
 //! event is shown once and history is not replayed on first start.
 
+use crate::event::parse_line;
+use crate::grade;
 use crate::paths::Paths;
-use crate::util::html_escape;
+use crate::util::{html_escape, printable};
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File};
@@ -15,13 +17,14 @@ use std::time::Duration;
 
 /// notify-send arguments for an event, or None if it is not shown (info).
 pub fn build_args(rec: &Value) -> Option<Vec<String>> {
-    let sev = rec.get("sev")?.as_str()?;
-    // expire: "0" = stays on screen until closed (warn and crit are rare and
-    // worth seeing); "-1" = the desktop's default timeout (notice).
+    let sev = grade::normal(rec.get("sev")?.as_str()?)?;
+    // expire: "0" = stays on screen until closed (medium and worse are rare and
+    // worth seeing); "-1" = the desktop's default timeout (low).
     let (urgency, icon, expire) = match sev {
-        "notice" => ("low", "dialog-information", "-1"),
-        "warn" => ("normal", "dialog-warning", "0"),
-        "crit" => ("critical", "dialog-error", "0"),
+        "low" => ("low", "dialog-information", "-1"),
+        "medium" => ("normal", "dialog-warning", "0"),
+        "high" => ("critical", "dialog-warning", "0"),
+        "critical" => ("critical", "dialog-error", "0"),
         _ => return None,
     };
     let title = rec.get("title").and_then(Value::as_str).unwrap_or("");
@@ -35,8 +38,8 @@ pub fn build_args(rec: &Value) -> Option<Vec<String>> {
         icon.into(),
         "-t".into(),
         expire.into(),
-        format!("SPINE [{}] {}", sev.to_uppercase(), title),
-        html_escape(detail),
+        printable(&format!("SPINE [{}] {}", sev.to_uppercase(), title)),
+        html_escape(&detail.lines().map(printable).collect::<Vec<_>>().join("\n")),
     ])
 }
 
@@ -96,7 +99,7 @@ pub fn run() -> i32 {
         if size > off {
             if let Ok((lines, new_off)) = read_new(&paths.events, off, size) {
                 for line in lines {
-                    if let Ok(rec) = serde_json::from_str::<Value>(&line) {
+                    if let Some(rec) = parse_line(&line) {
                         deliver(&rec);
                     }
                 }
@@ -121,8 +124,11 @@ mod tests {
         let a = build_args(&json!({"sev":"crit","title":"T","detail":"a <b> & c"})).unwrap();
         assert_eq!(a[3], "critical");
         assert_eq!((a[6].as_str(), a[7].as_str()), ("-t", "0"));
-        assert_eq!(a[8], "SPINE [CRIT] T");
+        assert_eq!(a[8], "SPINE [CRITICAL] T");
         assert_eq!(a[9], "a &lt;b&gt; &amp; c");
+        let h = build_args(&json!({"sev":"high","title":"T\u{1b}[2J","detail":"one\ntwo\u{7}"})).unwrap();
+        assert_eq!((h[3].as_str(), h[5].as_str(), h[7].as_str()), ("critical", "dialog-warning", "0"));
+        assert_eq!((h[8].as_str(), h[9].as_str()), ("SPINE [HIGH] T?[2J", "one\ntwo?"));
         let w = build_args(&json!({"sev":"warn","title":"T"})).unwrap();
         assert_eq!((w[3].as_str(), w[7].as_str()), ("normal", "0"));
         assert_eq!(build_args(&json!({"sev":"notice","title":"T"})).unwrap()[7], "-1");

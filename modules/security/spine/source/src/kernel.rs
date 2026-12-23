@@ -26,7 +26,7 @@ pub fn check(paths: &Paths, hub: &Hub) -> Option<KernelInfo> {
     if info.pending {
         let dk = format!("kernel|{}", latest.display());
         hub.emit(
-            "warn",
+            "medium",
             "kernel",
             "Kernel update pending: reboot to apply",
             &format!("running {}, installed {}", info.running, info.installed),

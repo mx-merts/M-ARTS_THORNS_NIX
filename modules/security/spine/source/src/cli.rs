@@ -1,12 +1,20 @@
-//! Command-line views: status, log, test, event.
+//! Command line: the report, the four books, and the few commands that change
+//! something. Reading needs no sudo (wheel group); changing does.
 
-use crate::event::{read_events, Hub, SEVERITIES, SEV_ORDER};
+use crate::allow;
+use crate::event::{book_of, parse_line, read_events, str_of, threats, u64_of, Hub, ThreatView};
+use crate::grade;
+use crate::mode::{self, Mode};
 use crate::paths::Paths;
-use crate::util::{local_time, now};
+use crate::util::{local_time, now, printable, span};
 use crate::VERSION;
 use serde_json::Value;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, IsTerminal};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const WEEK: u64 = 7 * 86_400;
 
 fn load_events(paths: &Paths) -> Vec<Value> {
     match read_events(&paths.events) {
@@ -18,37 +26,461 @@ fn load_events(paths: &Paths) -> Vec<Value> {
     }
 }
 
-fn str_of<'a>(e: &'a Value, k: &str) -> &'a str {
-    e.get(k).and_then(Value::as_str).unwrap_or("")
+fn load_json(p: &Path) -> Value {
+    fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
-fn print_event(e: &Value) {
-    let ts = e.get("ts").and_then(Value::as_u64).unwrap_or(0);
-    println!(
-        "{}  {:<6} {:<20} {}",
-        local_time(ts),
-        str_of(e, "sev"),
-        str_of(e, "src"),
-        str_of(e, "title")
-    );
-    let detail = str_of(e, "detail");
-    if !detail.is_empty() {
-        println!("{}{}", " ".repeat(46), detail);
+/// Colours only on a terminal, and never when NO_COLOR is set.
+struct Paint(bool);
+
+impl Paint {
+    fn new() -> Self {
+        Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+
+    fn with(&self, code: &str, s: &str) -> String {
+        if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+    }
+
+    fn bold(&self, s: &str) -> String {
+        self.with("1", s)
+    }
+
+    /// Pads first: escape codes must not count as width.
+    fn grade(&self, sev: &str, width: usize) -> String {
+        let name = grade::normal(sev).unwrap_or("medium");
+        let s = format!("{:<width$}", name.to_uppercase());
+        match name {
+            "critical" => self.with("1;31", &s),
+            "high" => self.with("31", &s),
+            "medium" => self.with("33", &s),
+            "low" => self.with("36", &s),
+            _ => self.with("90", &s),
+        }
+    }
+
+    fn state(&self, s: &str) -> String {
+        let t = format!("{s:<7}");
+        match s {
+            "HELD" => self.with("32", &t),
+            "OPEN" => self.with("1;31", &t),
+            _ => t,
+        }
     }
 }
 
+/// What the gate says about itself; stale or missing = not working.
+struct GateView {
+    alive: bool,
+    ready: bool,
+    folders: Vec<String>,
+    mounts: Vec<String>,
+}
+
+impl GateView {
+    fn read(paths: &Paths) -> Self {
+        Self::from(&load_json(&paths.gate), now())
+    }
+
+    fn from(v: &Value, now: u64) -> Self {
+        let list = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let alive = now.saturating_sub(u64_of(v, "heartbeat")) < 15;
+        GateView {
+            alive,
+            ready: alive && v.get("ready").and_then(Value::as_bool).unwrap_or(false),
+            folders: list("folders"),
+            mounts: list("mounts"),
+        }
+    }
+
+    fn covers(&self, path: &str) -> bool {
+        self.folders.iter().chain(&self.mounts).any(|d| Path::new(path).starts_with(d))
+    }
+}
+
+/// The state that is true NOW: "held" in the log is worth nothing if the gate
+/// is not working, the mode is WATCH, or the file has moved.
+fn state_now(t: &ThreatView, mode: Mode, gate: &GateView) -> &'static str {
+    match t.status.as_str() {
+        "allowed" => return "ALLOWED",
+        "cleared" => return "CLEARED",
+        "seen" => return "SEEN",
+        _ => {}
+    }
+    if t.path.is_empty() {
+        return "SEEN";
+    }
+    if fs::symlink_metadata(&t.path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return "GONE";
+    }
+    if t.status == "held" && mode == Mode::Hold && gate.ready && gate.covers(&t.path) {
+        "HELD"
+    } else {
+        "OPEN"
+    }
+}
+
+/// "/home/m-arts/Downloads/x" -> "~/Downloads/x"
+fn short(path: &str) -> String {
+    let p = match path.strip_prefix("/home/").and_then(|r| r.split_once('/')) {
+        Some((_, rest)) => format!("~/{rest}"),
+        None => path.to_string(),
+    };
+    printable(&p)
+}
+
+fn id_text(id: u64) -> String {
+    if id == 0 { "-".into() } else { format!("#{id}") }
+}
+
+fn threat_line(c: &Paint, t: &ThreatView, state: &str) -> String {
+    let what = if t.path.is_empty() {
+        printable(&t.title)
+    } else {
+        format!("{}  ({})", short(&t.path), printable(&t.kind))
+    };
+    format!("{:<5} {} {} {what}", id_text(t.id), c.grade(t.sev, 9), c.state(state))
+}
+
+/// Needs a decision: real trouble that nothing stopped and nobody dealt with.
+fn waiting(t: &ThreatView, state: &str) -> bool {
+    t.id > 0 && matches!(state, "OPEN" | "SEEN") && grade::rank(t.sev) >= grade::rank("medium")
+}
+
+pub fn report() -> i32 {
+    let paths = Paths::system();
+    let c = Paint::new();
+    let (events, st) = (load_events(&paths), load_json(&paths.state));
+    let (mode, gate) = (mode::read(&paths.mode), GateView::read(&paths));
+    let t0 = now();
+
+    println!("{}   {}", c.bold(&format!("SPINE {VERSION}")), c.bold(mode.name()));
+    match (mode, gate.alive, gate.ready) {
+        (Mode::Watch, _, _) => println!("  Everything is reported, nothing is stopped.   sudo SPINE HOLD"),
+        (Mode::Hold, true, true) => println!("  Malware cannot be opened in the guarded places."),
+        (Mode::Hold, true, false) => {
+            println!("  {}", c.with("1;33", "NOT BLOCKING YET: the virus scanner is not answering (normal in the first minute)."))
+        }
+        (Mode::Hold, false, _) => {
+            println!("  {}", c.with("1;31", "NOT BLOCKING: the gate is not running. Check: systemctl status spine-gate"))
+        }
+    }
+    let places: Vec<String> = gate.folders.iter().map(|f| short(f)).collect();
+    println!("  guards   {}", if places.is_empty() { "nothing".into() } else { places.join("  ") });
+    let drives: Vec<String> = gate.mounts.iter().map(|f| short(f)).collect();
+    println!("  drives   {}", if drives.is_empty() { "none connected".into() } else { drives.join("  ") });
+    match t0.saturating_sub(u64_of(&st, "heartbeat")) {
+        age if age < 180 => println!("  watching for {}", span(t0.saturating_sub(u64_of(&st, "started")))),
+        _ => println!("  {}", c.with("1;31", "The collector is NOT RUNNING. Check: systemctl status spined")),
+    }
+
+    let all: Vec<(ThreatView, &str)> = threats(&events)
+        .into_iter()
+        .filter(|t| t0.saturating_sub(t.ts) < WEEK)
+        .map(|t| {
+            let s = state_now(&t, mode, &gate);
+            (t, s)
+        })
+        .collect();
+    let held = all.iter().filter(|(_, s)| *s == "HELD").count();
+    let open = all.iter().filter(|(t, s)| waiting(t, s)).count();
+    println!(
+        "\n{}   found {}   held {held}   waiting for you {}",
+        c.bold("LAST 7 DAYS"),
+        all.len(),
+        if open > 0 { c.with("1;31", &open.to_string()) } else { "0".into() }
+    );
+    // What needs a decision first, then the newest.
+    let mut list: Vec<&(ThreatView, &str)> = all.iter().collect();
+    list.sort_by_key(|(t, s)| (!waiting(t, s), std::cmp::Reverse(t.ts)));
+    for (t, s) in list.iter().take(8) {
+        println!("  {}", threat_line(&c, t, s));
+    }
+    if list.len() > 8 {
+        println!("  ... {} more: SPINE THREATS", list.len() - 8);
+    }
+
+    let flaws: Vec<&Value> =
+        events.iter().filter(|e| book_of(e) == "flaws" && t0.saturating_sub(u64_of(e, "ts")) < WEEK).collect();
+    if !flaws.is_empty() {
+        println!("\n{}   {}", c.bold("FLAWS"), flaws.len());
+        for e in &flaws[flaws.len().saturating_sub(3)..] {
+            println!("  {}  {} {}", local_time(u64_of(e, "ts")), c.grade(str_of(e, "sev"), 9), printable(str_of(e, "title")));
+        }
+    }
+    match list.iter().find(|(t, s)| waiting(t, s)) {
+        Some((t, _)) => println!("\nNEXT   SPINE SHOW {}", t.id),
+        None => println!("\nBOOKS  SPINE THREATS | ACTIONS | FLAWS | LOG"),
+    }
+    0
+}
+
+/// "-n N", or the default. Err = message already printed.
+fn count(args: &[String], default: usize) -> Result<usize, i32> {
+    match args {
+        [] => Ok(default),
+        [flag, v] if flag == "-n" => v.parse().map_err(|_| {
+            eprintln!("spine: -n needs a number");
+            2
+        }),
+        _ => {
+            eprintln!("spine: unknown option (usage: SPINE LOG [-n N])");
+            Err(2)
+        }
+    }
+}
+
+pub fn threats_book(args: &[String]) -> i32 {
+    let n = match count(args, 30) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let paths = Paths::system();
+    let c = Paint::new();
+    let (mode, gate) = (mode::read(&paths.mode), GateView::read(&paths));
+    let all = threats(&load_events(&paths));
+    for t in &all[all.len().saturating_sub(n)..] {
+        println!("{}  {}", local_time(t.ts), threat_line(&c, t, state_now(t, mode, &gate)));
+    }
+    if all.is_empty() {
+        println!("The book is empty.");
+    }
+    0
+}
+
+fn print_event(c: &Paint, e: &Value) {
+    let head = format!("{}  ", local_time(u64_of(e, "ts")));
+    println!(
+        "{head}{} {:<18} {} {}",
+        c.grade(str_of(e, "sev"), 9),
+        printable(str_of(e, "src")),
+        if u64_of(e, "id") > 0 { id_text(u64_of(e, "id")) } else { String::new() },
+        printable(str_of(e, "title"))
+    );
+    for l in str_of(e, "detail").lines() {
+        println!("{}{}", " ".repeat(28), printable(l));
+    }
+}
+
+/// LOG (book = None), ACTIONS or FLAWS.
+pub fn book(book: Option<&str>, args: &[String]) -> i32 {
+    let n = match count(args, 20) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let c = Paint::new();
+    let all: Vec<Value> =
+        load_events(&Paths::system()).into_iter().filter(|e| book.map_or(true, |b| book_of(e) == b)).collect();
+    for e in &all[all.len().saturating_sub(n)..] {
+        print_event(&c, e);
+    }
+    if all.is_empty() {
+        println!("The book is empty.");
+    }
+    0
+}
+
+fn parse_id(args: &[String]) -> Option<u64> {
+    match args {
+        [a] => a.trim_start_matches('#').parse().ok().filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
+pub fn show(args: &[String]) -> i32 {
+    let Some(id) = parse_id(args) else {
+        eprintln!("usage: SPINE SHOW <number>");
+        return 2;
+    };
+    let paths = Paths::system();
+    let c = Paint::new();
+    let events = load_events(&paths);
+    let Some(e) = events.iter().find(|e| u64_of(e, "id") == id) else {
+        eprintln!("spine: there is no #{id}");
+        return 1;
+    };
+    let Some(t) = threats(&events).into_iter().find(|t| t.id == id) else {
+        print_event(&c, e);
+        return 0;
+    };
+    let state = state_now(&t, mode::read(&paths.mode), &GateView::read(&paths));
+    println!("{}  {} {}", c.bold(&format!("#{id}")), c.grade(t.sev, 9), c.state(state));
+    println!("  when       {}", local_time(t.ts));
+    if t.path.is_empty() {
+        println!("  what       {}", printable(&t.title));
+        for l in t.detail.lines() {
+            println!("             {}", printable(l));
+        }
+    } else {
+        println!("  file       {}", printable(&t.path));
+        println!("  type       {}", printable(&t.kind));
+        for (who, what) in &t.says {
+            println!("  {:<10} says {}", printable(who), printable(what));
+        }
+        if !t.sha256.is_empty() {
+            println!("  SHA-256    {}", printable(&t.sha256));
+        }
+    }
+    for a in events.iter().filter(|a| str_of(a, "src") == "action" && str_of(a, "title").contains(&format!("#{id} "))) {
+        println!("  {}  {}", local_time(u64_of(a, "ts")), printable(str_of(a, "title")));
+    }
+    println!();
+    match state {
+        "HELD" => println!("  It cannot be opened. Delete it like any other file, or if it is a false alarm:\n  sudo SPINE ALLOW {id}"),
+        "OPEN" => println!("  Do not count on a block here: do not open it. Delete it, then: sudo SPINE CLEAR {id}\n  False alarm: sudo SPINE ALLOW {id}"),
+        "GONE" => println!("  The file is no longer there."),
+        "SEEN" => println!("  Was this you (an update, a new program)? Then: sudo SPINE CLEAR {id}"),
+        "ALLOWED" => println!("  You allowed this file. Take it back: sudo SPINE DENY {id}"),
+        _ => println!("  You marked this as dealt with."),
+    }
+    0
+}
+
+/// The gate's own files are readable by everyone, the log by wheel; only root
+/// can change anything.
+fn need_root(what: &str) -> bool {
+    // SAFETY: geteuid never fails.
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    eprintln!("spine: run with sudo: sudo SPINE {what}");
+    false
+}
+
+fn act(hub: &Hub, title: &str) {
+    hub.emit("info", "action", title, "", None);
+}
+
+pub fn set_mode(m: Mode) -> i32 {
+    if !need_root(m.name()) {
+        return 1;
+    }
+    let paths = Paths::system();
+    let old = mode::read(&paths.mode);
+    if let Err(e) = mode::write(&paths.mode, m) {
+        eprintln!("spine: cannot change the mode: {e} (is spine-gate running?)");
+        return 1;
+    }
+    if old != m {
+        act(&Hub::new(paths.clone()), &format!("Mode changed: {} -> {}", old.name(), m.name()));
+    }
+    match m {
+        Mode::Watch => println!("WATCH: everything is reported, nothing is stopped. The next boot starts with HOLD."),
+        Mode::Hold => println!("HOLD: malware cannot be opened in Downloads, Desktop and on USB drives."),
+    }
+    let gate = GateView::read(&paths);
+    if m == Mode::Hold && !gate.ready {
+        println!("WARNING: not blocking right now ({}).", if gate.alive { "the virus scanner is not answering" } else { "the gate is not running" });
+        return 1;
+    }
+    0
+}
+
+/// ALLOW and DENY: this content is (not) a false alarm.
+pub fn permit(args: &[String], allow_it: bool) -> i32 {
+    let word = if allow_it { "ALLOW" } else { "DENY" };
+    let Some(id) = parse_id(args) else {
+        eprintln!("usage: sudo SPINE {word} <number>");
+        return 2;
+    };
+    if !need_root(&format!("{word} {id}")) {
+        return 1;
+    }
+    let paths = Paths::system();
+    let Some(t) = threats(&load_events(&paths)).into_iter().find(|t| t.id == id && !t.path.is_empty()) else {
+        eprintln!("spine: #{id} is not a file in the THREATS book");
+        return 1;
+    };
+    let mut sum = t.sha256.clone();
+    if sum.is_empty() {
+        // Found by a scan that does not record the sum.
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&t.path);
+        match file.and_then(|f: File| allow::sha256(&f)) {
+            Ok(s) => sum = s,
+            Err(e) => {
+                eprintln!("spine: cannot read {}: {e}", printable(&t.path));
+                return 1;
+            }
+        }
+    }
+    let hub = Hub::new(paths.clone());
+    let title = format!("{} #{id} {}", if allow_it { "Allowed" } else { "No longer allowed:" }, t.path);
+    let done = allow::set(&paths.allowed, &sum, allow_it)
+        .and_then(|()| hub.set_status(id, if allow_it { "allowed" } else { "held" }, &title, Some(&sum)));
+    if let Err(e) = done {
+        eprintln!("spine: {e}");
+        return 1;
+    }
+    act(&hub, &title);
+    if allow_it {
+        println!("#{id} can be opened again. Only this exact content is allowed; any change brings the block back.");
+    } else {
+        println!("#{id} is blocked again.");
+    }
+    0
+}
+
+/// CLEAR <number> | ALL: dealt with, stop asking.
+pub fn clear(args: &[String]) -> i32 {
+    let all = matches!(args, [a] if a.eq_ignore_ascii_case("all"));
+    let id = parse_id(args);
+    if !all && id.is_none() {
+        eprintln!("usage: sudo SPINE CLEAR <number> | ALL");
+        return 2;
+    }
+    if !need_root("CLEAR ...") {
+        return 1;
+    }
+    let paths = Paths::system();
+    let hub = Hub::new(paths.clone());
+    let mut n = 0;
+    for t in threats(&load_events(&paths)) {
+        let wanted = t.id > 0 && (Some(t.id) == id || all) && !matches!(t.status.as_str(), "cleared" | "allowed");
+        if !wanted {
+            continue;
+        }
+        if let Err(e) = hub.set_status(t.id, "cleared", &format!("#{} marked as dealt with", t.id), None) {
+            eprintln!("spine: {e}");
+            return 1;
+        }
+        n += 1;
+    }
+    println!("{n} entr{} marked as dealt with. A blocked file stays blocked.", if n == 1 { "y" } else { "ies" });
+    i32::from(n == 0)
+}
+
+/// Technical details: is every part running?
 pub fn status() -> i32 {
     let paths = Paths::system();
-    let st: Value = fs::read(&paths.state)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
+    let (st, g) = (load_json(&paths.state), load_json(&paths.gate));
     println!("SPINE {VERSION}");
 
     match st.get("heartbeat").and_then(Value::as_u64).map(|h| now().saturating_sub(h)) {
         Some(age) if age < 180 => println!("daemon     : running (heartbeat {age}s ago)"),
         _ => println!("daemon     : NOT RUNNING (check: systemctl status spined)"),
     }
+    let gate = GateView::from(&g, now());
+    println!(
+        "gate       : {}, mode {}",
+        match (gate.alive, gate.ready) {
+            (true, true) => "running, scanner ready",
+            (true, false) => "running, SCANNER NOT READY",
+            _ => "NOT RUNNING (check: systemctl status spine-gate)",
+        },
+        mode::read(&paths.mode).name()
+    );
+    println!(
+        "gate count : {} files examined, {} openings blocked, {} too slow, limit {} MB",
+        u64_of(&g, "scanned"),
+        u64_of(&g, "blocked"),
+        u64_of(&g, "slow"),
+        u64_of(&g, "max_mb")
+    );
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });
     if let Some(k) = st.get("kernel").filter(|k| k.is_object()) {
@@ -62,14 +494,13 @@ pub fn status() -> i32 {
 
     let events = load_events(&paths);
     let day_ago = now().saturating_sub(86_400);
-    let counts: Vec<String> = SEV_ORDER
+    let counts: Vec<String> = grade::GRADES
         .iter()
+        .rev()
         .map(|s| {
             let n = events
                 .iter()
-                .filter(|e| {
-                    e.get("ts").and_then(Value::as_u64).unwrap_or(0) >= day_ago && str_of(e, "sev") == *s
-                })
+                .filter(|e| u64_of(e, "ts") >= day_ago && grade::normal(str_of(e, "sev")) == Some(*s))
                 .count();
             format!("{s} {n}")
         })
@@ -77,41 +508,13 @@ pub fn status() -> i32 {
     println!("last 24h   : {}", counts.join("  "));
     println!(
         "counters   : {} module loads seen, {} duplicate events suppressed",
-        st.get("module_loads").and_then(Value::as_u64).unwrap_or(0),
-        st.get("suppressed").and_then(Value::as_u64).unwrap_or(0)
+        u64_of(&st, "module_loads"),
+        u64_of(&st, "suppressed")
     );
-
-    let important: Vec<&Value> = events.iter().filter(|e| str_of(e, "sev") != "info").collect();
-    if !important.is_empty() {
-        println!("\nrecent events:");
-        for e in &important[important.len().saturating_sub(5)..] {
-            print_event(e);
-        }
-    }
-    0
-}
-
-pub fn log(args: &[String]) -> i32 {
-    let mut n = 20usize;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-n" => match it.next().and_then(|v| v.parse().ok()) {
-                Some(v) => n = v,
-                None => {
-                    eprintln!("spine: -n needs a number");
-                    return 2;
-                }
-            },
-            other => {
-                eprintln!("spine: unknown option '{other}' (usage: spine log [-n N])");
-                return 2;
-            }
-        }
-    }
-    let events = load_events(&Paths::system());
-    for e in &events[events.len().saturating_sub(n)..] {
-        print_event(e);
+    if let Ok(b) = fs::read(&paths.events) {
+        let text = String::from_utf8_lossy(&b);
+        let bad = text.lines().filter(|l| !l.trim().is_empty() && parse_line(l).is_none()).count();
+        println!("log        : {} lines, {bad} unreadable (power cuts)", text.lines().count());
     }
     0
 }
@@ -132,7 +535,7 @@ fn write_event(sev: &str, src: &str, title: &str, detail: &str, what: &str) -> i
 }
 
 pub fn test() -> i32 {
-    let code = write_event("notice", "test", "SPINE test event", "Pipeline check: log -> notification", "test");
+    let code = write_event("low", "test", "SPINE test event", "Pipeline check: log -> notification", "test");
     if code == 0 {
         println!("test event written; a notification should appear within a few seconds");
     }
@@ -140,11 +543,58 @@ pub fn test() -> i32 {
 }
 
 /// `spine event <sev> <src> <title> [detail]`: lets other tools report here.
+/// The grade names used until 0.2 (notice, warn, crit) are still accepted.
 pub fn event(args: &[String]) -> i32 {
-    if args.len() < 3 || args.len() > 4 || !SEVERITIES.contains(&args[0].as_str()) {
-        eprintln!("usage: spine event <info|notice|warn|crit> <src> <title> [detail]");
+    if args.len() < 3 || args.len() > 4 || grade::normal(&args[0]).is_none() {
+        eprintln!("usage: spine event <info|low|medium|high|critical> <src> <title> [detail]");
         return 2;
     }
     let detail = args.get(3).map(String::as_str).unwrap_or("");
     write_event(&args[0], &args[1], &args[2], detail, "event ...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view(path: &str, status: &str) -> ThreatView {
+        threats(&[json!({"id":1,"ts":1,"sev":"high","src":"clamav","book":"threats","path":path,"status":status})])
+            .remove(0)
+    }
+
+    fn gate(ready: bool, dir: &str) -> GateView {
+        GateView::from(&json!({"heartbeat":100,"ready":ready,"folders":[dir],"mounts":[]}), 110)
+    }
+
+    #[test]
+    fn never_claims_held_when_it_is_not() {
+        let p = Paths::temp("held");
+        fs::write(&p.state, "x").unwrap();
+        let (file, dir) = (p.state.to_string_lossy().into_owned(), p.state.parent().unwrap().to_string_lossy().into_owned());
+        let t = view(&file, "held");
+        assert_eq!(state_now(&t, Mode::Hold, &gate(true, &dir)), "HELD");
+        assert_eq!(state_now(&t, Mode::Watch, &gate(true, &dir)), "OPEN");
+        assert_eq!(state_now(&t, Mode::Hold, &gate(false, &dir)), "OPEN"); // scanner down
+        assert_eq!(state_now(&t, Mode::Hold, &gate(true, "/elsewhere")), "OPEN"); // not guarded
+        let old = GateView::from(&json!({"heartbeat":100,"ready":true,"folders":[dir]}), 500);
+        assert_eq!(state_now(&t, Mode::Hold, &old), "OPEN"); // gate stopped
+        assert_eq!(state_now(&view(&file, "open"), Mode::Hold, &gate(true, &dir)), "OPEN");
+        assert_eq!(state_now(&view("/no/such/file", "held"), Mode::Hold, &gate(true, &dir)), "GONE");
+        assert_eq!(state_now(&view(&file, "allowed"), Mode::Hold, &gate(true, &dir)), "ALLOWED");
+        assert_eq!(state_now(&view("", ""), Mode::Hold, &gate(true, &dir)), "SEEN");
+    }
+
+    #[test]
+    fn shortens_paths_and_reads_numbers() {
+        assert_eq!(short("/home/m-arts/Downloads/a b"), "~/Downloads/a b");
+        assert_eq!(short("/run/media/m-arts/USB/x\u{1b}[2J"), "/run/media/m-arts/USB/x?[2J");
+        assert_eq!(parse_id(&["#12".into()]), Some(12));
+        assert_eq!(parse_id(&["12".into()]), Some(12));
+        assert_eq!(parse_id(&["0".into()]), None);
+        assert_eq!(parse_id(&["x".into()]), None);
+        assert_eq!(count(&[], 5), Ok(5));
+        assert_eq!(count(&["-n".into(), "7".into()], 5), Ok(7));
+        assert_eq!(count(&["-n".into()], 5), Err(2));
+    }
 }

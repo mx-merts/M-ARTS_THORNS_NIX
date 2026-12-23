@@ -1,9 +1,9 @@
 [package]
 name = "spine"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 authors = ["M-ARTS"]
-description = "SPINE - local security event hub for NixOS (observes and reports, never blocks)"
+description = "SPINE - local security event hub for NixOS (reports everything, can refuse to open malware)"
 license = "CC-BY-NC-SA-4.0"
 repository = "https://github.com/mx-merts/M-ARTS_THORNS_NIX"
 
@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 serde_json = "1"
 libc = "0.2"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = "z"

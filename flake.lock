@@ -19,11 +19,11 @@
     "excalibur-wmi": {
       "flake": false,
       "locked": {
-        "lastModified": 1797928934,
-        "narHash": "sha256-pJE+u4F8Zjsc9RWOespmuM+Sk8YNZOxjl5dh1+xng3c=",
+        "lastModified": 1797960406,
+        "narHash": "sha256-s6xuEp8hnj8j1P22o+QpNPjDsAFiv3942Y37gm0HfCg=",
         "owner": "thekayrasari",
         "repo": "excalibur",
-        "rev": "df92f0fa619609362c9550bcf10ba5cc350f58a9",
+        "rev": "12dc0240502065ee26aef4b7048b58362a1dd699",
         "type": "github"
       },
       "original": {
@@ -82,11 +82,11 @@
         "ski": "ski"
       },
       "locked": {
-        "lastModified": 1797893368,
-        "narHash": "sha256-/faAVq9aNPW79y+BqGkIGwGwAIdDn1AMi+o08VtY6O0=",
+        "lastModified": 1798023666,
+        "narHash": "sha256-Y9gWamk0Cd7N+88E9CG3XyTovix/UsKoY/QODp1dmjE=",
         "owner": "ilyamiro",
         "repo": "serpantinum",
-        "rev": "6e6d8319b0e6ca1a4b366e85b9f6736d835e59b5",
+        "rev": "2696f0bb422b8ab94215ad281804c3321aa4870a",
         "type": "github"
       },
       "original": {

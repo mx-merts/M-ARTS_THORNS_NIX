@@ -1,12 +1,36 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, utils, ... }:
 
 let
   cfg = config.programs.spine;
   spine = pkgs.callPackage ./package.nix { };
+  clam = config.services.clamav.daemon;
 in
 {
-  options.programs.spine.enable =
-    lib.mkEnableOption "SPINE, a local security event hub and notifier";
+  options.programs.spine = {
+    enable = lib.mkEnableOption "SPINE, a local security event hub and notifier";
+
+    folders = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = lib.filter (p: p != cfg.mounts) (clam.settings.OnAccessIncludePath or [ ]);
+      defaultText = lib.literalMD "ClamAV's `OnAccessIncludePath`, without `mounts`";
+      description = "Folders (with everything below them) where malware cannot be opened in HOLD.";
+    };
+
+    mounts = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/media";
+      description = "Every drive mounted below this folder is guarded as well.";
+    };
+
+    maxFileSizeMB = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 25;
+      description = ''
+        Larger files are opened without a check. A higher limit makes the first
+        opening of large files slower.
+      '';
+    };
+  };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ spine ];
@@ -17,13 +41,16 @@ in
       "f /var/lib/spine/events.jsonl 0640 root wheel -"
     ];
 
-    # Root-side collector. Read-only observer: it never blocks or kills anything.
+    # Root-side collector. It only observes: blocking is the job of spine-gate.
     systemd.services.spined = {
       description = "SPINE security event collector";
       wantedBy = [ "multi-user.target" ];
       after = [ "auditd.service" ];
       serviceConfig = {
         ExecStart = "${spine}/bin/spine daemon";
+        # Left behind only when power is cut: the next start then reports
+        # "The last shutdown was not clean" (flaws.rs).
+        ExecStopPost = "${pkgs.coreutils}/bin/rm -f /var/lib/spine/alive";
         Restart = "on-failure";
         RestartSec = 10;
         Nice = 10;
@@ -41,6 +68,54 @@ in
         ProtectControlGroups = true;
         RestrictSUIDSGID = true;
         LockPersonality = true;
+      };
+    };
+
+    # The gate: when a program opens a file in the guarded folders, the kernel
+    # asks this service first (fanotify). In every doubt the file opens; if the
+    # service hangs, the watchdog kills it and the kernel lets everything pass
+    # (gate.rs explains the rules). WATCH / HOLD: sudo SPINE WATCH|HOLD.
+    systemd.services.spine-gate = lib.mkIf clam.enable {
+      description = "SPINE gate: malware cannot be opened (HOLD)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "clamav-daemon.socket" ];
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "notify";
+        NotifyAccess = "main";
+        ExecStart = utils.escapeSystemdExecArgs ([
+          "${spine}/bin/spine" "gate"
+          "--clamd" clam.settings.LocalSocket
+          "--mounts" cfg.mounts
+          "--max-mb" cfg.maxFileSizeMB
+        ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders);
+        Restart = "always";
+        RestartSec = 2;
+        WatchdogSec = 20;
+        # /run/spine: the mode. tmpfs = every boot starts with HOLD; a rebuild
+        # restarts the gate but keeps the mode (Preserve).
+        RuntimeDirectory = "spine";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        # Every waiting program holds one file open.
+        LimitNOFILE = 65536;
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [ "/var/lib/spine" ];
+        ProtectHome = "read-only";
+        PrivateTmp = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        # SYS_ADMIN: fanotify. DAC_READ_SEARCH: the user's files. SYS_PTRACE:
+        # name of the program that asked. FOWNER: read without touching atime.
+        # CHOWN: the log stays readable by wheel.
+        CapabilityBoundingSet = [
+          "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN"
+        ];
       };
     };
 
