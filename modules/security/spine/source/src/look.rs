@@ -198,7 +198,7 @@ fn runs_hidden_code(line: &str) -> bool {
     decodes && (pipes_into(rest, &LANGUAGES) || has_word(&line[..line.len() - rest.len()], &["eval"]))
 }
 
-fn opens_a_shell(line: &str) -> bool {
+pub fn opens_a_shell(line: &str) -> bool {
     let shell = has_word(line, &SHELLS);
     let nc = || after(line, &["nc", "ncat", "netcat"]);
     ((line.contains("/dev/tcp/") || line.contains("/dev/udp/")) && line.contains("sh -i"))

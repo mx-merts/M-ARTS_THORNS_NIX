@@ -38,6 +38,7 @@ mod lkrg;
 mod look;
 mod mode;
 mod notify;
+mod paste;
 mod paths;
 mod quarantine;
 mod state;
@@ -93,7 +94,7 @@ usage: SPINE [command]        (upper or lower case)
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
   daemon, gate, yara, yara-build, yara-scan, fix-worker,
-  notify, decoys";
+  notify, decoys, paste";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -143,6 +144,7 @@ fn main() {
         "fix-worker" => fix::run(rest),
         "notify" => notify::run(),
         "decoys" => decoy::place(rest),
+        "paste" => paste::run(),
         "version" | "--version" | "-v" => {
             println!("spine {VERSION}");
             0

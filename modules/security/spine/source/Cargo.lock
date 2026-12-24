@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "spine"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "libc",
  "serde_json",
