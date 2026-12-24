@@ -28,6 +28,7 @@ use crate::allow;
 use crate::decoy::{self, Alarm, Decoy};
 use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
 use crate::fix;
+use crate::freeze::{self, Outcome, Record, Stopped};
 use crate::look::Look;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
@@ -213,6 +214,8 @@ struct Gate {
     slow: AtomicU64,
     /// Decoys: how many are watched, and is it in the book that one is spoiled?
     decoys: Mutex<(usize, bool)>,
+    /// What was frozen last.
+    frozen: Mutex<Vec<Stopped>>,
     decoys_all: usize,
     reports: Mutex<mpsc::Sender<Report>>,
 }
@@ -497,8 +500,7 @@ impl Gate {
 
 /// Real user of a process (from its status, not from file ownership).
 pub fn uid_of(pid: i32) -> u32 {
-    fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
+    freeze::proc_file(pid, "status")
         .and_then(|s| {
             // "Uid:  real  effective  saved  filesystem"
             s.lines().find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().nth(1)?.parse().ok())
@@ -510,7 +512,7 @@ pub fn program_of(pid: i32) -> String {
     let exe = fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|s| s.trim().to_string());
+    let comm = freeze::proc_file(pid, "comm").map(|s| s.trim().to_string());
     program_name(exe, comm).unwrap_or_else(|| "?".into())
 }
 
@@ -529,6 +531,23 @@ fn program_name(exe: Option<String>, comm: Option<String>) -> Option<String> {
 }
 
 impl decoy::Listener for Gate {
+    fn freeze(&self, pid: i32, owner: u32) -> Option<Outcome> {
+        // Files of root are no decoys: then nobody may be frozen.
+        if owner == 0 || mode::read(&self.paths.mode) != Mode::Fix {
+            return None;
+        }
+        let (trusted, old): (Vec<_>, Vec<_>) = freeze::Record::all(&self.paths).into_iter().partition(|r| r.thawed);
+        let trusted: Vec<Stopped> = trusted.into_iter().flat_map(|r| r.list).collect();
+        let mut stopped = held(&self.frozen);
+        // The records are written a moment later, by another thread.
+        let all: Vec<Stopped> = old.into_iter().flat_map(|r| r.list).chain(stopped.clone()).filter(|s| !trusted.contains(s)).collect();
+        let done = freeze::freeze(pid, owner, &all, &trusted);
+        if let Outcome::Frozen(list) = &done {
+            *stopped = list.clone();
+        }
+        Some(done)
+    }
+
     fn alarm(&self, a: Alarm) {
         self.report(Report::Decoy(a));
     }
@@ -785,7 +804,13 @@ fn write_reports(hub: &Hub, paths: &Paths, folders: &[PathBuf], rx: mpsc::Receiv
                 let key = format!("blocked|{program}|{}", bad.path);
                 hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
             }
-            Report::Decoy(a) => hub.emit(a.grade, "decoy", &a.title, &a.detail, Some((&a.key, 600))),
+            Report::Decoy(a) if a.frozen.is_empty() => hub.emit(a.grade, "decoy", &a.title, &a.detail, Some((&a.key, 600))),
+            Report::Decoy(a) => {
+                let done = hub.put(a.grade, "decoy", &a.title, &a.detail, None, "frozen");
+                if let Err(e) = done.and_then(|id| Record { id, thawed: false, list: a.frozen }.write(paths)) {
+                    eprintln!("spine gate: cannot write down what was frozen: {e}");
+                }
+            }
             Report::Solved(what, until) => hub.solve(|e| {
                 let title = str_of(e, "title");
                 if what.is_empty() { u64_of(e, "ts") < until && FLAWS.contains(&title) } else { title == what }
@@ -804,6 +829,7 @@ fn record(hub: &Hub, b: &BadFile, now_held: bool) -> Option<u64> {
         held: now_held,
         odd: b.odd,
         sha256: b.sha256.clone(),
+        at: util::now(),
     };
     match hub.threat(&t) {
         Ok(Recorded::New(i) | Recorded::NowHeld(i) | Recorded::Known(i)) => Some(i),
@@ -1011,6 +1037,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         blocked: AtomicU64::new(0),
         slow: AtomicU64::new(0),
         decoys: Mutex::default(),
+        frozen: Mutex::default(),
         decoys_all: cfg.decoys.len(),
         reports: Mutex::new(tx),
         paths: paths.clone(),

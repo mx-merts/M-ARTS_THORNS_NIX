@@ -19,6 +19,8 @@ pub struct Paths {
     pub fix: PathBuf,
     /// Exists after FIX has stopped itself.
     pub fix_stopped: PathBuf,
+    /// Programs that were frozen, one file per entry.
+    pub frozen: PathBuf,
     pub gate: PathBuf,
     pub audit_log: PathBuf,
     pub booted_kernel: PathBuf,
@@ -40,6 +42,7 @@ impl Paths {
             mode: run.join("mode"),
             fix: run.join("fix"),
             fix_stopped: run.join("fix-stopped"),
+            frozen: run.join("frozen"),
             gate: run.join("gate.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
             booted_kernel: PathBuf::from("/run/booted-system/kernel"),
@@ -65,6 +68,7 @@ impl Paths {
             mode: dir.join("mode"),
             fix: dir.join("fix"),
             fix_stopped: dir.join("fix-stopped"),
+            frozen: dir.join("frozen"),
             gate: dir.join("gate.json"),
             audit_log: dir.join("audit.log"),
             booted_kernel: dir.join("booted"),

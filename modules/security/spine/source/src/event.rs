@@ -52,6 +52,8 @@ pub struct Threat {
     /// Only suspicious: told, never refused.
     pub odd: bool,
     pub sha256: Option<String>,
+    /// When the witness said so. The journal is read up to half a minute later.
+    pub at: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,13 +167,27 @@ impl Hub {
         detail: &str,
         dedupe: Option<(&str, u64)>,
     ) -> io::Result<()> {
+        self.put(sev, src, title, detail, dedupe, "").map(|_| ())
+    }
+
+    /// Appends one event and gives its number (0 = it has none). `status`: the
+    /// state it starts with, "" = none. "{id}" in the detail becomes the number.
+    pub fn put(
+        &self,
+        sev: &str,
+        src: &str,
+        title: &str,
+        detail: &str,
+        dedupe: Option<(&str, u64)>,
+        status: &str,
+    ) -> io::Result<u64> {
         let now = util::now();
         if let Some((key, window)) = dedupe {
             let mut inner = self.inner();
             if let Some(prev) = inner.last_seen.get(key) {
                 if now.saturating_sub(*prev) < window {
                     inner.suppressed += 1;
-                    return Ok(());
+                    return Ok(0);
                 }
             }
             inner.last_seen.insert(key.to_string(), now);
@@ -187,10 +203,17 @@ impl Hub {
             rec["book"] = json!(book);
         }
         // Only what can be looked up (SPINE SHOW) or decided gets a number.
+        let mut id = 0;
         if matches!(book, "threats" | "flaws") {
-            rec["id"] = json!(next_id(&read_events(&self.paths.events).unwrap_or_default()));
+            id = next_id(&read_events(&self.paths.events).unwrap_or_default());
+            rec["id"] = json!(id);
+            rec["detail"] = json!(detail.replace("{id}", &id.to_string()));
         }
-        append(&self.paths.events, &rec)
+        if !status.is_empty() {
+            rec["status"] = json!(status);
+        }
+        append(&self.paths.events, &rec)?;
+        Ok(id)
     }
 
     /// Like `try_emit`, but a write failure is only logged (daemon use).
@@ -225,11 +248,17 @@ impl Hub {
             if old.odd != t.odd {
                 continue;
             }
+            // An old line of the journal about a file that has been dealt with
+            // since: no new threat. (Within the same second only the gate knows.)
+            let dealt_with = matches!(old.status.as_str(), "cleared" | "quarantined" | "deleted");
+            if dealt_with && (t.at < old.changed || (t.at == old.changed && t.sha256.is_none())) {
+                return Ok(Recorded::Known(old.id));
+            }
             // Allowed by the user: never report this content again.
             if old.status == "allowed" {
                 return Ok(Recorded::Known(old.id));
             }
-            if matches!(old.status.as_str(), "cleared" | "quarantined" | "deleted") || now.saturating_sub(old.ts) > SAME_THREAT {
+            if dealt_with || now.saturating_sub(old.ts) > SAME_THREAT {
                 break; // back again: a new entry
             }
             if t.held && old.status == "open" {
@@ -345,6 +374,8 @@ pub struct ThreatView {
     /// 0 for entries from before 0.3.
     pub id: u64,
     pub ts: u64,
+    /// When its status changed last.
+    pub changed: u64,
     pub sev: &'static str,
     pub title: String,
     pub detail: String,
@@ -352,8 +383,8 @@ pub struct ThreatView {
     pub path: String,
     pub sha256: String,
     pub says: Vec<(String, String)>,
-    /// open, held, suspect, allowed, cleared, quarantined, deleted, or "seen"
-    /// (not a file: nothing to block)
+    /// open, held, suspect, allowed, cleared, quarantined, deleted, frozen (a
+    /// program), or "seen" (not a file: nothing to block)
     pub status: String,
     pub odd: bool,
 }
@@ -365,6 +396,7 @@ pub fn threats(events: &[Value]) -> Vec<ThreatView> {
         if let Some(id) = e.get("ref").and_then(Value::as_u64) {
             if let Some(t) = at.get(&id).and_then(|i| out.get_mut(*i)) {
                 t.status = str_of(e, "status").to_string();
+                t.changed = u64_of(e, "ts");
                 if !str_of(e, "sha256").is_empty() {
                     t.sha256 = str_of(e, "sha256").to_string();
                 }
@@ -394,6 +426,7 @@ pub fn threats(events: &[Value]) -> Vec<ThreatView> {
         out.push(ThreatView {
             id,
             ts: u64_of(e, "ts"),
+            changed: u64_of(e, "ts"),
             sev: grade::normal(str_of(e, "sev")).unwrap_or("medium"),
             title: str_of(e, "title").into(),
             detail: str_of(e, "detail").into(),
@@ -482,6 +515,7 @@ mod tests {
             held,
             odd: false,
             sha256: held.then(|| "aa".to_string()),
+            at: util::now(),
         }
     }
 
@@ -560,6 +594,35 @@ mod tests {
         // Cleared and back again: a new entry.
         gate.set_status(2, "cleared", "x", None).unwrap();
         assert_eq!(gate.threat(&virus("/d/b.exe", true)).unwrap(), Recorded::New(4));
+    }
+
+    #[test]
+    fn an_old_line_of_the_journal_is_no_new_threat() {
+        // 24 Dec 2026: #19 went into quarantine, and half a minute later the line
+        // ClamAV had written before made it #20 as well.
+        for done in ["quarantined", "deleted", "cleared"] {
+            let p = Paths::temp("late");
+            let hub = Hub::new(p.clone());
+            let early = |held| Threat { at: util::now() - 20, ..virus("/d/a.exe", held) };
+            assert_eq!(hub.threat(&early(true)).unwrap(), Recorded::New(1));
+            hub.set_status(1, done, "x", None).unwrap();
+            assert_eq!(hub.threat(&early(false)).unwrap(), Recorded::Known(1), "{done}");
+            assert_eq!(threats(&read_events(&p.events).unwrap())[0].status, done);
+            // Back again, seen now: that is a new one.
+            let later = Threat { at: util::now() + 5, ..virus("/d/a.exe", false) };
+            assert_eq!(hub.threat(&later).unwrap(), Recorded::New(2), "{done}");
+        }
+    }
+
+    #[test]
+    fn put_gives_the_number_and_the_state() {
+        let p = Paths::temp("put");
+        let hub = Hub::new(p.clone());
+        assert_eq!(hub.put("critical", "decoy", "A", "sudo SPINE THAW {id}", None, "frozen").unwrap(), 1);
+        assert_eq!(hub.put("info", "action", "B", "{id}", None, "").unwrap(), 0);
+        let ev = read_events(&p.events).unwrap();
+        assert_eq!((str_of(&ev[0], "detail"), str_of(&ev[1], "detail")), ("sudo SPINE THAW 1", "{id}"));
+        assert_eq!(threats(&ev)[0].status, "frozen");
     }
 
     #[test]

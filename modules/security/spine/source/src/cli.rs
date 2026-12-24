@@ -5,6 +5,7 @@ use crate::allow;
 use crate::ask;
 use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_of, threats, u64_of, Hub, ThreatView};
 use crate::fix;
+use crate::freeze::{self, Record};
 use crate::grade;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
@@ -68,7 +69,7 @@ impl Paint {
         let t = format!("{s:<7}");
         match s {
             "HELD" | "JAILED" => self.with("32", &t),
-            "OPEN" => self.with("1;31", &t),
+            "OPEN" | "FROZEN" => self.with("1;31", &t),
             "SUSPECT" => self.with("33", &t),
             _ => t,
         }
@@ -117,6 +118,7 @@ fn state_now(t: &ThreatView, mode: Mode, gate: &GateView) -> &'static str {
         "cleared" => return "CLEARED",
         "quarantined" => return "JAILED",
         "deleted" => return "DELETED",
+        "frozen" => return "FROZEN",
         "seen" => return "SEEN",
         _ => {}
     }
@@ -158,9 +160,21 @@ fn threat_line(c: &Paint, t: &ThreatView, state: &str) -> String {
     format!("{:<5} {} {} {what}", id_text(t.id), c.grade(t.sev, 9), c.state(state))
 }
 
+/// The THREATS book as it is now: what was frozen may have ended meanwhile, and
+/// after a restart nothing is frozen any more.
+fn threats_now(paths: &Paths, events: &[Value]) -> Vec<ThreatView> {
+    let mut all = threats(events);
+    for t in all.iter_mut().filter(|t| t.status == "frozen") {
+        if !Record::read(paths, t.id).is_some_and(|r| freeze::still_frozen(&r.list)) {
+            t.status = "seen".into();
+        }
+    }
+    all
+}
+
 /// Needs a decision: real trouble that nothing stopped and nobody dealt with.
 fn waiting(t: &ThreatView, state: &str) -> bool {
-    t.id > 0 && matches!(state, "OPEN" | "SEEN") && grade::rank(t.sev) >= grade::rank("medium")
+    t.id > 0 && matches!(state, "OPEN" | "SEEN" | "FROZEN") && grade::rank(t.sev) >= grade::rank("medium")
 }
 
 /// Events from before 0.3 have no number and need no decision: those that say
@@ -216,7 +230,7 @@ pub fn report() -> i32 {
         _ => println!("  {}", c.with("1;31", "The collector is NOT RUNNING. Check: systemctl status spined")),
     }
 
-    let all: Vec<(ThreatView, &str)> = threats(&events)
+    let all: Vec<(ThreatView, &str)> = threats_now(&paths, &events)
         .into_iter()
         .filter(|t| t0.saturating_sub(t.ts) < WEEK)
         .map(|t| {
@@ -282,7 +296,7 @@ pub fn threats_book(args: &[String]) -> i32 {
     let paths = Paths::system();
     let c = Paint::new();
     let (mode, gate) = (mode::read(&paths.mode), GateView::read(&paths));
-    let all = threats(&load_events(&paths));
+    let all = threats_now(&paths, &load_events(&paths));
     for t in &all[all.len().saturating_sub(n)..] {
         println!("{}  {}", local_time(t.ts), threat_line(&c, t, state_now(t, mode, &gate)));
     }
@@ -346,7 +360,7 @@ pub fn show(args: &[String]) -> i32 {
         eprintln!("spine: there is no #{id}");
         return 1;
     };
-    let Some(t) = threats(&events).into_iter().find(|t| t.id == id) else {
+    let Some(t) = threats_now(&paths, &events).into_iter().find(|t| t.id == id) else {
         let status = statuses(&events).get(&id).copied().unwrap_or("");
         print_event(&c, e, status);
         if status.is_empty() {
@@ -388,6 +402,11 @@ pub fn show(args: &[String]) -> i32 {
             println!("  False alarm, put it back: sudo SPINE RESTORE {id}\n  Delete it for good: sudo SPINE DELETE {id}");
         }
         "DELETED" => println!("  You deleted it."),
+        "FROZEN" => {
+            println!("  It stands still and cannot change anything. Do not log out or restart before you have decided.");
+            println!("  You know this program, it was no attack:  sudo SPINE THAW {id}");
+            println!("  You do not know it, end it:               sudo SPINE END {id}");
+        }
         "SUSPECT" => println!(
             "  Only suspicious: SPINE did not block it, and it may be harmless.\n  \
              If you do not know where it came from: sudo SPINE QUARANTINE {id}   Fine? sudo SPINE ALLOW {id}"
@@ -712,6 +731,73 @@ pub fn delete(args: &[String]) -> i32 {
     }
 }
 
+/// The frozen programs of an entry. Err = message already printed.
+fn frozen(paths: &Paths, args: &[String], word: &str) -> Result<Record, i32> {
+    let Some(id) = parse_id(args) else {
+        eprintln!("usage: sudo SPINE {word} <number>");
+        return Err(2);
+    };
+    if !need_root(&format!("{word} {id}")) {
+        return Err(1);
+    }
+    match Record::read(paths, id) {
+        Some(r) if !r.thawed && freeze::still_frozen(&r.list) => Ok(r),
+        _ => {
+            eprintln!("spine: nothing is frozen because of #{id}");
+            Err(1)
+        }
+    }
+}
+
+/// THAW <number>: no attack. It goes on, and is not frozen a second time.
+pub fn thaw(args: &[String]) -> i32 {
+    let paths = Paths::system();
+    let mut r = match frozen(&paths, args, "THAW") {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let (id, who) = (r.id, freeze::names(&r.list));
+    // Written first: it may touch the next decoy at once.
+    r.thawed = true;
+    if let Err(e) = r.write(&paths) {
+        eprintln!("spine: {e}");
+        return 1;
+    }
+    let n = freeze::wake(&r.list, libc::SIGCONT);
+    let hub = Hub::new(paths);
+    act(&hub, &format!("Thawed #{id} {who}"));
+    if let Err(e) = hub.set_status(id, "cleared", &format!("#{id} goes on"), None) {
+        eprintln!("spine: {e}");
+    }
+    println!("#{id} goes on: {}  ({n} of {} processes)", printable(&who), r.list.len());
+    println!("  The changed decoy is no longer watched. Delete it; a fresh one comes at the next login.");
+    0
+}
+
+/// END <number>: kills what is frozen, after a "yes".
+pub fn end(args: &[String]) -> i32 {
+    let paths = Paths::system();
+    let r = match frozen(&paths, args, "END") {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let (id, who) = (r.id, freeze::names(&r.list));
+    println!("End for good: {}", printable(&who));
+    println!("What it has not saved is lost. Type yes to end it:");
+    if !quarantine::confirmed() {
+        println!("Nothing was ended. It is still frozen.");
+        return 1;
+    }
+    let n = freeze::wake(&r.list, libc::SIGKILL);
+    let hub = Hub::new(paths);
+    act(&hub, &format!("Ended #{id} {who}"));
+    if let Err(e) = hub.set_status(id, "cleared", &format!("#{id} was ended"), None) {
+        eprintln!("spine: {e}");
+    }
+    println!("#{id} is ended ({n} of {} processes). Its files are still there: SPINE SHOW {id}", r.list.len());
+    0
+}
+
 /// CLEAR <number> | ALL: dealt with, stop asking.
 pub fn clear(args: &[String]) -> i32 {
     let all = matches!(args, [a] if a.eq_ignore_ascii_case("all"));
@@ -726,7 +812,7 @@ pub fn clear(args: &[String]) -> i32 {
     let paths = Paths::system();
     let hub = Hub::new(paths.clone());
     let events = load_events(&paths);
-    let open = threats(&events).into_iter().filter(|t| !matches!(t.status.as_str(), "cleared" | "allowed" | "quarantined" | "deleted")).map(|t| t.id);
+    let open = threats_now(&paths, &events).into_iter().filter(|t| !matches!(t.status.as_str(), "cleared" | "allowed" | "quarantined" | "deleted" | "frozen")).map(|t| t.id);
     let ids: Vec<u64> = open.chain(open_flaws(&events).into_iter().map(|e| u64_of(e, "id"))).collect();
     let mut n = 0;
     for i in ids {
@@ -738,6 +824,11 @@ pub fn clear(args: &[String]) -> i32 {
             return 1;
         }
         n += 1;
+    }
+    // Cleared, it would stand still for ever, and nobody would know why.
+    if let Some(i) = id.filter(|i| n == 0 && Record::read(&paths, *i).is_some_and(|r| !r.thawed && freeze::still_frozen(&r.list))) {
+        eprintln!("spine: #{i} is still frozen. First: sudo SPINE THAW {i} or sudo SPINE END {i}");
+        return 1;
     }
     println!("{n} entr{} marked as dealt with. A blocked file stays blocked.", if n == 1 { "y" } else { "ies" });
     i32::from(n == 0)
@@ -896,6 +987,8 @@ mod tests {
         assert_eq!(state_now(&view("/no/such/file", "held"), Mode::Hold, &gate(true, &dir)), "GONE");
         assert_eq!(state_now(&view(&file, "suspect"), Mode::Hold, &gate(true, &dir)), "SUSPECT");
         assert!(!waiting(&view(&file, "suspect"), "SUSPECT")); // told, but nothing to decide
+        assert_eq!(state_now(&view("", "frozen"), Mode::Hold, &gate(true, &dir)), "FROZEN");
+        assert!(waiting(&view("", "frozen"), "FROZEN"));
         assert_eq!(state_now(&view(&file, "allowed"), Mode::Hold, &gate(true, &dir)), "ALLOWED");
         assert_eq!(state_now(&view("", ""), Mode::Hold, &gate(true, &dir)), "SEEN");
     }

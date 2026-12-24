@@ -5,7 +5,8 @@
 //!
 //! It sees and reports everything. In HOLD (the default) it also refuses to
 //! open a file that a scanner calls malware, in FIX it also moves it into
-//! quarantine. Only a command of the user deletes a file; nothing is ever killed.
+//! quarantine, and freezes a program that rewrites a decoy. Only a command of the
+//! user deletes a file or ends a program.
 //!
 //!   SPINE            report
 //!   spine daemon     root service: audit log, ClamAV journal, LKRG, system state
@@ -29,6 +30,7 @@ mod engine;
 mod event;
 mod fix;
 mod flaws;
+mod freeze;
 mod gate;
 mod grade;
 mod kernel;
@@ -65,7 +67,8 @@ usage: SPINE [command]        (upper or lower case)
   modes           (sudo; every boot starts with HOLD)
   WATCH           report everything, stop nothing
   HOLD            also refuse to open malware
-  FIX             also move what is surely malware into quarantine
+  FIX             also move what is surely malware into quarantine, and freeze a
+                  program that rewrites a decoy
 
   decisions       (sudo)
   ALLOW <number>  false alarm: let this exact file through
@@ -78,6 +81,10 @@ usage: SPINE [command]        (upper or lower case)
                   (QUARANTINE <number> FILE: never the folder)
   RESTORE <number>      false alarm: put it back and allow it
   DELETE <number>       delete it for good; asks first
+
+  frozen programs (sudo)
+  THAW <number>   it was no attack: let it go on, and do not freeze it again
+  END <number>    end it for good; asks first
 
   STATUS          is every part running?
   TEST            (sudo) write a test event
@@ -123,6 +130,8 @@ fn main() {
         "quarantine" => cli::quarantine(rest),
         "restore" => cli::restore(rest),
         "delete" => cli::delete(rest),
+        "thaw" => cli::thaw(rest),
+        "end" => cli::end(rest),
         "status" => cli::status(),
         "test" => cli::test(),
         "event" => cli::event(rest),

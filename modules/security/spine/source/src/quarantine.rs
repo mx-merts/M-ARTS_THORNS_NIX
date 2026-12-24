@@ -921,6 +921,7 @@ mod tests {
                 held: true,
                 odd: false,
                 sha256: Some(allow::sha256(&File::open(p).unwrap()).unwrap()),
+                at: util::now(),
             };
             match self.hub.threat(&t).unwrap() {
                 event::Recorded::New(id) => id,

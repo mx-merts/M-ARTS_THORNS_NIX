@@ -131,10 +131,11 @@ in
         LockPersonality = true;
         RestrictAddressFamilies = [ "AF_UNIX" ];
         # SYS_ADMIN: fanotify. DAC_READ_SEARCH: the user's files. SYS_PTRACE:
-        # name of the program that asked. FOWNER: read without touching atime.
-        # CHOWN: the log stays readable by wheel.
+        # name of the program that asked. KILL: freeze a program that rewrites a
+        # decoy (FIX); a service of its own would come too late. FOWNER: read
+        # without touching atime. CHOWN: the log stays readable by wheel.
         CapabilityBoundingSet = [
-          "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN"
+          "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_KILL" "CAP_FOWNER" "CAP_CHOWN"
         ];
       };
     };

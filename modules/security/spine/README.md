@@ -1,4 +1,4 @@
-# SPINE-0.5.2 — Security Spine
+# SPINE-0.5.3 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well. SKIN watches the network, NERV the hardware.
 
@@ -22,6 +22,8 @@ SPINE QUARANTINE       # what is locked away
 sudo SPINE QUARANTINE 12   # lock it away
 sudo SPINE RESTORE 12      # false alarm: put it back and allow it
 sudo SPINE DELETE 12       # delete it for good, asks first
+sudo SPINE THAW 12         # a frozen program: no attack, let it go on
+sudo SPINE END 12          # a frozen program: end it, asks first
 ```
 
 Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
@@ -38,7 +40,7 @@ Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
 
 The type of a virus is read from the name of its signature (`grade.rs`). A name is only a hint and can be wrong. The old names used by other tools (`notice`, `warn`, `crit`) are accepted.
 
-States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspicious, not blocked · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `JAILED` in quarantine · `DELETED` you deleted it · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
+States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspicious, not blocked · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `JAILED` in quarantine · `DELETED` you deleted it · `FROZEN` a program that stands still and waits for you · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
 
 ## The gate (`spine-gate`)
 
@@ -102,6 +104,7 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 | Unwanted program (LOW), a file that only mentions the address of a malware site, a guess of ClamAV (`Heuristics`) | Blocks and reports, the file stays |
 | Anything on a USB drive | Blocks and reports, the drive is not changed |
 | Suspicious (`SUSPECT`), or found only by the weekly scan | Reports |
+| A program that rewrites a decoy | Freezes it, see below |
 
 - **It waits:** until nobody writes to the file and nothing in its folder is newer than 10 seconds, so a download or an unpacking can finish. The file is blocked all the time.
 - **It stops itself:** after 10 files in an hour. Broken signature lists of other scanners have already quarantined hundreds of good files. It then only blocks, says so, and goes on after another `sudo SPINE FIX`.
@@ -121,7 +124,17 @@ Ransomware takes every document and picture it finds. Five ordinary looking file
 | One is deleted or moved | MEDIUM: was it you? |
 | Opened, read, copied | Nothing |
 
-SPINE only reports; it does not stop the program. It is no guarantee either: ransomware that skips these files or folders is not seen. The files open normally, are made by `decoys/make.py` and contain nothing private. A missing one comes back at the next login; a file of yours with the same name is never touched. Watching costs nothing while nothing happens. Off: `programs.spine.decoys.enable = false`.
+### Frozen programs
+
+In `FIX`, a CRITICAL alarm also **freezes** the program (`SIGSTOP`), with the script it belongs to and everything it started. In `HOLD` and `WATCH` it is only reported. Frozen is not ended: the program keeps its memory, and with some ransomware the key is in there.
+
+- `sudo SPINE THAW 12`: it was no attack. The program goes on as if nothing had happened and is not frozen again.
+- `sudo SPINE END 12`: ends it, after you type `yes`. Its files stay where they are.
+- **Never frozen:** programs of root or of another user, the desktop, terminals, and the shell you type into. A name is not enough for that: the program has to come from a THORNS generation. These cases are only reported.
+- **It can hit your own program:** open a decoy in LibreOffice and save it, and LibreOffice stands still until you thaw it.
+- **What it cannot do:** save the files that were encrypted before the first decoy, stop a program that has already ended, or find a part of it that has cut every tie to the rest. Do not log out before you have decided: that wakes frozen programs up.
+
+It is no guarantee: ransomware that skips these files or folders is not seen. The files open normally, are made by `decoys/make.py` and contain nothing private. A missing one comes back at the next login; a file of yours with the same name is never touched. Watching costs nothing while nothing happens. Off: `programs.spine.decoys.enable = false`.
 
 ## SPINE ASK
 
@@ -158,10 +171,10 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/gate.rs` | The gate |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
-| `source/src/decoy.rs`, `ask.rs` | Decoys, VirusTotal |
+| `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (98 tests).
+Tests: `cd source && cargo test` (109 tests).

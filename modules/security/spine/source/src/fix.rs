@@ -262,6 +262,7 @@ mod tests {
                 held: !odd,
                 odd,
                 sha256: Some(allow::sha256(&File::open(&p).unwrap()).unwrap()),
+                at: now(),
             };
             let Ok(Recorded::New(id)) = self.hub.threat(&t) else { panic!("not new") };
             if asked {

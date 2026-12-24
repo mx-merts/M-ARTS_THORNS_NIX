@@ -7,14 +7,15 @@
 //!   two of them gone within a minute     CRITICAL
 //!   one of them deleted or moved         MEDIUM (it may have been the user)
 //!
-//! Reading, copying or opening them is no event at all. SPINE only reports here;
-//! it does not stop the program.
+//! Reading, copying or opening them is no event at all. In FIX, a CRITICAL one
+//! also freezes the program (freeze.rs); otherwise SPINE only reports.
 //!
 //! They are real files that open normally, because some ransomware skips what
 //! does not look like a user's file. `spine decoys` (a service of the user's
 //! session) puts them there and never overwrites anything; the gate watches.
 
 use crate::allow;
+use crate::freeze::{self, Outcome, Stopped};
 use crate::gate::{program_of, uid_of};
 use crate::util::{printable, uname};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -153,6 +154,8 @@ pub struct Alarm {
     pub detail: String,
     /// The same alarm is not repeated for a while.
     pub key: String,
+    /// What was frozen because of it.
+    pub frozen: Vec<Stopped>,
 }
 
 /// Remembers what disappeared lately, to tell a mistake from an attack.
@@ -188,7 +191,7 @@ struct Program {
 const INTERPRETERS: [&str; 9] = ["sh", "bash", "dash", "zsh", "fish", "python", "perl", "node", "ruby"];
 
 fn parent_script(pid: i32) -> Option<(i32, String)> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let status = freeze::proc_file(pid, "status")?;
     let parent: i32 = status.lines().find_map(|l| l.strip_prefix("PPid:")?.trim().parse().ok())?;
     let name = program_of(parent);
     let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
@@ -200,8 +203,7 @@ impl Program {
         if pid <= 0 {
             return None;
         }
-        let command = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        let command: String = String::from_utf8_lossy(&command).trim_end_matches('\0').replace('\0', " ").chars().take(200).collect();
+        let command: String = freeze::proc_file(pid, "cmdline")?.trim_end_matches('\0').replace('\0', " ").chars().take(200).collect();
         Some(Program {
             pid,
             name: program_of(pid),
@@ -213,7 +215,7 @@ impl Program {
     }
 }
 
-fn alarm(grade: &'static str, what: What, path: &Path, by: Option<&Program>) -> Alarm {
+fn alarm(grade: &'static str, what: What, path: &Path, by: Option<&Program>, ice: Option<Outcome>) -> Alarm {
     let title = match (what, grade) {
         (What::Changed, _) => "Something is rewriting your files (a decoy was changed)",
         (What::Gone, "critical") => "Something is removing your files (several decoys are gone)",
@@ -228,18 +230,28 @@ fn alarm(grade: &'static str, what: What, path: &Path, by: Option<&Program>) -> 
                 detail += &format!("started by {name} (process {pid})\n");
                 freeze += &format!(" {pid}");
             }
-            if grade == "critical" {
+            if grade == "critical" && ice.is_none() {
                 detail += &format!("Not you? Freeze it, nothing gets lost: sudo kill -STOP {freeze}");
             }
         }
         None => detail += "SPINE could not see which program it was; it may still be running\n",
+    }
+    let mut frozen = Vec::new();
+    match ice {
+        Some(Outcome::Frozen(list)) => {
+            detail += &format!("FROZEN, nothing gets lost: {}\n", freeze::names(&list));
+            detail += "Go on: sudo SPINE THAW {id}\nEnd it: sudo SPINE END {id}";
+            frozen = list;
+        }
+        Some(Outcome::Not(why)) => detail += &format!("NOT frozen: {why}"),
+        Some(Outcome::Already) | None => {}
     }
     if grade != "critical" {
         detail += "Was it you? Then all is well. It comes back at the next login";
     }
     let detail = detail.lines().filter(|l| !l.is_empty()).map(printable).collect::<Vec<_>>().join("\n");
     let who = by.map_or("?", |p| p.name.as_str());
-    Alarm { grade, title: title.into(), detail, key: format!("decoy|{grade}|{what:?}|{who}") }
+    Alarm { grade, title: title.into(), detail, key: format!("decoy|{grade}|{what:?}|{who}"), frozen }
 }
 
 /// One watched decoy. Each has its own fanotify group, so an event needs no
@@ -317,6 +329,9 @@ impl Watched {
 
 /// What the gate wants to hear.
 pub trait Listener {
+    /// Freezes the program and its family. None = not wanted in this mode.
+    /// `owner`: whose files the decoys are.
+    fn freeze(&self, pid: i32, owner: u32) -> Option<Outcome>;
     fn alarm(&self, a: Alarm);
     /// How many of them are watched, and the ones that are not the original.
     fn state(&self, watched: usize, spoiled: &BTreeSet<PathBuf>);
@@ -375,9 +390,15 @@ pub fn watch(all: &[Decoy], record: &Path, out: &impl Listener) -> ! {
             if what == What::Changed {
                 told.insert(w.decoy.path.clone());
             }
-            let by = Program::of(pid);
             let grade = memory.weigh(Instant::now(), what, &w.decoy.path);
-            out.alarm(alarm(grade, what, &w.decoy.path, by.as_ref()));
+            // First of all: every moment is another file.
+            let owner = w.decoy.path.parent().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| m.uid());
+            let ice = if grade == "critical" && pid > 0 { out.freeze(pid, owner) } else { None };
+            if matches!(ice, Some(Outcome::Already)) {
+                return false; // what it did before it stood still
+            }
+            let by = Program::of(pid);
+            out.alarm(alarm(grade, what, &w.decoy.path, by.as_ref(), ice));
             false // has done its duty; watched again once the original is back
         });
     }
@@ -448,11 +469,18 @@ mod tests {
     #[test]
     fn says_who_did_it_and_what_to_do() {
         let me = Program::of(std::process::id() as i32).unwrap();
-        let a = alarm("critical", What::Changed, Path::new("/d/a\n.pdf"), Some(&me));
+        let a = alarm("critical", What::Changed, Path::new("/d/a\n.pdf"), Some(&me), None);
         assert!(a.detail.contains(&format!("sudo kill -STOP {}", me.pid)), "{}", a.detail);
-        let a = alarm("medium", What::Gone, Path::new("/d/a.pdf"), None);
+        let a = alarm("medium", What::Gone, Path::new("/d/a.pdf"), None, None);
         assert!(!a.detail.contains("STOP") && a.detail.contains("could not see"));
         assert!(Program::of(0).is_none());
+
+        // Frozen by SPINE: no advice to do it by hand, but how to undo it.
+        let list = vec![Stopped { pid: me.pid, start: 1, name: "x".into() }];
+        let a = alarm("critical", What::Changed, Path::new("/d/a.pdf"), Some(&me), Some(Outcome::Frozen(list.clone())));
+        assert!(a.detail.contains("THAW {id}") && !a.detail.contains("kill -STOP") && a.frozen == list, "{}", a.detail);
+        let a = alarm("critical", What::Changed, Path::new("/d/a.pdf"), Some(&me), Some(Outcome::Not("it is a test")));
+        assert!(a.detail.ends_with("NOT frozen: it is a test") && a.frozen.is_empty(), "{}", a.detail);
 
         // A script that uses tools: the script is what has to be stopped.
         let mut sh = std::process::Command::new("sh").args(["-c", "sleep 5 & echo $!; wait"])
@@ -462,7 +490,7 @@ mod tests {
         let tool: i32 = line.trim().parse().unwrap();
         let p = Program::of(tool).unwrap();
         assert_eq!(p.script.as_ref().map(|s| s.0), Some(sh.id() as i32));
-        let a = alarm("critical", What::Gone, Path::new("/d/a.pdf"), Some(&p));
+        let a = alarm("critical", What::Gone, Path::new("/d/a.pdf"), Some(&p), None);
         assert!(a.detail.contains(&format!("kill -STOP {tool} {}", sh.id())), "{}", a.detail);
         // SAFETY: both were started right here.
         unsafe { libc::kill(tool, libc::SIGKILL) };

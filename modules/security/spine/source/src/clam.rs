@@ -11,6 +11,7 @@
 
 use crate::event::{Hub, Threat};
 use crate::grade;
+use crate::util;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -28,6 +29,8 @@ const NEAR: Duration = Duration::from_secs(15);
 pub struct Hit {
     pub path: Option<String>,
     pub name: String,
+    /// When ClamAV wrote it, not when it is read here.
+    pub at: u64,
 }
 
 /// Returns the detection in this journal entry, if it is one.
@@ -35,7 +38,8 @@ fn detection(v: &Value) -> Option<Hit> {
     let msg = v.get("MESSAGE")?.as_str()?.trim(); // binary messages are arrays: skipped
     let (path, name) = msg.strip_suffix(" FOUND")?.rsplit_once(": ")?;
     let path = path.starts_with('/').then(|| path.to_string());
-    Some(Hit { path, name: name.to_string() })
+    let at = v.get("__REALTIME_TIMESTAMP").and_then(Value::as_str).and_then(|t| t.parse::<u64>().ok());
+    Some(Hit { path, name: name.to_string(), at: at.map_or_else(util::now, |us| us / 1_000_000) })
 }
 
 /// Decides which waiting lines are due: a line without a path is dropped when
@@ -60,7 +64,7 @@ impl Merger {
         while self.waiting.front().is_some_and(|(t, _)| *t <= now) {
             let Some((_, h)) = self.waiting.pop_front() else { break };
             let named = self.with_path.get(&h.name).is_some_and(|t| now.duration_since(*t) < NEAR);
-            if (h.path.is_some() || !named) && !out.contains(&h) {
+            if (h.path.is_some() || !named) && !out.iter().any(|o| (&o.path, &o.name) == (&h.path, &h.name)) {
                 out.push(h);
             }
         }
@@ -78,6 +82,7 @@ fn record(hub: &Hub, h: Hit) {
         held: false,
         odd: false,
         sha256: None,
+        at: h.at,
     };
     if let Err(e) = hub.threat(&t) {
         eprintln!("spine: cannot record a threat: {e}");
@@ -143,7 +148,7 @@ mod tests {
     use super::*;
 
     fn hit(path: Option<&str>, name: &str) -> Hit {
-        Hit { path: path.map(String::from), name: name.into() }
+        Hit { path: path.map(String::from), name: name.into(), at: 7 }
     }
 
     fn detection(line: &str) -> Option<Hit> {
@@ -152,12 +157,13 @@ mod tests {
 
     #[test]
     fn recognises_detections_only() {
-        let line = r#"{"MESSAGE":"/home/m-arts/Downloads/eicar.test: Eicar-Test-Signature FOUND","_PID":"1"}"#;
+        let line = r#"{"MESSAGE":"/home/m-arts/Downloads/eicar.test: Eicar-Test-Signature FOUND","_PID":"1","__REALTIME_TIMESTAMP":"7900000"}"#;
         assert_eq!(
             detection(line).unwrap(),
             hit(Some("/home/m-arts/Downloads/eicar.test"), "Eicar-Test-Signature")
         );
-        assert_eq!(detection(r#"{"MESSAGE":"fd[12]: Win.Trojan.A-1 FOUND"}"#).unwrap(), hit(None, "Win.Trojan.A-1"));
+        let fd = r#"{"MESSAGE":"fd[12]: Win.Trojan.A-1 FOUND","__REALTIME_TIMESTAMP":"7000001"}"#;
+        assert_eq!(detection(fd).unwrap(), hit(None, "Win.Trojan.A-1"));
         assert!(detection(r#"{"MESSAGE":"SelfCheck: Database status OK."}"#).is_none());
         assert!(detection(r#"{"MESSAGE":[1,2,3]}"#).is_none());
         assert!(detection("not json").is_none());
