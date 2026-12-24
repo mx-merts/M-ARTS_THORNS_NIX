@@ -13,8 +13,9 @@ in
   # later on Sunday the job still runs that day (Persistent), but a job left
   # over for Monday is SKIPPED by sundayOnly (the unit is "skipped", not failed)
   # and runs next Sunday.
-  # PURPOSE: ClamAV real-time protection, only where danger comes in: Downloads,
-  # Desktop, USB. Game and Steam folders are not watched. The weekly scan covers
+  # PURPOSE: real-time protection only where danger comes in: Downloads, Desktop,
+  # USB. Game and Steam folders are not watched. SPINE stands at the door
+  # (spine-gate) and asks ClamAV and its other witnesses. The weekly scan covers
   # the home folder (through clamd, fast). Lynis writes a weekly log. Monthly:
   # the integrity of the Nix store. All on Sunday (see SUNDAY RULE).
   # fangfrisch: community signatures in addition to the official ones.
@@ -25,7 +26,6 @@ in
     updater.enable = true;
     updater.interval = "daily";
     daemon.enable = true;
-    clamonacc.enable = true;
     daemon.settings = {
       # i5-13420H: 12 threads (4P+HT, 4E). Half of them: the system stays
       # smooth during a scan. (An older comment said 16, the value was 8 = 2/3.)
@@ -36,24 +36,15 @@ in
       MaxScanSize = "4000M";
       MaxScanTime = 0;
       MaxFiles = 1000000;
-
-      OnAccessIncludePath = [
-        "/home/m-arts/Downloads"
-        "/home/m-arts/Desktop"
-        "/run/media"
-      ];
-      # Asynchronous scan: does not hold up Dolphin, tells SPINE about malware.
-      # Blocking is the job of SPINE (spine-gate, HOLD). ClamAV's own blocking
-      # is OFF on purpose: it scans the file from the start at EVERY read and
-      # sends all scans through one queue (measured on 23 Dec 2026 with 1.5.5:
-      # a clean 20 MB file went from 0.005 s to 4 s).
-      OnAccessPrevention = false;
-      OnAccessExcludeUname = "clamav";
-      OnAccessExcludeRootUID = true;
-      OnAccessMaxFileSize = "25M";   # so that big archives do not block the queue
       ConcurrentDatabaseReload = true;
-
     };
+
+    # ClamAV's own folder watcher (clamonacc) is OFF on purpose since SPINE
+    # 0.4.1: spine-gate covers the same folders and the same sizes, examines a
+    # file once instead of at every opening, and also sees files that nobody has
+    # opened yet. As a blocker it was worse still: it scans the file from the
+    # start at EVERY read and sends all scans through one queue (measured on
+    # 23 Dec 2026 with 1.5.5: a clean 20 MB file went from 0.005 s to 4 s).
 
     # fangfrisch: downloads signature sources in ADDITION to the official ones
     # (hourly). Part of the ClamAV module of nixpkgs; needs no root, runs as the
@@ -63,6 +54,12 @@ in
     # URLhaus is OFF here: never downloaded by itself (thorns-urlhaus below).
     fangfrisch.enable = true;
   };
+
+  # Where malware cannot be opened. USB drives (/run/media) always belong to it.
+  programs.spine.folders = [
+    "/home/m-arts/Downloads"
+    "/home/m-arts/Desktop"
+  ];
 
   # URLhaus (abuse.ch): addresses that spread malware RIGHT NOW. ClamAV does not
   # load this list any more, SPINE searches it (urls.rs): all 288,000 entries

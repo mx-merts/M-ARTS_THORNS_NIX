@@ -1,4 +1,4 @@
-# SPINE-0.4.0 — Security Spine
+# SPINE-0.4.1 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened. SKIN watches the network, NERV the hardware.
 
@@ -25,20 +25,20 @@ Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
 | Grade | Example | Notification |
 | --- | --- | --- |
 | INFO | Mode changed, the known LKRG false alarm during sleep | None |
-| LOW | Unwanted program, test file | Disappears by itself |
+| LOW | Unwanted program, test file, script that runs what it downloads | Disappears by itself |
 | MEDIUM | Autostart entry changed, phishing, crypto miner, address of a malware site, unclean shutdown | Stays until you close it |
 | HIGH | Trojan, password stealer, ransomware, **any virus of unknown type** | Stays, prominent |
 | CRITICAL | Attack on the kernel, driver from outside the Nix store | Stays, on top |
 
 The type of a virus is read from the name of its signature (`grade.rs`). A name is only a hint and can be wrong. The old names used by other tools (`notice`, `warn`, `crit`) are accepted.
 
-States in the report: `HELD` cannot be opened right now · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
+States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspicious, not blocked · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
 
 ## The gate (`spine-gate`)
 
 When a program opens a file in a guarded place, the kernel asks SPINE first (fanotify). SPINE shows the file to its witnesses; if one of them calls it malware, it is not opened. The answer is remembered until the file changes, so every file is examined **once**. New files are examined in the background before anybody opens them, and whoever opens a file during its scan waits for that same scan.
 
-- **Guarded places:** ClamAV's `OnAccessIncludePath` (Downloads and Desktop, with everything below them) and every drive mounted below `/run/media`. A file found to be malware stays blocked when it is moved somewhere else, until the gate restarts.
+- **Guarded places:** `programs.spine.folders` (Downloads and Desktop, with everything below them) and every drive mounted below `/run/media`. A file found to be malware stays blocked when it is moved somewhere else, until the gate restarts.
 - **Why not ClamAV's own blocking?** It scans the file from the start at every read: a clean 20 MB file went from 0.005 s to 4 s (23 Dec 2026).
 - **It does not freeze the computer.** If the scanner is off, files open at once. A scan that takes longer than 8 s stops holding the program; after three such files in a row nobody waits for a minute. If the gate hangs, systemd kills it after 20 s and the kernel lets everybody continue.
 
@@ -46,14 +46,28 @@ When a program opens a file in a guarded place, the kernel asks SPINE first (fan
 
 ## Witnesses
 
-SPINE decides, scanners are only witnesses (`witness.rs`). If two of them call the same file malware, the grade goes up one step.
+SPINE decides, scanners are only witnesses (`witness.rs`). They are asked at the same time. If two of them call the same file malware, the grade goes up one step. What is only suspicious is reported and **never** blocked.
 
 | Witness | Knows | Note |
 | --- | --- | --- |
 | ClamAV | Viruses, by signature | Looks into archives |
 | URLhaus (`urls.rs`) | Addresses that spread malware, inside any file: a script that would download a virus | Does not look into archives (their files are checked once unpacked); the weekly scan of the home folder does not use it |
+| YARA (`yara.rs`, `engine.rs`) | Families of malware: a rule describes what they have in common, so it also finds relatives ClamAV has not seen | A sure rule (score 75 and more) blocks, one grade milder than ClamAV; a weaker one or one named `SUSP` only reports |
+| SPINE itself (`look.rs`) | Names that lie (`bill.pdf.exe`), scripts that run what they download, that unpack hidden code or that open a shell for somebody outside | Only reports |
 
-ClamAV used to search the URLhaus list as well. All of its 288,000 entries begin with `http`, and that alone was nine tenths of the scan time; SPINE needs about 0.02 s for 20 MB. The published entries also end with a line break, so ClamAV only noticed an address at the very end of a line and missed `curl http://... | sh` and every link in a web page. SPINE finds it anywhere. Only a 64-bit fingerprint of each address is kept in memory (2.3 MB instead of 28). The list is only downloaded by hand: `rebuild.sh` asks in its update step, or `sudo systemctl start thorns-urlhaus`. SPINE loads a new list within half a minute. `SPINE STATUS` shows its size and age.
+ClamAV used to search the URLhaus list as well. All of its 288,000 entries begin with `http`, and that alone was nine tenths of the scan time; SPINE needs about 0.02 s for 20 MB. The published entries also end with a line break, so ClamAV only noticed an address at the very end of a line and missed `curl http://... | sh` and every link in a web page. SPINE finds it anywhere. Only a 64-bit fingerprint of each address is kept in memory (2.8 MB instead of 28). The list is only downloaded by hand: `rebuild.sh` asks in its update step, or `sudo systemctl start thorns-urlhaus`. SPINE loads a new list within half a minute. `SPINE STATUS` shows its size and age.
+
+### YARA
+
+The rules are the "core" set of [YARA Forge](https://yarahq.github.io), the one chosen for few false alarms: on 23 Dec 2026 none in 29,900 clean files. How much they catch was not measured; most of them are about Windows malware.
+
+- **Download:** about 2 MB, only by hand: `rebuild.sh` offers a new release in its update step, or `sudo systemctl start thorns-yara`. A download that is incomplete or does not compile changes nothing.
+- **No memory while idle:** the engine (`spine-yara`) starts when the gate asks and ends after a minute without work. Awake it needs about 50 MB. The first file after a pause waits for it (about half a second); what it found clean is remembered until the file or the rules change.
+- **Locked up:** hostile files are read by a process that has no network, no rights and no view of any folder. The gate hands it the open file, nothing else.
+- **An extra opinion:** without rules, or when the engine fails, the other witnesses decide as before and `FLAWS` says so. `SPINE STATUS` shows the rules in use.
+- **Updates of YARA-X:** the package build tries the new library with a small rule set, and the rules are compiled again on the first start.
+
+ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the same folders, kept no answers and could not see new files before somebody opened them.
 
 ## Flaws
 
@@ -65,10 +79,10 @@ SPINE runs all day, so it has to be small while nothing happens. Nothing is poll
 
 | Part | 0.3.1 | 0.4.0 | What changed |
 | --- | --- | --- | --- |
-| `spined` | 59 MB | about 3 MB | Two `journalctl` ran all day. The kernel log is now read directly; the journal is asked twice a minute (3 ms) |
-| `spine-gate` | 31 MB | about 5 MB | Fingerprints instead of addresses; buffers are returned after use |
+| `spined` | 59 MB | below 1 MB | Two `journalctl` ran all day. The kernel log is now read directly; the journal is asked twice a minute (3 ms) |
+| `spine-gate` | 31 MB | about 4 MB | Fingerprints instead of addresses; buffers are returned after use |
 
-0.3.1 was measured on THORNS (23 Dec 2026), 0.4.0 on a test system.
+Measured on THORNS, 23 Dec 2026. YARA (0.4.1) adds nothing while it sleeps, and ClamAV's `clamonacc` (12 MB) is gone.
 
 ## The log
 
@@ -79,10 +93,12 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | File | What |
 | --- | --- |
 | `default.nix` | Services (`spined`, `spine-gate`, `spine-notify`) and options |
+| `yara.nix` | The YARA engine, its rules and their download |
 | `source/src/gate.rs` | The gate |
-| `source/src/witness.rs`, `urls.rs`, `grade.rs` | Witnesses and verdict, address list, grades |
+| `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
+| `source/src/engine.rs` | The YARA engine, a process of its own |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (60 tests).
+Tests: `cd source && cargo test` (71 tests).

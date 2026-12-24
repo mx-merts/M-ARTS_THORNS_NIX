@@ -66,6 +66,7 @@ impl Paint {
         match s {
             "HELD" => self.with("32", &t),
             "OPEN" => self.with("1;31", &t),
+            "SUSPECT" => self.with("33", &t),
             _ => t,
         }
     }
@@ -119,6 +120,9 @@ fn state_now(t: &ThreatView, mode: Mode, gate: &GateView) -> &'static str {
     }
     if fs::symlink_metadata(&t.path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
         return "GONE";
+    }
+    if t.status == "suspect" {
+        return "SUSPECT";
     }
     if t.status == "held" && mode == Mode::Hold && gate.ready && gate.covers(&t.path) {
         "HELD"
@@ -364,6 +368,10 @@ pub fn show(args: &[String]) -> i32 {
     match state {
         "HELD" => println!("  It cannot be opened. Delete it like any other file, or if it is a false alarm:\n  sudo SPINE ALLOW {id}"),
         "OPEN" => println!("  Do not count on a block here: do not open it. Delete it, then: sudo SPINE CLEAR {id}\n  False alarm: sudo SPINE ALLOW {id}"),
+        "SUSPECT" => println!(
+            "  Only suspicious: SPINE did not block it, and it may be harmless.\n  \
+             If you do not know where it came from, delete it. Fine? sudo SPINE ALLOW {id}"
+        ),
         "GONE" => println!("  The file is no longer there."),
         "SEEN" => println!("  Was this you (an update, a new program)? Then: sudo SPINE CLEAR {id}"),
         "ALLOWED" => println!("  You allowed this file. Take it back: sudo SPINE DENY {id}"),
@@ -445,14 +453,16 @@ pub fn permit(args: &[String], allow_it: bool) -> i32 {
     let hub = Hub::new(paths.clone());
     let title = format!("{} #{id} {}", if allow_it { "Allowed" } else { "No longer allowed:" }, t.path);
     let done = allow::set(&paths.allowed, &sum, allow_it)
-        .and_then(|()| hub.set_status(id, if allow_it { "allowed" } else { "held" }, &title, Some(&sum)));
+        .and_then(|()| hub.set_status(id, match (allow_it, t.odd) { (true, _) => "allowed", (_, true) => "suspect", _ => "held" }, &title, Some(&sum)));
     if let Err(e) = done {
         eprintln!("spine: {e}");
         return 1;
     }
     act(&hub, &title);
     if allow_it {
-        println!("#{id} can be opened again. Only this exact content is allowed; any change brings the block back.");
+        println!("#{id} is fine from now on. Only this exact content is allowed; any change is judged anew.");
+    } else if t.odd {
+        println!("#{id} counts as suspicious again.");
     } else {
         println!("#{id} is blocked again.");
     }
@@ -527,6 +537,14 @@ pub fn status() -> i32 {
     if let n @ 1.. = u64_of(&g, "urls_skipped") {
         println!("             {n} lines of the list were not understood");
     }
+    println!(
+        "YARA       : {}",
+        match g.get("yara").filter(|y| y.is_object()) {
+            None => "no rules (download: sudo systemctl start thorns-yara)".to_string(),
+            Some(y) if y["trouble"].is_string() => format!("NOT WORKING: {}", printable(str_of(y, "trouble"))),
+            Some(y) => format!("{} rules from {}, sleeps until a file has to be examined", u64_of(y, "rules"), printable(str_of(y, "made"))),
+        }
+    );
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });
     if let Some(k) = st.get("kernel").filter(|k| k.is_object()) {
@@ -627,6 +645,8 @@ mod tests {
         assert_eq!(state_now(&t, Mode::Hold, &old), "OPEN"); // gate stopped
         assert_eq!(state_now(&view(&file, "open"), Mode::Hold, &gate(true, &dir)), "OPEN");
         assert_eq!(state_now(&view("/no/such/file", "held"), Mode::Hold, &gate(true, &dir)), "GONE");
+        assert_eq!(state_now(&view(&file, "suspect"), Mode::Hold, &gate(true, &dir)), "SUSPECT");
+        assert!(!waiting(&view(&file, "suspect"), "SUSPECT")); // told, but nothing to decide
         assert_eq!(state_now(&view(&file, "allowed"), Mode::Hold, &gate(true, &dir)), "ALLOWED");
         assert_eq!(state_now(&view("", ""), Mode::Hold, &gate(true, &dir)), "SEEN");
     }

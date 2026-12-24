@@ -27,6 +27,11 @@ pub fn raise(s: &str) -> &'static str {
     GRADES[(rank(s) + 1).min(GRADES.len() - 1)]
 }
 
+/// One step milder, but never below "low": somebody did call it malware.
+pub fn lower(s: &str) -> &'static str {
+    GRADES[rank(s).saturating_sub(1).max(1)]
+}
+
 /// (grade, plain-words kind) for a signature name.
 pub fn of_signature(name: &str) -> (&'static str, &'static str) {
     let n = name.to_ascii_lowercase();
@@ -54,7 +59,13 @@ pub fn of_signature(name: &str) -> (&'static str, &'static str) {
     if has(&["backdoor", "remoteadmin", ".rat.", ".rat-", "njrat", "asyncrat", "remcos"]) {
         return ("high", "remote control");
     }
-    if has(&["trojan", "downloader", "dropper", "loader", "worm", "virus", "malware", "exploit", "botnet", "mirai"]) {
+    if has(&["webshell"]) {
+        return ("high", "web shell (remote control)");
+    }
+    if has(&["hktl", "hacktool"]) {
+        return ("high", "hacking tool");
+    }
+    if n.starts_with("mal_") || has(&["_mal_", "trojan", "downloader", "dropper", "loader", "worm", "virus", "malware", "exploit", "botnet", "mirai"]) {
         return ("high", "trojan or similar malware");
     }
     if has(&["phish", "scam", "fraud", "spam", "junk"]) {
@@ -79,6 +90,7 @@ mod tests {
         assert!(rank("crit") > rank("high") && rank("high") > rank("warn"));
         assert_eq!(raise("medium"), "high");
         assert_eq!(raise("critical"), "critical");
+        assert_eq!((lower("high"), lower("low"), lower("critical")), ("medium", "low", "high"));
     }
 
     #[test]
@@ -95,6 +107,8 @@ mod tests {
             ("Heuristics.Phishing.Email.SpoofedDomain", "medium"),
             ("Sanesecurity.Phishing.Fake.123.UNOFFICIAL", "medium"),
             ("Heuristics.Encrypted.Zip", "low"),
+            ("SIGNATURE_BASE_HKTL_Mimikatz", "high"),
+            ("DITEKSHEN_MALWARE_Win_Asyncrat", "high"),
             ("Porcupine.Something.4711.UNOFFICIAL", "high"), // unknown = high
         ] {
             assert_eq!(of_signature(name).0, grade, "{name}");

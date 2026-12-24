@@ -49,6 +49,8 @@ pub struct Threat {
     pub kind: String,
     /// Opening it is refused.
     pub held: bool,
+    /// Only suspicious: told, never refused.
+    pub odd: bool,
     pub sha256: Option<String>,
 }
 
@@ -219,6 +221,10 @@ impl Hub {
             if !same_content {
                 continue;
             }
+            // Only suspicious before, malware now (or the other way round).
+            if old.odd != t.odd {
+                continue;
+            }
             // Allowed by the user: never report this content again.
             if old.status == "allowed" {
                 return Ok(Recorded::Known(old.id));
@@ -252,6 +258,11 @@ impl Hub {
             }
         }
         let id = next_id(&events);
+        let (word, status) = match (t.odd, t.held) {
+            (true, _) => ("Suspicious", "suspect"),
+            (_, true) => ("Blocked", "held"),
+            _ => ("Found, NOT blocked", "open"),
+        };
         if flood {
             append(&self.paths.events, &json!({"ts": now, "sev": "high", "src": "clamav", "book": "threats", "id": id,
                 "title": format!("More than {THREATS_PER_HOUR} infected files in an hour"),
@@ -273,13 +284,16 @@ impl Hub {
             ("src", json!("clamav")),
             ("book", json!("threats")),
             ("id", json!(id)),
-            ("title", json!(format!("{}: {file}", if t.held { "Blocked" } else { "Found, NOT blocked" }))),
-            ("detail", json!(format!("{detail}\nSPINE SHOW {id}"))),
+            ("title", json!(format!("{word}: {file}"))),
+            ("detail", json!(format!("{detail}{}\nSPINE SHOW {id}", if t.odd { "\nNot blocked: this is only a hint" } else { "" }))),
             ("kind", json!(t.kind)),
-            ("status", json!(if t.held { "held" } else { "open" })),
+            ("status", json!(status)),
             ("says", json!(t.says)),
         ] {
             rec.insert(k.into(), v);
+        }
+        if t.odd {
+            rec.insert("odd".into(), json!(true));
         }
         if let Some(p) = &t.path {
             rec.insert("path".into(), json!(p));
@@ -338,8 +352,10 @@ pub struct ThreatView {
     pub path: String,
     pub sha256: String,
     pub says: Vec<(String, String)>,
-    /// open, held, allowed, cleared, or "seen" (not a file: nothing to block)
+    /// open, held, suspect, allowed, cleared, or "seen" (not a file: nothing to
+    /// block)
     pub status: String,
+    pub odd: bool,
 }
 
 pub fn threats(events: &[Value]) -> Vec<ThreatView> {
@@ -386,6 +402,7 @@ pub fn threats(events: &[Value]) -> Vec<ThreatView> {
             sha256: str_of(e, "sha256").into(),
             says,
             status: status.into(),
+            odd: e.get("odd").and_then(Value::as_bool).unwrap_or(false),
         });
     }
     out
@@ -463,6 +480,7 @@ mod tests {
             grade: "high",
             kind: "trojan".into(),
             held,
+            odd: false,
             sha256: held.then(|| "aa".to_string()),
         }
     }
@@ -567,6 +585,22 @@ mod tests {
         // A flaw that comes back is a new entry.
         hub.emit("medium", "kernel", "Kernel update pending", "", None);
         assert_eq!(open(&p), [4]);
+    }
+
+    #[test]
+    fn suspicious_is_not_malware() {
+        let p = Paths::temp("odd");
+        let hub = Hub::new(p.clone());
+        let odd = || Threat { odd: true, grade: "low", sha256: Some("aa".into()), ..virus("/d/a.sh", false) };
+        assert_eq!(hub.threat(&odd()).unwrap(), Recorded::New(1));
+        assert_eq!(hub.threat(&odd()).unwrap(), Recorded::Known(1));
+        // New signatures call it malware: that is another entry.
+        assert_eq!(hub.threat(&virus("/d/a.sh", true)).unwrap(), Recorded::New(2));
+        assert_eq!(hub.threat(&odd()).unwrap(), Recorded::Known(1));
+        let ev = read_events(&p.events).unwrap();
+        assert_eq!(str_of(&ev[0], "title"), "Suspicious: a.sh");
+        let v = threats(&ev);
+        assert_eq!((v[0].status.as_str(), v[0].odd, v[1].odd), ("suspect", true, false));
     }
 
     #[test]

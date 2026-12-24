@@ -503,6 +503,51 @@ urlhaus_step() {
   fi
 }
 
+# YARA rules for SPINE (YARA Forge "core"): about 2 MB, a new release every
+# week. Asked only when there is a release that is not here yet.
+# Unit: thorns-yara (modules/security/spine/yara.nix).
+YARA_DIR=/var/lib/spine-yara
+YARA_LATEST=https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip
+yara_step() {
+  local have latest size
+  # The unit arrives with the rebuild that brings SPINE 0.4.1.
+  systemctl cat thorns-yara >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  have=$(head -n1 "$YARA_DIR/release" 2>/dev/null || true)
+  # ".../releases/download/20261220/yara-forge-rules-core.zip"
+  latest=$(curl -sfI --max-time 15 -o /dev/null -w '%{redirect_url}' "$YARA_LATEST" 2>/dev/null || true)
+  latest=${latest%/*}
+  latest=${latest##*/}
+  echo ""
+  echo "=============== YARA RULES (YARA FORGE) UPDATE ==============="
+  if [ -z "$latest" ]; then
+    echo ">>> GitHub did not answer; keeping release ${have:-none}."
+    UPDATE_RESULT="${UPDATE_RESULT}, yara: no answer"
+    return 0
+  fi
+  if [ "$have" = "$latest" ]; then
+    echo ">>> Up to date (release $have)."
+    UPDATE_RESULT="${UPDATE_RESULT}, yara: already up to date"
+    return 0
+  fi
+  size=$(curl -sfIL --max-time 15 "$YARA_LATEST" 2>/dev/null \
+    | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }' || true)
+  printf "CURRENTLY : %s\n" "${have:-none}"
+  printf "NEW       : %s   (download: %s MB)\n" "$latest" "$(awk -v b="${size:-0}" 'BEGIN { printf "%.1f", b / 1e6 }')"
+  if ! ask "Update the YARA rules?"; then
+    UPDATE_RESULT="${UPDATE_RESULT}, yara: skipped"
+    return 0
+  fi
+  if systemctl start thorns-yara; then
+    have=$(head -n1 "$YARA_DIR/release" 2>/dev/null || true)
+    echo ">>> YARA rules updated: release $have."
+    UPDATE_RESULT="${UPDATE_RESULT}, yara: $have"
+  else
+    echo ">>> YARA rules NOT updated, the old ones stay. Log: sudo journalctl -u thorns-yara"
+    UPDATE_RESULT="${UPDATE_RESULT}, yara: FAILED"
+  fi
+}
+
 # Runs inside the rebuild lock.
 # Enter = skip: the rebuild uses exactly the versions already in flake.lock.
 echo ""
@@ -511,6 +556,7 @@ echo "y     : update ALL flake inputs (nixpkgs, nix-flatpak, serpantinum,"
 echo "        excalibur-wmi...) + Flatpak apps, then build with the new versions."
 echo "        Third-party inputs (all but nixpkgs) are listed and need a 2nd y."
 echo "        URLhaus list (SPINE, ~66 MB) is offered separately, with sizes."
+echo "        YARA rules (SPINE, ~2 MB) too, if there is a new release."
 echo "Enter : skip, build with the current versions (nothing is downloaded)."
 if ask "Update packages before building?"; then
   # Optional: downloads over WARP are slow (new connections stall for seconds;
@@ -580,6 +626,7 @@ if ask "Update packages before building?"; then
     fi
   fi
   urlhaus_step
+  yara_step
 else
   UPDATE_RESULT="skipped (user)"
 fi

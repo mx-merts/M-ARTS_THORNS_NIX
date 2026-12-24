@@ -1,21 +1,53 @@
 //! Witnesses: independent opinions about one file. SPINE is the judge, a
-//! scanner is only a witness. There are two: ClamAV (here) and the list of
-//! malware addresses (`urls.rs`). The next ones only have to implement `Witness`
-//! and join the list in `gate.rs`.
+//! scanner is only a witness: ClamAV (here), the list of malware addresses
+//! (`urls.rs`), YARA (`yara.rs`) and SPINE's own look (`look.rs`). The next ones
+//! only have to implement `Witness` and join the list in `gate.rs`.
 
 use crate::grade;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::mem;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// The same content at the same place; any write changes the times.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Key {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Key {
+    pub fn of(m: &fs::Metadata) -> Key {
+        Key {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+/// Where an open file is right now, "" if that is unknown.
+pub fn path_of(file: &File) -> String {
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Opinion {
     Clean,
     Bad { name: String, grade: &'static str, kind: &'static str },
+    /// Only suspicious: worth telling, never a reason to refuse the file.
+    Odd { name: String, grade: &'static str, kind: &'static str },
     /// Could not look at it (scanner starting, too slow, unreadable).
     NoAnswer(String),
 }
@@ -24,6 +56,10 @@ pub trait Witness: Send + Sync {
     fn name(&self) -> &'static str;
     /// Quick check: would it answer now?
     fn ready(&self) -> bool;
+    /// Slow ones are asked at the same time, in threads of their own.
+    fn slow(&self) -> bool {
+        false
+    }
     fn examine(&self, file: &File, timeout: Duration) -> Opinion;
 }
 
@@ -31,32 +67,80 @@ pub trait Witness: Send + Sync {
 pub enum Verdict {
     Clean,
     Bad { says: Vec<(String, String)>, grade: &'static str, kind: String },
+    /// Nobody called it bad, but somebody finds it odd.
+    Odd { says: Vec<(String, String)>, grade: &'static str, kind: String },
     /// Nobody called it bad, but somebody did not answer: never remembered.
     Unknown(String),
 }
 
-/// The worst grade counts; a second witness that agrees makes it one step worse.
+/// The worst grade counts; a second witness that calls it bad as well makes it
+/// one step worse. What is only odd is mentioned, but decides nothing.
 pub fn judge(opinions: Vec<(&'static str, Opinion)>) -> Verdict {
-    let mut says = Vec::new();
-    let (mut worst, mut worst_kind) = ("info", String::new());
+    let (mut bad, mut odd) = (Group::default(), Group::default());
     let mut silent = None;
     for (who, o) in opinions {
         match o {
             Opinion::Clean => {}
             Opinion::NoAnswer(why) => silent = Some(format!("{who}: {why}")),
-            Opinion::Bad { name, grade: g, kind } => {
-                if says.is_empty() || grade::rank(g) > grade::rank(worst) {
-                    (worst, worst_kind) = (g, kind.to_string());
-                }
-                says.push((who.to_string(), name));
-            }
+            Opinion::Bad { name, grade, kind } => bad.add(who, name, grade, kind),
+            Opinion::Odd { name, grade, kind } => odd.add(who, name, grade, kind),
         }
     }
-    if !says.is_empty() {
-        let grade = if says.len() > 1 { grade::raise(worst) } else { worst };
-        return Verdict::Bad { says, grade, kind: worst_kind };
+    if !bad.says.is_empty() {
+        let grade = if bad.says.len() > 1 { grade::raise(bad.grade) } else { bad.grade };
+        bad.says.append(&mut odd.says);
+        return Verdict::Bad { says: bad.says, grade, kind: bad.kind.into() };
     }
-    silent.map_or(Verdict::Clean, Verdict::Unknown)
+    match silent {
+        Some(why) => Verdict::Unknown(why),
+        None if !odd.says.is_empty() => Verdict::Odd { says: odd.says, grade: odd.grade, kind: odd.kind.into() },
+        None => Verdict::Clean,
+    }
+}
+
+/// Opinions of one sort, with the worst grade among them and what it was for.
+#[derive(Default)]
+struct Group {
+    says: Vec<(String, String)>,
+    grade: &'static str,
+    kind: &'static str,
+}
+
+impl Group {
+    fn add(&mut self, who: &str, name: String, grade: &'static str, kind: &'static str) {
+        if self.says.is_empty() || grade::rank(grade) > grade::rank(self.grade) {
+            (self.grade, self.kind) = (grade, kind);
+        }
+        self.says.push((who.to_string(), name));
+    }
+}
+
+fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let s = UnixStream::connect(socket)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    Ok(s)
+}
+
+/// Asks a scanner behind a local socket: the command, then the open file if
+/// there is one. The answer ends with a zero byte.
+pub fn ask(socket: &Path, command: &[u8], file: Option<&File>, timeout: Duration) -> io::Result<String> {
+    let mut s = connect(socket, timeout)?;
+    s.write_all(command)?;
+    if let Some(f) = file {
+        send_fd(&s, f)?;
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = s.read(&mut buf)?;
+        out.extend_from_slice(&buf[..n]);
+        if n == 0 || out.contains(&0) || out.len() > 65_536 {
+            break;
+        }
+    }
+    let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+    Ok(String::from_utf8_lossy(&out[..end]).trim().to_string())
 }
 
 /// ClamAV through clamd's local socket. The open file itself is handed over
@@ -67,44 +151,14 @@ pub struct ClamAv {
 }
 
 impl ClamAv {
-    fn connect(&self, timeout: Duration) -> io::Result<UnixStream> {
-        let s = UnixStream::connect(&self.socket)?;
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
-        Ok(s)
-    }
-
-    fn reply(mut s: UnixStream) -> io::Result<String> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = s.read(&mut buf)?;
-            out.extend_from_slice(&buf[..n]);
-            if n == 0 || out.contains(&0) || out.len() > 65_536 {
-                break;
-            }
-        }
-        let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
-        Ok(String::from_utf8_lossy(&out[..end]).trim().to_string())
-    }
-
     /// Engine and signature version; changes when new signatures are loaded.
     pub fn version(&self) -> Option<String> {
-        let mut s = self.connect(Duration::from_secs(2)).ok()?;
-        s.write_all(b"zVERSION\0").ok()?;
-        Self::reply(s).ok().filter(|v| !v.is_empty())
-    }
-
-    fn scan(&self, file: &File, timeout: Duration) -> io::Result<String> {
-        let mut s = self.connect(timeout)?;
-        s.write_all(b"zFILDES\0")?;
-        send_fd(&s, file)?;
-        Self::reply(s)
+        ask(&self.socket, b"zVERSION\0", None, Duration::from_secs(2)).ok().filter(|v| !v.is_empty())
     }
 }
 
 /// Hands an open file to the other end of a local socket (SCM_RIGHTS).
-fn send_fd(s: &UnixStream, file: &File) -> io::Result<()> {
+pub fn send_fd(s: &UnixStream, file: &File) -> io::Result<()> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
     let mut control = [0u64; 4]; // aligned for cmsghdr
@@ -150,16 +204,15 @@ impl Witness for ClamAv {
     }
 
     fn ready(&self) -> bool {
-        let ping = || -> io::Result<String> {
-            let mut s = self.connect(Duration::from_secs(2))?;
-            s.write_all(b"zPING\0")?;
-            Self::reply(s)
-        };
-        ping().is_ok_and(|r| r == "PONG")
+        ask(&self.socket, b"zPING\0", None, Duration::from_secs(2)).is_ok_and(|r| r == "PONG")
+    }
+
+    fn slow(&self) -> bool {
+        true
     }
 
     fn examine(&self, file: &File, timeout: Duration) -> Opinion {
-        match self.scan(file, timeout) {
+        match ask(&self.socket, b"zFILDES\0", Some(file), timeout) {
             Ok(r) => read_reply(&r),
             Err(e) => Opinion::NoAnswer(e.to_string()),
         }
@@ -196,6 +249,14 @@ mod tests {
             Verdict::Bad { grade: "high", .. }));
         assert!(matches!(judge(vec![("A", Opinion::Clean), ("B", Opinion::NoAnswer("slow".into()))]),
             Verdict::Unknown(_)));
+        // Odd things never refuse a file and never make a virus worse.
+        let odd = || Opinion::Odd { name: "Y".into(), grade: "medium", kind: "o" };
+        assert!(matches!(judge(vec![("A", Opinion::Clean), ("B", odd())]), Verdict::Odd { grade: "medium", .. }));
+        assert!(matches!(judge(vec![("A", Opinion::NoAnswer("slow".into())), ("B", odd())]), Verdict::Unknown(_)));
+        match judge(vec![("B", odd()), ("A", bad("low"))]) {
+            Verdict::Bad { grade: "low", says, kind } => assert_eq!((says.len(), says[0].0.as_str(), kind.as_str()), (2, "A", "k")),
+            v => panic!("{v:?}"),
+        }
         // Silence of one witness does not excuse what another one saw.
         assert!(matches!(judge(vec![("A", Opinion::NoAnswer("slow".into())), ("B", bad("high"))]),
             Verdict::Bad { grade: "high", .. }));

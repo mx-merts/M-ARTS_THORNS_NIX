@@ -6,7 +6,7 @@
 //! for "http" and only what follows is looked up.
 //!
 //! The addresses themselves are not kept, only a 64-bit fingerprint of each one:
-//! 2.3 MB of memory instead of 28. Two addresses share a fingerprint by accident
+//! 2.8 MB of memory instead of 28. Two addresses share a fingerprint by accident
 //! once in 10^19 tries, and the report quotes the address from the file.
 //!
 //! Every published address also ends with a line break. ClamAV wants to see that
@@ -35,6 +35,10 @@ pub struct List {
     prints: Vec<u64>,
     /// Bytes that occur in a listed address: any other one ends the search.
     used: [bool; 256],
+    /// Does any address begin like this? One bit per fingerprint of the first
+    /// 12, 24 and 48 bytes. Most texts are given up at the first question, also
+    /// a file made of nothing but "http://" that wants to keep SPINE busy.
+    begin: Vec<u64>,
     longest: usize,
     /// When the file was downloaded (seconds since 1970).
     pub from: u64,
@@ -44,7 +48,7 @@ pub struct List {
 
 impl Default for List {
     fn default() -> Self {
-        List { prints: Vec::new(), used: [false; 256], longest: 0, from: 0, skipped: 0 }
+        List { prints: Vec::new(), used: [false; 256], begin: vec![0; BITS / 64], longest: 0, from: 0, skipped: 0 }
     }
 }
 
@@ -54,6 +58,16 @@ const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
 
 fn grow(print: u64, byte: u8) -> u64 {
     (print ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+}
+
+const BEGINNINGS: [usize; 3] = [SHORTEST, 24, 48];
+/// 512 KB.
+const BITS: usize = 1 << 22;
+
+/// Word and bit for a fingerprint. FNV mixes its upper bits best.
+fn bit(print: u64) -> (usize, u64) {
+    let b = (print ^ (print >> 29)) as usize % BITS;
+    (b / 64, 1 << (b % 64))
 }
 
 impl List {
@@ -96,7 +110,15 @@ impl List {
         }
         self.longest = self.longest.max(new.len());
         new.iter().for_each(|b| self.used[usize::from(*b)] = true);
-        self.prints.push(new.iter().fold(EMPTY, |p, b| grow(p, *b)));
+        let mut print = EMPTY;
+        for (i, b) in new.iter().enumerate() {
+            if BEGINNINGS.contains(&i) {
+                let (word, bit) = bit(print); // of the first i bytes
+                self.begin[word] |= bit;
+            }
+            print = grow(print, *b);
+        }
+        self.prints.push(print);
     }
 
     fn sort(&mut self) {
@@ -113,6 +135,12 @@ impl List {
         for (i, b) in text.iter().take(self.longest).enumerate() {
             if !self.used[usize::from(*b)] {
                 return None;
+            }
+            if BEGINNINGS.contains(&i) {
+                let (word, bit) = bit(print);
+                if self.begin[word] & bit == 0 {
+                    return None;
+                }
             }
             print = grow(print, *b);
             let (len, rest) = (i + 1, &text[i + 1..]);

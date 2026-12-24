@@ -3,7 +3,8 @@
 //! answer (fanotify permission events).
 //!
 //!   HOLD   a file a witness calls malware is not opened ("Operation not
-//!          permitted"); everything else opens as usual
+//!          permitted"); everything else opens as usual, also what is only
+//!          suspicious (that is just reported)
 //!   WATCH  everything opens at once; files are looked at in the background
 //!
 //! ClamAV has a blocking mode of its own (OnAccessPrevention). Measured on
@@ -25,11 +26,13 @@
 
 use crate::allow;
 use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
+use crate::look::Look;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
 use crate::urls::Urls;
 use crate::util;
-use crate::witness::{judge, ClamAv, Verdict, Witness};
+use crate::witness::{judge, path_of, ClamAv, Key, Opinion, Verdict, Witness};
+use crate::yara::Yara;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr};
@@ -69,6 +72,9 @@ pub struct Config {
     pub scanner_user: String,
     /// List of malware addresses (URLhaus); it may be missing.
     pub urls: Option<PathBuf>,
+    /// Socket of the YARA engine, and what is known about its rules (.json).
+    pub yara: Option<PathBuf>,
+    pub yara_info: Option<PathBuf>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Config, String> {
@@ -79,6 +85,8 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         max_bytes: 25 << 20,
         scanner_user: "clamav".into(),
         urls: None,
+        yara: None,
+        yara_info: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -92,6 +100,8 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
                 c.max_bytes = mb << 20;
             }
             "--urls" => c.urls = Some(v.into()),
+            "--yara" => c.yara = Some(v.into()),
+            "--yara-info" => c.yara_info = Some(v.into()),
             "--scanner-user" => c.scanner_user = v.clone(),
             _ => return Err(format!("unknown option {a}")),
         }
@@ -102,34 +112,15 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
     Ok(c)
 }
 
-/// The same content at the same place; any write changes the times.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Key {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
-}
-
-impl Key {
-    fn of(m: &fs::Metadata) -> Key {
-        Key {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-}
-
+/// A file somebody said something about.
 struct BadFile {
     sha256: Option<String>,
     path: String,
     says: Vec<(String, String)>,
     grade: &'static str,
     kind: String,
+    /// Only suspicious: it is reported once and then opens like a clean one.
+    odd: bool,
 }
 
 #[derive(Clone)]
@@ -181,12 +172,13 @@ enum Report {
 
 const SCANNER_DOWN: &str = "Virus scanner is not answering: nothing can be blocked";
 /// Everything the gate itself can report as a flaw.
-const FLAWS: [&str; 5] = [
+const FLAWS: [&str; 6] = [
     SCANNER_DOWN,
     "Virus scanner too slow: HOLD paused for a minute",
     "SPINE cannot guard a folder",
     "SPINE cannot guard a drive",
     "SPINE cannot read the URLhaus list",
+    "YARA does not work: the other witnesses go on without it",
 ];
 
 struct Gate {
@@ -196,6 +188,7 @@ struct Gate {
     scanner_uid: Option<u32>,
     witnesses: Vec<Box<dyn Witness>>,
     urls: Option<Arc<Urls>>,
+    yara: Option<Arc<Yara>>,
     known: Mutex<HashMap<Key, Known>>,
     busy: Mutex<HashMap<Key, Busy>>,
     queue: Mutex<Queue>,
@@ -419,24 +412,44 @@ impl Gate {
     fn examine(&self, job: &Job) -> Option<Known> {
         // Longer than DEADLINE on purpose: a late answer is still worth knowing.
         let limit = Duration::from_secs(120);
-        let opinions = self.witnesses.iter().map(|w| (w.name(), w.examine(&job.file, limit))).collect();
+        let opinions = thread::scope(|s| {
+            let asked: Vec<_> = self
+                .witnesses
+                .iter()
+                .map(|w| match w.slow() {
+                    true => Err(s.spawn(|| w.examine(&job.file, limit))),
+                    false => Ok(w.examine(&job.file, limit)),
+                })
+                .collect();
+            let heard = asked.into_iter().map(|a| {
+                a.unwrap_or_else(|t| t.join().unwrap_or_else(|_| Opinion::NoAnswer("it crashed".into())))
+            });
+            self.witnesses.iter().map(|w| w.name()).zip(heard).collect()
+        });
         self.scanned.fetch_add(1, Relaxed);
+        let about = |says, grade, kind, odd| {
+            let sha256 = allow::sha256(&job.file).ok();
+            Arc::new(BadFile { sha256, path: path_of(&job.file), says, grade, kind, odd })
+        };
+        let mut odd = None;
         let known = match judge(opinions) {
             Verdict::Unknown(why) => {
                 eprintln!("spine gate: no verdict (pid {}): {why}", job.pid);
                 return None;
             }
             Verdict::Clean => Known::Clean,
-            Verdict::Bad { says, grade, kind } => {
-                let path = fs::read_link(format!("/proc/self/fd/{}", job.file.as_raw_fd()))
-                    .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string())
-                    .unwrap_or_default();
-                Known::Bad(Arc::new(BadFile { sha256: allow::sha256(&job.file).ok(), path, says, grade, kind }))
+            Verdict::Bad { says, grade, kind } => Known::Bad(about(says, grade, kind, false)),
+            Verdict::Odd { says, grade, kind } => {
+                odd = Some(about(says, grade, kind, true));
+                Known::Clean
             }
         };
         // Changed while it was being read: the answer is about something else.
         if job.file.metadata().map(|m| Key::of(&m)).ok() != Some(job.key) {
             return matches!(known, Known::Bad(_)).then_some(known);
+        }
+        if let Some(o) = odd.filter(|o| !self.is_allowed(o)) {
+            self.report(Report::Threat(o, false));
         }
         if let Known::Bad(bad) = &known {
             // Follow the file itself, so moving it out of the folder does not help.
@@ -743,6 +756,7 @@ fn record(hub: &Hub, b: &BadFile, now_held: bool) -> Option<u64> {
         grade: b.grade,
         kind: b.kind.clone(),
         held: now_held,
+        odd: b.odd,
         sha256: b.sha256.clone(),
     };
     match hub.threat(&t) {
@@ -764,6 +778,21 @@ fn refresh_urls(g: &Gate, wait: bool) -> bool {
     })
 }
 
+/// Other YARA rules, or YARA works again? True = answers given before are old.
+/// `told`: its trouble is in the book.
+fn refresh_yara(g: &Gate, told: &mut bool) -> bool {
+    let Some(yara) = &g.yara else { return false };
+    let trouble = yara.trouble();
+    if trouble.is_some() != *told {
+        *told = trouble.is_some();
+        g.report(match trouble {
+            Some(why) => Report::Flaw("medium", FLAWS[5], format!("{why}; check: systemctl status spine-yara"), "gate-yara"),
+            None => Report::Solved(FLAWS[5], 0),
+        });
+    }
+    yara.refresh()
+}
+
 /// Is the scanner there, and is there a new list or are there new signatures?
 fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
     let started = util::now();
@@ -773,8 +802,10 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
     let mut version = None;
     let mut forgot = Instant::now();
     let mut told = false;
+    let mut yara_told = false;
     loop {
-        if refresh_urls(g, true) {
+        // Both, always: each one remembers what it has seen.
+        if refresh_urls(g, true) | refresh_yara(g, &mut yara_told) {
             held(&g.known).retain(|_, k| matches!(k, Known::Bad(_)));
         }
         let up = g.witnesses.iter().all(|w| w.ready());
@@ -837,6 +868,10 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
             }
             let (folders, mounts) = held(status).clone();
             let urls = g.urls.as_ref().map(|u| u.list());
+            let yara = g.yara.as_ref().and_then(|y| {
+                let i = y.info()?;
+                Some(json!({"rules": i.rules, "made": i.made, "trouble": y.trouble()}))
+            });
             let st = json!({
                 "heartbeat": util::now(),
                 "ready": g.ready(),
@@ -849,6 +884,7 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
                 "urls": urls.as_ref().map_or(0, |l| l.len()),
                 "urls_skipped": urls.as_ref().map_or(0, |l| l.skipped),
                 "urls_from": urls.as_ref().map_or(0, |l| l.from),
+                "yara": yara,
             });
             let tmp = g.paths.gate.with_extension("tmp");
             if fs::write(&tmp, st.to_string()).is_ok() {
@@ -894,7 +930,13 @@ fn serve(cfg: Config) -> io::Result<()> {
     let urls = cfg.urls.clone().map(|p| Arc::new(Urls::new(p)));
     let mut witnesses: Vec<Box<dyn Witness>> = Vec::new();
     if let Some(u) = &urls {
-        witnesses.push(Box::new(Arc::clone(u))); // the quick one first
+        witnesses.push(Box::new(Arc::clone(u)));
+    }
+    witnesses.push(Box::new(Look));
+    let yara = cfg.yara.clone().zip(cfg.yara_info.clone()).map(|(socket, info)| Arc::new(Yara::new(socket, info)));
+    if let Some(y) = &yara {
+        y.refresh();
+        witnesses.push(Box::new(Arc::clone(y)));
     }
     witnesses.push(Box::new(ClamAv { socket: cfg.socket.clone() }));
     let gate = Arc::new(Gate {
@@ -904,6 +946,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         scanner_uid: util::uid_of_user(&cfg.scanner_user),
         witnesses,
         urls,
+        yara,
         known: Mutex::default(),
         busy: Mutex::default(),
         queue: Mutex::default(),

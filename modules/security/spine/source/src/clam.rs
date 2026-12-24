@@ -1,5 +1,5 @@
-//! ClamAV detections from the journal: the on-access scanner (clamonacc), the
-//! weekly scan and everything else that asks clamd ("<path>: <signature> FOUND").
+//! ClamAV detections from the journal: the weekly scan and everything else that
+//! asks clamd ("<path>: <signature> FOUND").
 //!
 //! One infected file is mentioned several times: clamd and its client both log
 //! it, and the gate records it as well. So a line waits a few seconds before it
@@ -18,11 +18,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const UNITS: [&str; 3] = [
-    "clamav-daemon.service",
-    "clamav-clamonacc.service",
-    "clamav-weekly-scan.service",
-];
+const UNITS: [&str; 2] = ["clamav-daemon.service", "clamav-weekly-scan.service"];
 const ASK: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(4);
 /// clamd may log only "fd[12]"; the client's line with the path is close by.
@@ -80,6 +76,7 @@ fn record(hub: &Hub, h: Hit) {
         grade,
         kind: kind.into(),
         held: false,
+        odd: false,
         sha256: None,
     };
     if let Err(e) = hub.threat(&t) {

@@ -6,13 +6,15 @@ let
   clam = config.services.clamav.daemon;
 in
 {
+  imports = [ ./yara.nix ];
+
   options.programs.spine = {
     enable = lib.mkEnableOption "SPINE, a local security event hub and notifier";
 
     folders = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = lib.filter (p: p != cfg.mounts) (clam.settings.OnAccessIncludePath or [ ]);
-      defaultText = lib.literalMD "ClamAV's `OnAccessIncludePath`, without `mounts`";
+      default = [ ];
+      example = [ "/home/alice/Downloads" ];
       description = "Folders (with everything below them) where malware cannot be opened in HOLD.";
     };
 
@@ -66,7 +68,7 @@ in
         Nice = 10;
         # 29 Nov 2026: 0 GB of real use, 2.3 GB of file cache (the logs it
         # reads). Harmless, but system monitors show "2.3 GB"; above this limit
-        # the cache is emptied first. The program itself needs about 3 MB.
+        # the cache is emptied first. The program itself needs about 1 MB.
         MemoryHigh = "512M";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
@@ -88,7 +90,7 @@ in
     systemd.services.spine-gate = lib.mkIf clam.enable {
       description = "SPINE gate: malware cannot be opened (HOLD)";
       wantedBy = [ "multi-user.target" ];
-      after = [ "clamav-daemon.socket" ];
+      after = [ "clamav-daemon.socket" "spine-yara.socket" ];
       startLimitIntervalSec = 0;
       serviceConfig = {
         Type = "notify";
@@ -99,6 +101,9 @@ in
           "--mounts" cfg.mounts
           "--max-mb" cfg.maxFileSizeMB
           "--urls" cfg.urlList
+        ] ++ lib.optionals cfg.yara.enable [
+          "--yara" cfg.yara.socket
+          "--yara-info" cfg.yara.info
         ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders);
         Restart = "always";
         RestartSec = 2;

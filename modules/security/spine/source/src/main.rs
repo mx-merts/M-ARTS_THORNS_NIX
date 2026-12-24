@@ -10,6 +10,7 @@
 //!   spine daemon     root service: audit log, ClamAV journal, LKRG, system state
 //!   spine gate       root service: answers when a program opens a file in the
 //!                    risky folders
+//!   spine yara       started when the gate needs it: the YARA engine
 //!   spine notify     user service: desktop notifications
 //!   spine event      (sudo) write an event; used by other tools (thorns-aide)
 
@@ -18,12 +19,14 @@ mod audit;
 mod clam;
 mod cli;
 mod daemon;
+mod engine;
 mod event;
 mod flaws;
 mod gate;
 mod grade;
 mod kernel;
 mod lkrg;
+mod look;
 mod mode;
 mod notify;
 mod paths;
@@ -31,6 +34,7 @@ mod state;
 mod urls;
 mod util;
 mod witness;
+mod yara;
 
 use mode::Mode;
 
@@ -63,7 +67,7 @@ usage: SPINE [command]        (upper or lower case)
 
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
-  daemon, gate, notify";
+  daemon, gate, yara, yara-build, yara-scan, notify";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -79,7 +83,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "notify") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -100,6 +104,9 @@ fn main() {
         "event" => cli::event(rest),
         "daemon" => daemon::run(),
         "gate" => gate::run(rest),
+        "yara" => engine::run(rest),
+        "yara-build" => engine::build(rest),
+        "yara-scan" => engine::scan_once(rest),
         "notify" => notify::run(),
         "version" | "--version" | "-v" => {
             println!("spine {VERSION}");
