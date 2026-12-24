@@ -53,6 +53,15 @@ in
     # Sanesecurity: on by default (malware, phishing, scam).
     # URLhaus is OFF here: never downloaded by itself (thorns-urlhaus below).
     fangfrisch.enable = true;
+    # Two lists of Sanesecurity are off: they call every .zip with a small .js
+    # file inside malware (Foxhole.JS_Zip). They are made for e-mail filters. Here
+    # that is every Firefox add-on (4 false alarms on 24 Dec 2026), and HOLD would
+    # block them. Worse: ClamAV stops at the first match, so such a name could
+    # stand in front of a real virus.
+    fangfrisch.settings.sanesecurity = {
+      url_foxhole_js_cdb = "disabled";
+      url_foxhole_js_ndb = "disabled";
+    };
   };
 
   # Where malware cannot be opened. USB drives (/run/media) always belong to it.
@@ -78,7 +87,12 @@ in
   # key file the service does not run (skipped).
   # Its own database: the hourly fangfrisch has urlhaus turned off and would
   # delete the list as "provider disabled" (fangfrisch cleanup = automatic).
-  systemd.tmpfiles.rules = [ "d /var/lib/secrets 0700 root root -" ];
+  systemd.tmpfiles.rules = [
+    "d /var/lib/secrets 0700 root root -"
+    # fangfrisch leaves a list in place that was turned off later (see above).
+    "r /var/lib/clamav/foxhole_js.cdb"
+    "r /var/lib/clamav/foxhole_js.ndb"
+  ];
 
   systemd.services.thorns-urlhaus = let
     template = pkgs.writeText "thorns-urlhaus.conf" ''

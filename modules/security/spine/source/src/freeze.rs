@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// Only root can write here (the Nix store: see `of_the_system`).
 const SYSTEM: [&str; 3] = ["/nix/store/", "/run/wrappers/", "/usr/"];
 /// Without these the user could not see or answer the alarm.
-const KEEP: [&str; 21] = [
+pub const KEEP: [&str; 21] = [
     "systemd", "plasmashell", "kwin_wayland", "kwin_x11", "ksmserver", "startplasma-wayland", "kded6", "krunner",
     "Hyprland", "quickshell", "kitty", "konsole", "foot", "alacritty", "ghostty", "tmux", "zellij", "pipewire",
     "pipewire-pulse", "wireplumber", "dbus-broker",
@@ -36,11 +36,18 @@ const FAMILY_MAX: usize = 500;
 
 /// One stopped process. A number alone could be another program later, so the
 /// time it was started belongs to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Stopped {
     pub pid: i32,
     pub start: u64,
     pub name: String,
+}
+
+/// The name does not count: the same process can turn into another program (exec).
+impl PartialEq for Stopped {
+    fn eq(&self, other: &Stopped) -> bool {
+        (self.pid, self.start) == (other.pid, other.start)
+    }
 }
 
 #[derive(Debug)]
@@ -52,12 +59,12 @@ pub enum Outcome {
     Not(&'static str),
 }
 
-struct Proc {
-    pid: i32,
-    parent: i32,
-    start: u64,
-    state: char,
-    uids: Vec<u32>,
+pub struct Proc {
+    pub pid: i32,
+    pub parent: i32,
+    pub start: u64,
+    pub state: char,
+    pub uids: Vec<u32>,
 }
 
 /// A file of /proc. The name a process gives itself can hold any bytes, and one
@@ -67,7 +74,7 @@ pub fn proc_file(pid: i32, name: &str) -> Option<String> {
 }
 
 impl Proc {
-    fn read(pid: i32) -> Option<Proc> {
+    pub fn read(pid: i32) -> Option<Proc> {
         let stat = proc_file(pid, "stat")?;
         // The name is in brackets and can hold anything, also ")".
         let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
@@ -82,7 +89,7 @@ impl Proc {
         })
     }
 
-    fn exe(&self) -> Option<PathBuf> {
+    pub fn exe(&self) -> Option<PathBuf> {
         fs::read_link(format!("/proc/{}/exe", self.pid)).ok()
     }
 
@@ -91,7 +98,7 @@ impl Proc {
     }
 
     /// Ended, only its number is still there.
-    fn dead(&self) -> bool {
+    pub fn dead(&self) -> bool {
         matches!(self.state, 'Z' | 'X')
     }
 
@@ -113,7 +120,7 @@ impl Proc {
     }
 
     /// Runs a script? None = no interpreter; Some(false) = somebody types into it.
-    fn script(&self) -> Option<bool> {
+    pub fn script(&self) -> Option<bool> {
         let name = program_of(self.pid);
         let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         if !INTERPRETERS.contains(&plain) {
@@ -128,7 +135,7 @@ impl Proc {
 }
 
 /// "/nix/store/<hash>-kitty-0.51/bin/kitty" -> "/nix/store/<hash>-kitty-0.51"
-fn package(p: &Path) -> Option<PathBuf> {
+pub fn package(p: &Path) -> Option<PathBuf> {
     p.starts_with("/nix/store").then(|| p.components().take(4).collect())
 }
 
@@ -176,7 +183,7 @@ fn same_work(parent: &Proc, child: &Proc) -> bool {
 
 /// A stable hold on a process: a signal never reaches another one that got the
 /// same number meanwhile.
-fn hold(pid: i32) -> io::Result<OwnedFd> {
+pub fn hold(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: plain system call; the result is checked.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
@@ -186,7 +193,7 @@ fn hold(pid: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-fn signal(p: &OwnedFd, sig: i32) -> io::Result<()> {
+pub fn signal(p: &OwnedFd, sig: i32) -> io::Result<()> {
     let none = std::ptr::null::<libc::siginfo_t>();
     // SAFETY: valid descriptor; no siginfo means "like kill()".
     match unsafe { libc::syscall(libc::SYS_pidfd_send_signal, p.as_raw_fd(), sig, none, 0) } {
@@ -195,7 +202,7 @@ fn signal(p: &OwnedFd, sig: i32) -> io::Result<()> {
     }
 }
 
-fn everybody() -> Vec<Proc> {
+pub fn everybody() -> Vec<Proc> {
     let list = fs::read_dir("/proc").into_iter().flatten().flatten();
     list.filter_map(|e| Proc::read(e.file_name().to_str()?.parse().ok()?)).collect()
 }
@@ -380,8 +387,11 @@ mod tests {
         assert!(matches!(freeze(pids[1], me(), &[], &list[..1]), Outcome::Not(w) if w.contains("THAW")));
         thread::sleep(Duration::from_millis(50));
         assert!(!still_frozen(&list));
+        let renamed = Stopped { name: "other".into(), ..list[0].clone() };
+        assert!(renamed == list[0] && renamed != list[1]);
 
-        assert_eq!(wake(&list, libc::SIGKILL), 4);
+        // A shell whose last child has just died can end by itself before its turn.
+        assert!((3..=4).contains(&wake(&list, libc::SIGKILL)));
         let _ = (top.wait(), stranger.kill(), stranger.wait());
         // SAFETY: started right here.
         unsafe { libc::kill(other[0], libc::SIGKILL) };
@@ -399,7 +409,8 @@ mod tests {
         wait_until_frozen(&list);
         thread::sleep(Duration::from_millis(100));
         let children = || everybody().iter().filter(|p| p.parent == pids[0] && !matches!(p.state, 'T' | 'Z')).count();
-        assert_eq!((state(pids[0]), children()), ('T', 0));
+        // D: caught while it waits for a child that is stopped as well.
+        assert!(matches!(state(pids[0]), 'T' | 'D') && children() == 0);
         assert!(wake(&list, libc::SIGKILL) >= 1);
         top.wait().unwrap();
     }

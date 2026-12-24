@@ -6,7 +6,7 @@ let
   clam = config.services.clamav.daemon;
 in
 {
-  imports = [ ./yara.nix ./decoys.nix ./paste.nix ];
+  imports = [ ./yara.nix ./decoys.nix ./panic.nix ./paste.nix ];
 
   options.programs.spine = {
     enable = lib.mkEnableOption "SPINE, a local security event hub and notifier";

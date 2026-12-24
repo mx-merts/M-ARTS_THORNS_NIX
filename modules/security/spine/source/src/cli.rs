@@ -8,6 +8,7 @@ use crate::fix;
 use crate::freeze::{self, Record};
 use crate::grade;
 use crate::mode::{self, Mode};
+use crate::panic;
 use crate::paths::Paths;
 use crate::quarantine::{self, Entry, Places, Quarantine};
 use crate::util::{local_time, now, printable, span};
@@ -206,6 +207,9 @@ pub fn report() -> i32 {
     let t0 = now();
 
     println!("{}   {}", c.bold(&format!("SPINE {VERSION}")), c.bold(mode.name()));
+    if let Some(p) = panic::state(&paths) {
+        println!("  {}", c.with("1;31", &format!("PANIC since {}: everything is held.   sudo SPINE HOLD ends it", local_time(u64_of(&p, "since")))));
+    }
     match (mode, gate.alive, gate.ready) {
         (Mode::Watch, _, _) => println!("  Everything is reported, nothing is stopped.   sudo SPINE HOLD"),
         (_, true, true) => println!("  Malware cannot be opened in the guarded places."),
@@ -456,7 +460,7 @@ pub fn ask(args: &[String]) -> i32 {
 
 /// The gate's own files are readable by everyone, the log by wheel; only root
 /// can change anything.
-fn need_root(what: &str) -> bool {
+pub fn need_root(what: &str) -> bool {
     // SAFETY: geteuid never fails.
     if unsafe { libc::geteuid() } == 0 {
         return true;
@@ -474,6 +478,7 @@ pub fn set_mode(m: Mode) -> i32 {
         return 1;
     }
     let paths = Paths::system();
+    panic::leave(&paths);
     let old = mode::read(&paths.mode);
     if let Err(e) = mode::write(&paths.mode, m) {
         eprintln!("spine: cannot change the mode: {e} (is spine-gate running?)");

@@ -519,7 +519,8 @@ pub fn program_of(pid: i32) -> String {
 /// The file that runs is harder to fake than the name a process gives itself,
 /// so the name counts only for programs that are many commands in one file.
 fn program_name(exe: Option<String>, comm: Option<String>) -> Option<String> {
-    match exe {
+    // " (deleted)": the kernel's mark, when Nix has replaced a file by an equal one.
+    match exe.map(|e| e.strip_suffix(" (deleted)").map(str::to_string).unwrap_or(e)) {
         Some(e) if matches!(e.as_str(), "coreutils" | "busybox" | "toybox") => comm.or(Some(e)),
         // NixOS hides the real program behind a small starter: ".kate-wrapped"
         Some(e) => match e.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")) {
@@ -771,7 +772,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// Tells systemd "READY=1" or "WATCHDOG=1" (Type=notify, WatchdogSec).
-fn tell_systemd(what: &str) {
+pub fn tell_systemd(what: &str) {
     let Some(addr) = std::env::var_os("NOTIFY_SOCKET") else { return };
     if let Ok(s) = UnixDatagram::unbound() {
         let _ = s.send_to(what.as_bytes(), Path::new(&addr));
@@ -1177,6 +1178,7 @@ mod tests {
         assert_eq!(name("coreutils", "cat"), "cat");
         assert_eq!(name(".kate-wrapped", ".kate-wrapped"), "kate");
         assert_eq!(name("evil", "cat"), "evil", "a process can call itself anything");
+        assert_eq!(name(".kitty-wrapped (deleted)", "x"), "kitty");
         assert_eq!(program_name(None, Some("x".into())).unwrap(), "x");
         assert_eq!(program_name(None, None), None);
     }

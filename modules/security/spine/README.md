@@ -1,6 +1,6 @@
-# SPINE-0.5.4 — Security Spine
+# SPINE-0.6.0 — Security Spine
 
-> The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well. SKIN watches the network, NERV the hardware.
+> The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
 ## Usage
 
@@ -16,6 +16,8 @@ SPINE STATUS           # is every part running?
 sudo SPINE WATCH       # report everything, stop nothing
 sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
 sudo SPINE FIX         # and what is surely malware goes into quarantine
+SPINE PANIC TEST       # what would PANIC stop? Changes nothing
+sudo SPINE PANIC       # something is wrong: hold everything (HOLD ends it)
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
 SPINE QUARANTINE       # what is locked away
@@ -110,6 +112,31 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 - **It stops itself:** after 10 files in an hour. Broken signature lists of other scanners have already quarantined hundreds of good files. It then only blocks, says so, and goes on after another `sudo SPINE FIX`.
 - **It costs nothing:** the gate leaves a request in `/run/spine/fix`, systemd starts `spine-fix`, and that ends when it is done. The gate itself still cannot write to your files.
 
+## PANIC
+
+`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Nothing is deleted, moved or ended, and it lasts as long as you want.
+
+| What | During PANIC |
+| --- | --- |
+| Who talks to the internet | Written down first, before it is cut: `SPINE PANIC SHOW` |
+| Internet | Cut in both directions, also for the system. `localhost` goes on |
+| Programs | Stand still (`SIGSTOP`), new ones as well. They keep their memory |
+| Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS |
+| USB | New devices are refused. Connected ones are switched off, except the system disk, keyboard, mouse, sound, Bluetooth and hubs. A stick is unmounted first; if it is in use, it stays |
+| Bluetooth | Paired headphones stay connected, nobody new can pair |
+| Windows of stopped programs | Minimised in KDE, and back afterwards |
+
+**`sudo SPINE HOLD` ends it** (`WATCH` and `FIX` too): programs, internet, USB and windows come back as they were.
+
+**You cannot be locked in.** The holding is done by the service `spine-panic`, the opening by a small script that needs nothing of SPINE. systemd runs the script whenever the service ends: after a crash, when it is killed, and when it gives no sign of life for a minute. By hand: `sudo spine-panic-open`. A restart ends it as well.
+
+- **What goes on, and why:** a name is not enough. A program has to come from a generation of THORNS and be part of the desktop. `SPINE PANIC TEST` lists both sides.
+- **Side effects:** downloads and online games lose their connection, and SKIN reports that WARP is gone. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
+- **A mouse or keyboard you plug in now is refused.** Leave PANIC first, or restart.
+- **Hyprland:** windows are not minimised there. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
+- **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on.
+- It holds, it does not search yet. The reports are in `/var/lib/spine/panic`, the last 20. Off: `programs.spine.panic.enable = false`.
+
 ## Decoys
 
 Ransomware takes every document and picture it finds. Five ordinary looking files wait for it, and nobody else has a reason to change them:
@@ -193,8 +220,9 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/paste.rs`, `paste.nix` | Pastes |
+| `source/src/panic.rs`, `panic.nix` | PANIC; the script that opens everything again |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (116 tests).
+Tests: `cd source && cargo test` (128 tests).

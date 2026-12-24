@@ -5,7 +5,8 @@
 //!
 //! It sees and reports everything. In HOLD (the default) it also refuses to
 //! open a file that a scanner calls malware, in FIX it also moves it into
-//! quarantine, and freezes a program that rewrites a decoy. Only a command of the
+//! quarantine, and freezes a program that rewrites a decoy. In PANIC, which only
+//! the user starts, the whole computer is held where it is. Only a command of the
 //! user deletes a file or ends a program.
 //!
 //!   SPINE            report
@@ -15,6 +16,7 @@
 //!   spine yara       started when the gate needs it: the YARA engine
 //!   spine fix-worker started when the gate asks for it (FIX): moves malware into
 //!                    quarantine
+//!   spine panic-worker  started by `SPINE PANIC`: holds everything until it ends
 //!   spine notify     user service: desktop notifications
 //!   spine decoys     user service: puts the decoy files in place
 //!   spine event      (sudo) write an event; used by other tools (thorns-aide)
@@ -38,6 +40,7 @@ mod lkrg;
 mod look;
 mod mode;
 mod notify;
+mod panic;
 mod paste;
 mod paths;
 mod quarantine;
@@ -71,6 +74,12 @@ usage: SPINE [command]        (upper or lower case)
   FIX             also move what is surely malware into quarantine, and freeze a
                   program that rewrites a decoy
 
+  something is wrong (sudo)
+  PANIC           hold everything where it is: no internet, all programs stand
+                  still, no new devices. Nothing gets lost. HOLD ends it.
+  PANIC TEST      what would be stopped? Changes nothing
+  PANIC SHOW      the last one in detail
+
   decisions       (sudo)
   ALLOW <number>  false alarm: let this exact file through
   DENY <number>   take that back
@@ -94,7 +103,7 @@ usage: SPINE [command]        (upper or lower case)
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
   daemon, gate, yara, yara-build, yara-scan, fix-worker,
-  notify, decoys, paste";
+  panic-worker, notify, decoys, paste";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -110,7 +119,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "notify") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -125,6 +134,7 @@ fn main() {
         "watch" => cli::set_mode(Mode::Watch),
         "hold" => cli::set_mode(Mode::Hold),
         "fix" => cli::set_mode(Mode::Fix),
+        "panic" => panic::command(rest),
         "allow" => cli::permit(rest, true),
         "deny" => cli::permit(rest, false),
         "clear" => cli::clear(rest),
@@ -143,6 +153,7 @@ fn main() {
         "yara-scan" => engine::scan_once(rest),
         "fix-worker" => fix::run(rest),
         "notify" => notify::run(),
+        "panic-worker" => panic::run(),
         "decoys" => decoy::place(rest),
         "paste" => paste::run(),
         "version" | "--version" | "-v" => {
