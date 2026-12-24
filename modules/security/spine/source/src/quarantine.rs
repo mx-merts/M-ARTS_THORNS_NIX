@@ -24,7 +24,6 @@ use serde_json::{json, Value};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
-use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{chown, fchown, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -238,20 +237,20 @@ fn cstring(s: &OsStr) -> io::Result<CString> {
     Ok(CString::new(s.as_bytes())?)
 }
 
-/// Opens a folder; fails if any part of the path is a symbolic link.
+/// Opens a folder; fails if any part of the path is a symbolic link. Step by step
+/// and not with openat2(), which could do it in one call: systemd turns that off
+/// ("Function not implemented") in services with RestrictSUIDSGID.
 fn open_dir(path: &Path) -> io::Result<File> {
-    let c = cstring(path.as_os_str())?;
-    // SAFETY: open_how is a plain C struct; all zero is its empty value.
-    let mut how: libc::open_how = unsafe { mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: valid path and struct, with the size of that struct.
-    let fd = unsafe { libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, c.as_ptr(), &raw const how, mem::size_of_val(&how)) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+    let mut dir = File::open("/")?;
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(other("not a full path"));
     }
-    // SAFETY: just created, owned by nobody else.
-    Ok(unsafe { File::from_raw_fd(fd as i32) })
+    for part in parts {
+        let Component::Normal(name) = part else { return Err(other("not a plain path")) };
+        dir = open_in(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    }
+    Ok(dir)
 }
 
 fn open_in(dir: &File, name: &OsStr, flags: i32, mode: u32) -> io::Result<File> {
@@ -1081,6 +1080,23 @@ mod tests {
         assert_eq!(w.state(id), "quarantined");
         assert!(allow::read(&w.paths.allowed).is_empty(), "the permission is taken back");
         assert_eq!(entries(&w.paths.quarantine)[0].state, "kept");
+    }
+
+    #[test]
+    fn opens_only_plain_paths() {
+        let w = world("qopen");
+        fs::create_dir_all(w.home.join("Documents/a/b")).unwrap();
+        symlink(w.home.join("Documents"), w.home.join("Downloads/link")).unwrap();
+        let ino = |p: &str| open_dir(&w.home.join(p)).and_then(|f| f.metadata()).map(|m| m.ino());
+        assert_eq!(ino("Documents/a/b").unwrap(), fs::metadata(w.home.join("Documents/a/b")).unwrap().ino());
+        assert!(ino("Downloads/link").is_err(), "a link at the end");
+        assert!(ino("Downloads/link/a/b").is_err(), "a link on the way");
+        assert!(ino("Documents/../Documents/a").is_err());
+        assert_eq!(ino("Documents/none/b").unwrap_err().kind(), ErrorKind::NotFound);
+        w.file("Documents/file", "x");
+        assert!(ino("Documents/file").is_err());
+        assert!(open_dir(Path::new("home")).is_err() && open_dir(Path::new("")).is_err());
+        assert!(open_dir(Path::new("/")).is_ok());
     }
 
     #[test]

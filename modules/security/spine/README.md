@@ -1,4 +1,4 @@
-# SPINE-0.5.1 — Security Spine
+# SPINE-0.5.2 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well. SKIN watches the network, NERV the hardware.
 
@@ -164,4 +164,4 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (97 tests).
+Tests: `cd source && cargo test` (98 tests).

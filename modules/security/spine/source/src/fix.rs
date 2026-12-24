@@ -35,6 +35,7 @@ const PATIENCE: Duration = Duration::from_secs(3600);
 const LIMIT: usize = 10;
 const HOUR: u64 = 3600;
 const MOVED: &str = "FIX moved #";
+const FAILED: &str = "FIX could not move #";
 pub const STOPPED: &str = "FIX stopped itself: too many files in one hour";
 
 /// Is this surely malware, and not only unwanted, suspicious or a mention?
@@ -130,7 +131,7 @@ impl Worker {
         let name = t.path.rsplit('/').next().unwrap_or_default();
         let failed = |e: &io::Error| {
             // Gone meanwhile: nothing to report.
-            let title = format!("FIX could not move #{} {name}", t.id);
+            let title = format!("{FAILED}{} {name}", t.id);
             let events = read_events(&self.paths.events).unwrap_or_default();
             if e.kind() != ErrorKind::NotFound && !open_flaws(&events).iter().any(|f| str_of(f, "title") == title) {
                 self.hub.emit("medium", "system", &title, &format!("{}\n{e}\nIt stays blocked where it is", t.path), None);
@@ -158,7 +159,11 @@ impl Worker {
             return true;
         }
         match self.quarantine.take(t.id, &self.places, false) {
-            Ok(d) => self.tell(name, &d),
+            Ok(d) => {
+                self.tell(name, &d);
+                // It works now: an older failure with one of these is over.
+                self.hub.solve(|f| d.entry.threats.iter().any(|(id, _)| str_of(f, "title").starts_with(&format!("{FAILED}{id} "))));
+            }
             Err(e) => failed(&e),
         }
         true
@@ -283,6 +288,8 @@ mod tests {
         assert!(w.w.round());
         assert_eq!((w.state(id).as_str(), requests(&w.paths).as_slice()), ("held", [id].as_slice()));
         w.w.quarantine.quiet = Duration::ZERO;
+        w.hub.emit("medium", "system", &format!("{FAILED}{id} a.exe"), "", None); // an earlier try
+        w.hub.emit("medium", "system", &format!("{FAILED}{id}9 other.exe"), "", None);
         // Somebody still writes to it.
         let writer = OpenOptions::new().append(true).open(w.down.join("a.exe")).unwrap();
         assert!(w.w.round());
@@ -292,6 +299,8 @@ mod tests {
         assert_eq!((w.state(id).as_str(), w.state(odd).as_str()), ("quarantined", "suspect"));
         assert!(!w.down.join("a.exe").exists() && w.down.join("b.sh").exists());
         assert!(w.titles().contains(&format!("FIX moved #{id} to quarantine: a.exe")), "{:?}", w.titles());
+        let events = read_events(&w.paths.events).unwrap();
+        assert_eq!(open_flaws(&events).len(), 1, "only the other failure is still open");
     }
 
     #[test]
