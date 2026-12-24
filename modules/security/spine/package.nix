@@ -14,14 +14,14 @@ in
 
 rustPlatform.buildRustPackage {
   pname = "spine";
-  version = "0.5.0";
+  version = "0.5.1";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
 
   nativeBuildInputs = [ makeWrapper ];
 
-  # The unit tests (cargo test, 92 of them) were run during development. They
+  # The unit tests (cargo test, 97 of them) were run during development. They
   # read /etc/passwd and use temp directories, which the Nix build sandbox does
   # not reliably provide, so they are not part of the package build.
   doCheck = false;

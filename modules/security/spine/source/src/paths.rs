@@ -15,6 +15,10 @@ pub struct Paths {
     /// Records of the quarantine; the files themselves are below files/.
     pub quarantine: PathBuf,
     pub mode: PathBuf,
+    /// Requests of the gate: move this threat into quarantine (FIX).
+    pub fix: PathBuf,
+    /// Exists after FIX has stopped itself.
+    pub fix_stopped: PathBuf,
     pub gate: PathBuf,
     pub audit_log: PathBuf,
     pub booted_kernel: PathBuf,
@@ -34,6 +38,8 @@ impl Paths {
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
             mode: run.join("mode"),
+            fix: run.join("fix"),
+            fix_stopped: run.join("fix-stopped"),
             gate: run.join("gate.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
             booted_kernel: PathBuf::from("/run/booted-system/kernel"),
@@ -57,6 +63,8 @@ impl Paths {
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
             mode: dir.join("mode"),
+            fix: dir.join("fix"),
+            fix_stopped: dir.join("fix-stopped"),
             gate: dir.join("gate.json"),
             audit_log: dir.join("audit.log"),
             booted_kernel: dir.join("booted"),

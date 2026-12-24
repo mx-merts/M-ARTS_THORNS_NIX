@@ -38,6 +38,8 @@ const FRESH: Duration = Duration::from_secs(86_400);
 const PAUSE: Duration = Duration::from_secs(60);
 /// A bigger folder is no download; also a limit for the time this may take.
 const MANY: usize = 100_000;
+/// FIX waits until nothing was written for this long.
+const QUIET: Duration = Duration::from_secs(10);
 
 fn other(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
@@ -87,9 +89,17 @@ impl Places {
     }
 }
 
-/// (files, bytes) of a folder that was made in one go and not touched since;
-/// None = no, or not sure. `seen`: when the threat in it was found.
-fn arrived_together(top: &Path, seen: SystemTime) -> Option<(u64, u64)> {
+/// A folder that may be taken whole.
+struct Whole {
+    files: u64,
+    bytes: u64,
+    /// When the last part of it arrived.
+    last: SystemTime,
+}
+
+/// A folder that was made in one go and not touched since; None = no, or not
+/// sure. `seen`: when the threat in it was found.
+fn arrived_together(top: &Path, seen: SystemTime) -> Option<Whole> {
     let first = fs::symlink_metadata(top).ok()?;
     if !first.is_dir() {
         return None; // also: a link to a folder
@@ -116,7 +126,8 @@ fn arrived_together(top: &Path, seen: SystemTime) -> Option<(u64, u64)> {
             }
         }
     }
-    together(&mut born, worked_on, seen).then_some((files, bytes))
+    let ok = together(&mut born, worked_on, seen); // sorts them
+    ok.then(|| Whole { files, bytes, last: worked_on.max(born[born.len() - 1]) })
 }
 
 /// `born`: when each part was made. `worked_on`: the newest change of a content.
@@ -322,6 +333,19 @@ fn copy(from: &mut File, to: &mut File) -> io::Result<()> {
     to.sync_all()
 }
 
+/// Does a program have this file open for writing? The kernel gives a read lease
+/// only if nobody does. (The caller must ignore SIGIO.)
+fn written_to(file: &File) -> bool {
+    // SAFETY: plain system calls on a descriptor we own.
+    unsafe {
+        if libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) == 0 {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+            return false;
+        }
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+}
+
 /// Programs that were started from this file or folder and still run.
 fn running(path: &Path) -> Vec<(i32, String)> {
     let list = fs::read_dir("/proc").into_iter().flatten().flatten();
@@ -348,11 +372,20 @@ pub struct Done {
 pub struct Quarantine {
     paths: Paths,
     hub: Hub,
+    /// FIX does it, not the user.
+    by_itself: bool,
+    /// QUIET, except in tests.
+    pub quiet: Duration,
 }
 
 impl Quarantine {
     pub fn new(paths: Paths) -> Self {
-        Quarantine { hub: Hub::new(paths.clone()), paths }
+        Quarantine { hub: Hub::new(paths.clone()), paths, by_itself: false, quiet: QUIET }
+    }
+
+    /// For FIX: takes only what is still blocked, and tells the user itself.
+    pub fn by_itself(paths: Paths) -> Self {
+        Quarantine { by_itself: true, ..Self::new(paths) }
     }
 
     fn files(&self) -> PathBuf {
@@ -419,6 +452,9 @@ impl Quarantine {
         for (id, _) in &e.threats {
             self.status(*id, "quarantined", "is in quarantine", sum.filter(|_| *id == e.id))?;
         }
+        if self.by_itself {
+            return Ok(());
+        }
         let what = if e.folder { format!("folder, {} files", e.files) } else { "file".into() };
         self.act(&format!("Quarantined #{} {} ({what})", e.id, e.from.display()));
         Ok(())
@@ -456,8 +492,25 @@ impl Quarantine {
         self.settle_all()
     }
 
-    fn threats(&self) -> Vec<ThreatView> {
+    pub fn threats(&self) -> Vec<ThreatView> {
         threats(&read_events(&self.paths.events).unwrap_or_default())
+    }
+
+    /// Is the download or the unpacking over? Taking half of a folder would leave
+    /// the other half behind.
+    pub fn is_quiet(&self, t: &ThreatView, places: &Places) -> io::Result<bool> {
+        let path = real_path(&t.path)?;
+        let (dir, name) = split(&path)?;
+        let file = open_in(&open_dir(dir)?, name, libc::O_RDONLY, 0)?;
+        let m = file.metadata()?;
+        let changed = SystemTime::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+        let calm = |last: SystemTime| last.elapsed().is_ok_and(|d| d >= self.quiet);
+        if written_to(&file) || !calm(changed) {
+            return Ok(false);
+        }
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(t.ts);
+        let whole = places.candidate(&path).and_then(|top| arrived_together(&top, seen));
+        Ok(whole.map_or(true, |w| calm(w.last)))
     }
 
     /// Takes the file of a threat, or the whole folder it was unpacked with.
@@ -469,6 +522,8 @@ impl Quarantine {
         match t.status.as_str() {
             "quarantined" => return self.finish_copy(t),
             "deleted" => return Err(other(format!("#{id} was deleted"))),
+            // Allowed or dealt with by the user in this very moment.
+            s if self.by_itself && !matches!(s, "held" | "open") => return Err(ErrorKind::NotFound.into()),
             _ => {}
         }
         let path = real_path(&t.path)?;
@@ -492,9 +547,9 @@ impl Quarantine {
         let whole = places
             .candidate(&path)
             .filter(|_| !only_file && m.dev() == store)
-            .and_then(|top| arrived_together(&top, seen).map(|n| (top, n)));
+            .and_then(|top| arrived_together(&top, seen).map(|w| (top, w)));
         let (from, folder, (files, bytes)) = match whole {
-            Some((top, n)) => (top, true, n),
+            Some((top, w)) => (top, true, (w.files, w.bytes)),
             None => (path.clone(), false, (1, m.size())),
         };
         let (from_dir, from_name) = split(&from)?;

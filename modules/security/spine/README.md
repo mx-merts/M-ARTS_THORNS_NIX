@@ -1,6 +1,6 @@
-# SPINE-0.5.0 — Security Spine
+# SPINE-0.5.1 — Security Spine
 
-> The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened. SKIN watches the network, NERV the hardware.
+> The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well. SKIN watches the network, NERV the hardware.
 
 ## Usage
 
@@ -15,6 +15,7 @@ SPINE ASK 12           # what do 70 other scanners say? (also: ASK <file>)
 SPINE STATUS           # is every part running?
 sudo SPINE WATCH       # report everything, stop nothing
 sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
+sudo SPINE FIX         # and what is surely malware goes into quarantine
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
 SPINE QUARANTINE       # what is locked away
@@ -91,6 +92,21 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 - **Power cut or unplugged drive:** the record is on the disk before anything moves, and a file from another drive is removed there only after its copy was checked. SPINE finishes what was interrupted at the next start. Tried on 24 Dec 2026 by killing it about 600 times at random moments: no file was lost.
 - **What it does not do:** a program that already runs goes on running. SPINE names it, so you can stop it.
 
+## FIX
+
+`sudo SPINE FIX` does everything `HOLD` does. What is **surely** malware also goes into quarantine by itself, by the same rules as above, and you are told. What was found and blocked before is moved too. Every boot starts with `HOLD` again.
+
+| Found | FIX |
+| --- | --- |
+| Malware (MEDIUM and worse) in Downloads or Desktop | Moves it |
+| Unwanted program (LOW), a file that only mentions the address of a malware site, a guess of ClamAV (`Heuristics`) | Blocks and reports, the file stays |
+| Anything on a USB drive | Blocks and reports, the drive is not changed |
+| Suspicious (`SUSPECT`), or found only by the weekly scan | Reports |
+
+- **It waits:** until nobody writes to the file and nothing in its folder is newer than 10 seconds, so a download or an unpacking can finish. The file is blocked all the time.
+- **It stops itself:** after 10 files in an hour. Broken signature lists of other scanners have already quarantined hundreds of good files. It then only blocks, says so, and goes on after another `sudo SPINE FIX`.
+- **It costs nothing:** the gate leaves a request in `/run/spine/fix`, systemd starts `spine-fix`, and that ends when it is done. The gate itself still cannot write to your files.
+
 ## Decoys
 
 Ransomware takes every document and picture it finds. Five ordinary looking files wait for it, and nobody else has a reason to change them:
@@ -136,16 +152,16 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 
 | File | What |
 | --- | --- |
-| `default.nix` | Services (`spined`, `spine-gate`, `spine-notify`) and options |
+| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
 | `decoys.nix`, `decoys/make.py` | The decoy files |
 | `source/src/gate.rs` | The gate |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
 | `source/src/decoy.rs`, `ask.rs` | Decoys, VirusTotal |
-| `source/src/quarantine.rs` | Quarantine |
+| `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (92 tests).
+Tests: `cd source && cargo test` (97 tests).

@@ -4,14 +4,16 @@
 //! SPINE - local security event hub, and a gate for malware.
 //!
 //! It sees and reports everything. In HOLD (the default) it also refuses to
-//! open a file that a scanner calls malware. Files are moved (into quarantine and
-//! back) and deleted only by a command of the user; nothing is ever killed.
+//! open a file that a scanner calls malware, in FIX it also moves it into
+//! quarantine. Only a command of the user deletes a file; nothing is ever killed.
 //!
 //!   SPINE            report
 //!   spine daemon     root service: audit log, ClamAV journal, LKRG, system state
 //!   spine gate       root service: answers when a program opens a file in the
 //!                    risky folders
 //!   spine yara       started when the gate needs it: the YARA engine
+//!   spine fix-worker started when the gate asks for it (FIX): moves malware into
+//!                    quarantine
 //!   spine notify     user service: desktop notifications
 //!   spine decoys     user service: puts the decoy files in place
 //!   spine event      (sudo) write an event; used by other tools (thorns-aide)
@@ -25,6 +27,7 @@ mod daemon;
 mod decoy;
 mod engine;
 mod event;
+mod fix;
 mod flaws;
 mod gate;
 mod grade;
@@ -62,6 +65,7 @@ usage: SPINE [command]        (upper or lower case)
   modes           (sudo; every boot starts with HOLD)
   WATCH           report everything, stop nothing
   HOLD            also refuse to open malware
+  FIX             also move what is surely malware into quarantine
 
   decisions       (sudo)
   ALLOW <number>  false alarm: let this exact file through
@@ -81,7 +85,8 @@ usage: SPINE [command]        (upper or lower case)
 
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
-  daemon, gate, yara, yara-build, yara-scan, notify, decoys";
+  daemon, gate, yara, yara-build, yara-scan, fix-worker,
+  notify, decoys";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -97,7 +102,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "notify") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -111,6 +116,7 @@ fn main() {
         "ask" => cli::ask(rest),
         "watch" => cli::set_mode(Mode::Watch),
         "hold" => cli::set_mode(Mode::Hold),
+        "fix" => cli::set_mode(Mode::Fix),
         "allow" => cli::permit(rest, true),
         "deny" => cli::permit(rest, false),
         "clear" => cli::clear(rest),
@@ -125,6 +131,7 @@ fn main() {
         "yara" => engine::run(rest),
         "yara-build" => engine::build(rest),
         "yara-scan" => engine::scan_once(rest),
+        "fix-worker" => fix::run(rest),
         "notify" => notify::run(),
         "decoys" => decoy::place(rest),
         "version" | "--version" | "-v" => {

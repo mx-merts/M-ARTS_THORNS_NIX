@@ -27,6 +27,7 @@
 use crate::allow;
 use crate::decoy::{self, Alarm, Decoy};
 use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
+use crate::fix;
 use crate::look::Look;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
@@ -758,14 +759,28 @@ fn tell_systemd(what: &str) {
     }
 }
 
-fn write_reports(hub: &Hub, rx: mpsc::Receiver<Report>) {
+/// In FIX: asks the worker to move it into quarantine.
+fn ask_to_fix(paths: &Paths, folders: &[PathBuf], b: &BadFile, id: Option<u64>) {
+    let Some(id) = id else { return };
+    let guarded = folders.iter().any(|f| Path::new(&b.path).starts_with(f));
+    let on = mode::read(&paths.mode) == Mode::Fix && !paths.fix_stopped.exists();
+    if on && guarded && !b.odd && fix::sure(&b.says, b.grade, &b.kind) {
+        if let Err(e) = fix::request(paths, id) {
+            eprintln!("spine gate: cannot ask for a quarantine: {e}");
+        }
+    }
+}
+
+fn write_reports(hub: &Hub, paths: &Paths, folders: &[PathBuf], rx: mpsc::Receiver<Report>) {
     for r in rx {
         match r {
             Report::Threat(b, now_held) => {
-                let _ = record(hub, &b, now_held);
+                let id = record(hub, &b, now_held);
+                ask_to_fix(paths, folders, &b, id);
             }
             Report::Blocked { bad, program } => {
                 let id = record(hub, &bad, true);
+                ask_to_fix(paths, folders, &bad, id);
                 let what = id.map_or(String::new(), |i| format!("#{i} "));
                 let key = format!("blocked|{program}|{}", bad.path);
                 hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
@@ -885,7 +900,7 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
     let mut seen = (0, Instant::now());
     let mut last: Option<Instant> = None;
     loop {
-        g.hold.store(mode::read(&g.paths.mode) == Mode::Hold, Relaxed);
+        g.hold.store(mode::read(&g.paths.mode).blocks(), Relaxed);
         g.overdue();
         let loops = g.loops.load(Relaxed);
         if loops != seen.0 {
@@ -987,7 +1002,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         waiting: Mutex::default(),
         allowed: Mutex::default(),
         next: AtomicU64::new(0),
-        hold: AtomicBool::new(mode::read(&paths.mode) == Mode::Hold),
+        hold: AtomicBool::new(mode::read(&paths.mode).blocks()),
         scanner_up: AtomicBool::new(false),
         slow_in_a_row: AtomicU64::new(0),
         rest_until: Mutex::new(None),
@@ -1007,8 +1022,8 @@ fn serve(cfg: Config) -> io::Result<()> {
     }
     let status = Arc::new(Mutex::new((Vec::new(), Vec::new())));
 
-    let hub = Hub::new(paths);
-    thread::spawn(move || write_reports(&hub, rx));
+    let (hub, folders) = (Hub::new(paths.clone()), cfg.folders.clone());
+    thread::spawn(move || write_reports(&hub, &paths, &folders, rx));
     for i in 0..WORKERS {
         let g = Arc::clone(&gate);
         // One worker is always free for programs that wait.

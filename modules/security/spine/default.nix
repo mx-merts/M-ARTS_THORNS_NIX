@@ -89,9 +89,9 @@ in
     # The gate: when a program opens a file in the guarded folders, the kernel
     # asks this service first (fanotify). In every doubt the file opens; if the
     # service hangs, the watchdog kills it and the kernel lets everything pass
-    # (gate.rs explains the rules). WATCH / HOLD: sudo SPINE WATCH|HOLD.
+    # (gate.rs explains the rules). The mode: sudo SPINE WATCH|HOLD|FIX.
     systemd.services.spine-gate = lib.mkIf clam.enable {
-      description = "SPINE gate: malware cannot be opened (HOLD)";
+      description = "SPINE gate: malware cannot be opened (HOLD, FIX)";
       wantedBy = [ "multi-user.target" ];
       after = [ "clamav-daemon.socket" "spine-yara.socket" ];
       startLimitIntervalSec = 0;
@@ -135,6 +135,56 @@ in
         # CHOWN: the log stays readable by wheel.
         CapabilityBoundingSet = [
           "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN"
+        ];
+      };
+    };
+
+    # FIX: the gate leaves a request, systemd starts the worker, which moves the
+    # file into quarantine and ends. No process while there is nothing to do.
+    systemd.paths.spine-fix = lib.mkIf clam.enable {
+      description = "SPINE: requests to quarantine malware (FIX)";
+      wantedBy = [ "paths.target" ];
+      pathConfig = {
+        DirectoryNotEmpty = "/run/spine/fix";
+        MakeDirectory = true;
+        DirectoryMode = "0755";
+      };
+    };
+
+    systemd.services.spine-fix = lib.mkIf clam.enable {
+      description = "SPINE moves malware into quarantine (FIX)";
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = utils.escapeSystemdExecArgs (
+          [ "${spine}/bin/spine" "fix-worker" ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders
+        );
+        Nice = 10;
+        # NOT "strict" with ReadWritePaths: every such path becomes a mount of its
+        # own, and a folder cannot be moved from one mount to another (EXDEV, even
+        # on the same disk). So /home and /var/lib stay on one mount, and the rest
+        # is closed piece by piece.
+        ProtectSystem = "full";
+        ReadOnlyPaths = [ "/nix" ];
+        InaccessiblePaths = [ "-/var/lib/secrets" "-/root" "-/boot" ];
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        NoNewPrivileges = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        RestrictSUIDSGID = true;
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        # DAC_*: the user's folders. CHOWN, FOWNER: lock the file up. SYS_PTRACE:
+        # which programs were started from it. LEASE: is somebody still writing?
+        CapabilityBoundingSet = [
+          "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH" "CAP_CHOWN" "CAP_FOWNER" "CAP_SYS_PTRACE" "CAP_LEASE"
         ];
       };
     };

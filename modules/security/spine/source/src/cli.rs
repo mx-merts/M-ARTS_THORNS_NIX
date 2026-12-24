@@ -4,6 +4,7 @@
 use crate::allow;
 use crate::ask;
 use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_of, threats, u64_of, Hub, ThreatView};
+use crate::fix;
 use crate::grade;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
@@ -128,7 +129,7 @@ fn state_now(t: &ThreatView, mode: Mode, gate: &GateView) -> &'static str {
     if t.status == "suspect" {
         return "SUSPECT";
     }
-    if t.status == "held" && mode == Mode::Hold && gate.ready && gate.covers(&t.path) {
+    if t.status == "held" && mode.blocks() && gate.ready && gate.covers(&t.path) {
         "HELD"
     } else {
         "OPEN"
@@ -193,13 +194,18 @@ pub fn report() -> i32 {
     println!("{}   {}", c.bold(&format!("SPINE {VERSION}")), c.bold(mode.name()));
     match (mode, gate.alive, gate.ready) {
         (Mode::Watch, _, _) => println!("  Everything is reported, nothing is stopped.   sudo SPINE HOLD"),
-        (Mode::Hold, true, true) => println!("  Malware cannot be opened in the guarded places."),
-        (Mode::Hold, true, false) => {
+        (_, true, true) => println!("  Malware cannot be opened in the guarded places."),
+        (_, true, false) => {
             println!("  {}", c.with("1;33", "NOT BLOCKING YET: the virus scanner is not answering (normal in the first minute)."))
         }
-        (Mode::Hold, false, _) => {
+        (_, false, _) => {
             println!("  {}", c.with("1;31", "NOT BLOCKING: the gate is not running. Check: systemctl status spine-gate"))
         }
+    }
+    if mode == Mode::Fix && paths.fix_stopped.exists() {
+        println!("  {}", c.with("1;33", "FIX STOPPED ITSELF: too many files in an hour. Look at SPINE QUARANTINE, then: sudo SPINE FIX"));
+    } else if mode == Mode::Fix {
+        println!("  What is surely malware goes into quarantine by itself.");
     }
     let places: Vec<String> = gate.folders.iter().map(|f| short(f)).collect();
     println!("  guards   {}", if places.is_empty() { "nothing".into() } else { places.join("  ") });
@@ -454,8 +460,13 @@ pub fn set_mode(m: Mode) -> i32 {
         eprintln!("spine: cannot change the mode: {e} (is spine-gate running?)");
         return 1;
     }
+    let hub = Hub::new(paths.clone());
     if old != m {
-        act(&Hub::new(paths.clone()), &format!("Mode changed: {} -> {}", old.name(), m.name()));
+        act(&hub, &format!("Mode changed: {} -> {}", old.name(), m.name()));
+    }
+    // Had FIX stopped itself? The user has decided now.
+    if fs::remove_file(&paths.fix_stopped).is_ok() {
+        hub.solve(|e| str_of(e, "title") == fix::STOPPED);
     }
     // The gate looks at the mode once a second: when this command is done, the
     // new mode is in force.
@@ -463,9 +474,30 @@ pub fn set_mode(m: Mode) -> i32 {
     match m {
         Mode::Watch => println!("WATCH: everything is reported, nothing is stopped. The next boot starts with HOLD."),
         Mode::Hold => println!("HOLD: malware cannot be opened in Downloads, Desktop and on USB drives."),
+        Mode::Fix => println!(
+            "FIX: like HOLD, and what is surely malware in Downloads and Desktop goes into quarantine by itself.\n\
+             Nothing is deleted. On USB drives it is only blocked and reported. The next boot starts with HOLD."
+        ),
     }
     let gate = GateView::read(&paths);
-    if m == Mode::Hold && !gate.ready {
+    if m == Mode::Fix {
+        // What was found before is dealt with too.
+        let folders: Vec<PathBuf> = gate.folders.iter().map(PathBuf::from).collect();
+        let old: Vec<ThreatView> = threats(&load_events(&paths))
+            .into_iter()
+            .filter(|t| fix::wanted(t, &folders) && fs::symlink_metadata(&t.path).is_ok())
+            .collect();
+        for t in &old {
+            if let Err(e) = fix::request(&paths, t.id) {
+                eprintln!("spine: cannot ask for a quarantine: {e}");
+                return 1;
+            }
+        }
+        if !old.is_empty() {
+            println!("{} found earlier will be moved now: {}", old.len(), old.iter().map(|t| format!("#{}", t.id)).collect::<Vec<_>>().join(" "));
+        }
+    }
+    if m.blocks() && !gate.ready {
         println!("WARNING: not blocking right now ({}).", if gate.alive { "the virus scanner is not answering" } else { "the gate is not running" });
         return 1;
     }
@@ -854,6 +886,7 @@ mod tests {
         let (file, dir) = (p.state.to_string_lossy().into_owned(), p.state.parent().unwrap().to_string_lossy().into_owned());
         let t = view(&file, "held");
         assert_eq!(state_now(&t, Mode::Hold, &gate(true, &dir)), "HELD");
+        assert_eq!(state_now(&t, Mode::Fix, &gate(true, &dir)), "HELD");
         assert_eq!(state_now(&t, Mode::Watch, &gate(true, &dir)), "OPEN");
         assert_eq!(state_now(&t, Mode::Hold, &gate(false, &dir)), "OPEN"); // scanner down
         assert_eq!(state_now(&t, Mode::Hold, &gate(true, "/elsewhere")), "OPEN"); // not guarded
