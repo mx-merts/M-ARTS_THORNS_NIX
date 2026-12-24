@@ -6,7 +6,7 @@ let
   clam = config.services.clamav.daemon;
 in
 {
-  imports = [ ./yara.nix ];
+  imports = [ ./yara.nix ./decoys.nix ];
 
   options.programs.spine = {
     enable = lib.mkEnableOption "SPINE, a local security event hub and notifier";
@@ -104,7 +104,8 @@ in
         ] ++ lib.optionals cfg.yara.enable [
           "--yara" cfg.yara.socket
           "--yara-info" cfg.yara.info
-        ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders);
+        ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders
+          ++ lib.concatMap (p: [ "--decoys" p ]) cfg.decoys.places);
         Restart = "always";
         RestartSec = 2;
         WatchdogSec = 20;

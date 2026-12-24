@@ -2,6 +2,7 @@
 //! something. Reading needs no sudo (wheel group); changing does.
 
 use crate::allow;
+use crate::ask;
 use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_of, threats, u64_of, Hub, ThreatView};
 use crate::grade;
 use crate::mode::{self, Mode};
@@ -373,11 +374,46 @@ pub fn show(args: &[String]) -> i32 {
              If you do not know where it came from, delete it. Fine? sudo SPINE ALLOW {id}"
         ),
         "GONE" => println!("  The file is no longer there."),
+        "SEEN" if t.title.contains("decoy") => println!(
+            "  Was this you? Then: sudo SPINE CLEAR {id}\n  \
+             If not: disconnect USB drives, freeze the program if it is named above, and do not restart the computer."
+        ),
         "SEEN" => println!("  Was this you (an update, a new program)? Then: sudo SPINE CLEAR {id}"),
         "ALLOWED" => println!("  You allowed this file. Take it back: sudo SPINE DENY {id}"),
         _ => println!("  You marked this as dealt with."),
     }
     0
+}
+
+/// ASK <number> or ASK <file>
+pub fn ask(args: &[String]) -> i32 {
+    let [what] = args else {
+        eprintln!("usage: SPINE ASK <number or file>");
+        return 2;
+    };
+    let (mut path, mut sum) = (what.clone(), String::new());
+    // "./12" is a file with that name.
+    if let Some(id) = parse_id(args) {
+        let events = load_events(&Paths::system());
+        let Some(t) = threats(&events).into_iter().find(|t| t.id == id && !t.path.is_empty()) else {
+            eprintln!("spine: #{id} is not a file in the THREATS book");
+            return 1;
+        };
+        println!("#{id}  {}", printable(&t.path));
+        (path, sum) = (t.path, t.sha256);
+    }
+    if !ask::is_sha256(&sum) {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path);
+        match file.and_then(|f: File| if f.metadata()?.is_file() { allow::sha256(&f) } else { Err(ErrorKind::InvalidInput.into()) }) {
+            Ok(s) => sum = s,
+            Err(e) => {
+                let hint = if e.kind() == ErrorKind::PermissionDenied { format!("   (try: sudo SPINE ASK {what})") } else { String::new() };
+                eprintln!("spine: cannot read {}: {e}{hint}", printable(&path));
+                return 1;
+            }
+        }
+    }
+    ask::ask(&sum, what)
 }
 
 /// The gate's own files are readable by everyone, the log by wheel; only root
@@ -545,6 +581,11 @@ pub fn status() -> i32 {
             Some(y) => format!("{} rules from {}, sleeps until a file has to be examined", u64_of(y, "rules"), printable(str_of(y, "made"))),
         }
     );
+    match (u64_of(&g, "decoys"), u64_of(&g, "decoys_all")) {
+        (_, 0) => {}
+        (n, all) if n == all => println!("decoys     : {n} in place"),
+        (n, all) => println!("decoys     : {n} of {all} in place (missing ones come back at the next login)"),
+    }
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });
     if let Some(k) = st.get("kernel").filter(|k| k.is_object()) {

@@ -25,6 +25,7 @@
 //! root would EXECUTE it; files above the size limit; a file somewhere else.
 
 use crate::allow;
+use crate::decoy::{self, Alarm, Decoy};
 use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
 use crate::look::Look;
 use crate::mode::{self, Mode};
@@ -75,6 +76,7 @@ pub struct Config {
     /// Socket of the YARA engine, and what is known about its rules (.json).
     pub yara: Option<PathBuf>,
     pub yara_info: Option<PathBuf>,
+    pub decoys: Vec<Decoy>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Config, String> {
@@ -87,6 +89,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
         urls: None,
         yara: None,
         yara_info: None,
+        decoys: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -102,6 +105,7 @@ pub fn parse_args(args: &[String]) -> Result<Config, String> {
             "--urls" => c.urls = Some(v.into()),
             "--yara" => c.yara = Some(v.into()),
             "--yara-info" => c.yara_info = Some(v.into()),
+            "--decoys" => c.decoys.extend(decoy::parse(v)?),
             "--scanner-user" => c.scanner_user = v.clone(),
             _ => return Err(format!("unknown option {a}")),
         }
@@ -168,17 +172,19 @@ enum Report {
     /// The scanner answers: flaws with this title are over ("" = all the gate
     /// reported before it was started).
     Solved(&'static str, u64),
+    Decoy(Alarm),
 }
 
 const SCANNER_DOWN: &str = "Virus scanner is not answering: nothing can be blocked";
 /// Everything the gate itself can report as a flaw.
-const FLAWS: [&str; 6] = [
+const FLAWS: [&str; 7] = [
     SCANNER_DOWN,
     "Virus scanner too slow: HOLD paused for a minute",
     "SPINE cannot guard a folder",
     "SPINE cannot guard a drive",
     "SPINE cannot read the URLhaus list",
     "YARA does not work: the other witnesses go on without it",
+    "A decoy file is not the original",
 ];
 
 struct Gate {
@@ -204,6 +210,9 @@ struct Gate {
     scanned: AtomicU64,
     blocked: AtomicU64,
     slow: AtomicU64,
+    /// Decoys: how many are watched, and is it in the book that one is spoiled?
+    decoys: Mutex<(usize, bool)>,
+    decoys_all: usize,
     reports: Mutex<mpsc::Sender<Report>>,
 }
 
@@ -486,7 +495,7 @@ impl Gate {
 }
 
 /// Real user of a process (from its status, not from file ownership).
-fn uid_of(pid: i32) -> u32 {
+pub fn uid_of(pid: i32) -> u32 {
     fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|s| {
@@ -496,7 +505,7 @@ fn uid_of(pid: i32) -> u32 {
         .unwrap_or(u32::MAX) // gone or unreadable: an ordinary user
 }
 
-fn program_of(pid: i32) -> String {
+pub fn program_of(pid: i32) -> String {
     let exe = fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -515,6 +524,27 @@ fn program_name(exe: Option<String>, comm: Option<String>) -> Option<String> {
             None => Some(e),
         },
         None => comm,
+    }
+}
+
+impl decoy::Listener for Gate {
+    fn alarm(&self, a: Alarm) {
+        self.report(Report::Decoy(a));
+    }
+
+    fn state(&self, watched: usize, spoiled: &BTreeSet<PathBuf>) {
+        let mut d = held(&self.decoys);
+        d.0 = watched;
+        if d.1 == spoiled.is_empty() {
+            d.1 = !d.1;
+            self.report(if d.1 {
+                let list: Vec<String> = spoiled.iter().map(|p| p.display().to_string()).collect();
+                let detail = format!("{}\nDelete it and log in again: a fresh one takes its place", list.join("\n"));
+                Report::Flaw("medium", FLAWS[6], detail, "gate-decoy")
+            } else {
+                Report::Solved(FLAWS[6], 0)
+            });
+        }
     }
 }
 
@@ -740,6 +770,7 @@ fn write_reports(hub: &Hub, rx: mpsc::Receiver<Report>) {
                 let key = format!("blocked|{program}|{}", bad.path);
                 hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
             }
+            Report::Decoy(a) => hub.emit(a.grade, "decoy", &a.title, &a.detail, Some((&a.key, 600))),
             Report::Solved(what, until) => hub.solve(|e| {
                 let title = str_of(e, "title");
                 if what.is_empty() { u64_of(e, "ts") < until && FLAWS.contains(&title) } else { title == what }
@@ -885,6 +916,8 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
                 "urls_skipped": urls.as_ref().map_or(0, |l| l.skipped),
                 "urls_from": urls.as_ref().map_or(0, |l| l.from),
                 "yara": yara,
+                "decoys": held(&g.decoys).0,
+                "decoys_all": g.decoys_all,
             });
             let tmp = g.paths.gate.with_extension("tmp");
             if fs::write(&tmp, st.to_string()).is_ok() {
@@ -962,6 +995,8 @@ fn serve(cfg: Config) -> io::Result<()> {
         scanned: AtomicU64::new(0),
         blocked: AtomicU64::new(0),
         slow: AtomicU64::new(0),
+        decoys: Mutex::default(),
+        decoys_all: cfg.decoys.len(),
         reports: Mutex::new(tx),
         paths: paths.clone(),
     });
@@ -987,6 +1022,10 @@ fn serve(cfg: Config) -> io::Result<()> {
     {
         let (g, s) = (Arc::clone(&gate), Arc::clone(&status));
         thread::spawn(move || tick(&g, &s));
+    }
+    if !cfg.decoys.is_empty() {
+        let (g, all) = (Arc::clone(&gate), cfg.decoys.clone());
+        thread::spawn(move || decoy::watch(&all, &g.paths.decoys, &*g));
     }
     {
         let mut cover = Cover::new(Arc::clone(&gate), &cfg)?;

@@ -60,6 +60,9 @@ in
     "/home/m-arts/Downloads"
     "/home/m-arts/Desktop"
   ];
+  # Decoy files that reveal ransomware (spine/decoys.nix).
+  programs.spine.decoys.documents = "/home/m-arts/Documents";
+  programs.spine.decoys.pictures = "/home/m-arts/Pictures";
 
   # URLhaus (abuse.ch): addresses that spread malware RIGHT NOW. ClamAV does not
   # load this list any more, SPINE searches it (urls.rs): all 288,000 entries

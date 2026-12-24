@@ -1,4 +1,4 @@
-# SPINE-0.4.1 — Security Spine
+# SPINE-0.4.2 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened. SKIN watches the network, NERV the hardware.
 
@@ -11,6 +11,7 @@ SPINE ACTIONS          # what was done about them
 SPINE FLAWS            # problems of the system itself
 SPINE LOG              # all of it, unfiltered
 SPINE SHOW 12          # one entry
+SPINE ASK 12           # what do 70 other scanners say? (also: ASK <file>)
 SPINE STATUS           # is every part running?
 sudo SPINE WATCH       # report everything, stop nothing
 sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
@@ -28,7 +29,7 @@ Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
 | LOW | Unwanted program, test file, script that runs what it downloads | Disappears by itself |
 | MEDIUM | Autostart entry changed, phishing, crypto miner, address of a malware site, unclean shutdown | Stays until you close it |
 | HIGH | Trojan, password stealer, ransomware, **any virus of unknown type** | Stays, prominent |
-| CRITICAL | Attack on the kernel, driver from outside the Nix store | Stays, on top |
+| CRITICAL | Attack on the kernel, driver from outside the Nix store, a decoy file was changed | Stays, on top |
 
 The type of a virus is read from the name of its signature (`grade.rs`). A name is only a hint and can be wrong. The old names used by other tools (`notice`, `warn`, `crit`) are accepted.
 
@@ -69,6 +70,28 @@ The rules are the "core" set of [YARA Forge](https://yarahq.github.io), the one 
 
 ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the same folders, kept no answers and could not see new files before somebody opened them.
 
+## Decoys
+
+Ransomware takes every document and picture it finds. Five ordinary looking files wait for it, and nobody else has a reason to change them:
+
+- **Documents:** `Accounts 2025.xlsx`, `Insurance policy.pdf`, `Work contract.docx`
+- **Pictures:** `Anniversary.jpg`, `Winter trip.png`
+
+| What happens | Grade |
+| --- | --- |
+| One is changed, by whatever program | CRITICAL, with the program and how to freeze it |
+| Two are deleted or moved within a minute | CRITICAL |
+| One is deleted or moved | MEDIUM: was it you? |
+| Opened, read, copied | Nothing |
+
+SPINE only reports; it does not stop the program. It is no guarantee either: ransomware that skips these files or folders is not seen. The files open normally, are made by `decoys/make.py` and contain nothing private. A missing one comes back at the next login; a file of yours with the same name is never touched. Watching costs nothing while nothing happens. Off: `programs.spine.decoys.enable = false`.
+
+## SPINE ASK
+
+`SPINE ASK 12` asks VirusTotal what about 70 scanners know about a file from the THREATS book; `SPINE ASK <file>` takes any file. **Only the SHA-256 is sent**, never the file, its name or its place, and only when you type the command.
+
+Without a key it prints the address of the result page. With a key the answer appears in the terminal (`sudo SPINE ASK 12`): make a free account on virustotal.com, copy the API key from your profile and put it into `/var/lib/secrets/virustotal.key` (root only, never in this repo). A free key is for private use, 4 questions a minute and 500 a day.
+
 ## Flaws
 
 `FLAWS` are not attacks: a service that failed, a kernel update that waits for a reboot, a shutdown that was cut off, a scanner that does not answer. When it is over, SPINE marks the entry as solved and the report no longer shows it; the book keeps it. `sudo SPINE CLEAR 12` works here too. Entries from before 0.3 have no number and are only in the book.
@@ -94,11 +117,13 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | --- | --- |
 | `default.nix` | Services (`spined`, `spine-gate`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
+| `decoys.nix`, `decoys/make.py` | The decoy files |
 | `source/src/gate.rs` | The gate |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
+| `source/src/decoy.rs`, `ask.rs` | Decoys, VirusTotal |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (71 tests).
+Tests: `cd source && cargo test` (78 tests).

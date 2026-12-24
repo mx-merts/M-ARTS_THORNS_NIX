@@ -10,6 +10,8 @@ pub struct Paths {
     pub alive: PathBuf,
     /// SHA-256 sums of files the user allowed (false alarms).
     pub allowed: PathBuf,
+    /// SHA-256 sums of the decoys that were seen intact.
+    pub decoys: PathBuf,
     pub mode: PathBuf,
     pub gate: PathBuf,
     pub audit_log: PathBuf,
@@ -27,6 +29,7 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            decoys: dir.join("decoys.json"),
             mode: run.join("mode"),
             gate: run.join("gate.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
@@ -48,6 +51,7 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            decoys: dir.join("decoys.json"),
             mode: dir.join("mode"),
             gate: dir.join("gate.json"),
             audit_log: dir.join("audit.log"),

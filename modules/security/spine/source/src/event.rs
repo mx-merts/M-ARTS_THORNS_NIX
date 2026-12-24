@@ -85,7 +85,7 @@ pub fn book_of(e: &Value) -> &str {
 fn book_for(src: &str, sev: &str, title: &str) -> &'static str {
     let serious = grade::rank(sev) >= grade::rank("medium");
     match src {
-        "clamav" => "threats",
+        "clamav" | "decoy" => "threats",
         "lkrg" if serious => "threats",
         "aide" if title.starts_with("AIDE: ") => "threats",
         s if s.starts_with("audit:") && serious => "threats",

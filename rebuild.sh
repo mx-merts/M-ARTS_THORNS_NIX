@@ -349,12 +349,36 @@ echo "Booted: ${SPEC:-DESK (base)}"
 # output goes to a temp file; only "Updated input" lines and one short line
 # per failure are shown. Skipped inputs: $SKIPPED (shown in the summary).
 SKIPPED=""
+# Names are not resolved for a few seconds after WARP was paused. Nix does not
+# fail then: it takes the versions it still remembers, and that looked like
+# "already up to date" (24 Dec 2026). So wait first, and look at what Nix says.
+FLAKE_UNCHECKED=0
+wait_for_github() {
+  local i
+  for i in $(seq 1 30); do
+    getent ahosts api.github.com >/dev/null 2>&1 && return 0
+    [ "$i" = 1 ] && echo ">>> Waiting for the network (up to 30 s)..."
+    sleep 1
+  done
+  echo ">>> No answer yet; trying anyway."
+  return 1
+}
+
 flake_update() {
   local log i err ok=0
   log="$(mktemp)"
+  wait_for_github
   if nix flake update --flake /etc/nixos >"$log" 2>&1; then
+    if grep -q "using cached version" "$log"; then
+      echo ">>> GitHub did not answer for every input. Once more:"
+      wait_for_github
+      if ! nix flake update --flake /etc/nixos >"$log" 2>&1 || grep -q "using cached version" "$log"; then
+        FLAKE_UNCHECKED=1
+      fi
+    fi
     grep -v "^warning: Git tree" "$log"
     rm -f "$log"
+    [ "$FLAKE_UNCHECKED" = 1 ] && echo ">>> GitHub did not answer: some inputs were NOT checked for updates."
     return 0
   fi
   err="$(grep -o "HTTP error [0-9]*" "$log" | head -n1)"
@@ -601,6 +625,10 @@ if ask "Update packages before building?"; then
       LOCK_BACKUP=""
     else
       UPDATE_RESULT="flake: updated${TP_NOTE}"
+    fi
+    if [ "$FLAKE_UNCHECKED" = 1 ]; then
+      UPDATE_RESULT="${UPDATE_RESULT/already up to date/NOT CHECKED, GitHub did not answer}"
+      UPDATE_RESULT="${UPDATE_RESULT/flake: updated/flake: updated, some inputs NOT CHECKED}"
     fi
     [ -n "$SKIPPED" ] && UPDATE_RESULT="${UPDATE_RESULT} (skipped:${SKIPPED})"
   else

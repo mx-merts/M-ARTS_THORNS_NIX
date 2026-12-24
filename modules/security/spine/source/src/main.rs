@@ -12,13 +12,16 @@
 //!                    risky folders
 //!   spine yara       started when the gate needs it: the YARA engine
 //!   spine notify     user service: desktop notifications
+//!   spine decoys     user service: puts the decoy files in place
 //!   spine event      (sudo) write an event; used by other tools (thorns-aide)
 
 mod allow;
+mod ask;
 mod audit;
 mod clam;
 mod cli;
 mod daemon;
+mod decoy;
 mod engine;
 mod event;
 mod flaws;
@@ -51,6 +54,8 @@ usage: SPINE [command]        (upper or lower case)
   FLAWS           problems of the system itself
   LOG             all of it, unfiltered            each: [-n N]
   SHOW <number>   one entry in detail
+  ASK <number>    what do 70 other scanners say? (VirusTotal; also ASK <file>)
+                  only the SHA-256 is sent, never the file
 
   modes           (sudo; every boot starts with HOLD)
   WATCH           report everything, stop nothing
@@ -67,7 +72,7 @@ usage: SPINE [command]        (upper or lower case)
 
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
-  daemon, gate, yara, yara-build, yara-scan, notify";
+  daemon, gate, yara, yara-build, yara-scan, notify, decoys";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -94,6 +99,7 @@ fn main() {
         "flaws" => cli::book(Some("flaws"), rest),
         "log" => cli::book(None, rest),
         "show" => cli::show(rest),
+        "ask" => cli::ask(rest),
         "watch" => cli::set_mode(Mode::Watch),
         "hold" => cli::set_mode(Mode::Hold),
         "allow" => cli::permit(rest, true),
@@ -108,6 +114,7 @@ fn main() {
         "yara-build" => engine::build(rest),
         "yara-scan" => engine::scan_once(rest),
         "notify" => notify::run(),
+        "decoys" => decoy::place(rest),
         "version" | "--version" | "-v" => {
             println!("spine {VERSION}");
             0
