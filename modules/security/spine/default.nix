@@ -51,6 +51,9 @@ in
     systemd.tmpfiles.rules = [
       "d /var/lib/spine 0750 root wheel -"
       "f /var/lib/spine/events.jsonl 0640 root wheel -"
+      # Quarantine: the list for wheel, the files themselves for root only.
+      "d /var/lib/spine/quarantine 0750 root wheel -"
+      "d /var/lib/spine/quarantine/files 0700 root root -"
     ];
 
     # Root-side collector. It only observes: blocking is the job of spine-gate.

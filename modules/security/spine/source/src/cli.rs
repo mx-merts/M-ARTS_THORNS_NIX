@@ -7,13 +7,14 @@ use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_o
 use crate::grade;
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
+use crate::quarantine::{self, Entry, Places, Quarantine};
 use crate::util::{local_time, now, printable, span};
 use crate::VERSION;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -65,7 +66,7 @@ impl Paint {
     fn state(&self, s: &str) -> String {
         let t = format!("{s:<7}");
         match s {
-            "HELD" => self.with("32", &t),
+            "HELD" | "JAILED" => self.with("32", &t),
             "OPEN" => self.with("1;31", &t),
             "SUSPECT" => self.with("33", &t),
             _ => t,
@@ -113,6 +114,8 @@ fn state_now(t: &ThreatView, mode: Mode, gate: &GateView) -> &'static str {
     match t.status.as_str() {
         "allowed" => return "ALLOWED",
         "cleared" => return "CLEARED",
+        "quarantined" => return "JAILED",
+        "deleted" => return "DELETED",
         "seen" => return "SEEN",
         _ => {}
     }
@@ -216,9 +219,10 @@ pub fn report() -> i32 {
         })
         .collect();
     let held = all.iter().filter(|(_, s)| *s == "HELD").count();
+    let jailed = all.iter().filter(|(_, s)| *s == "JAILED").count();
     let open = all.iter().filter(|(t, s)| waiting(t, s)).count();
     println!(
-        "\n{}   found {}   held {held}   waiting for you {}",
+        "\n{}   found {}   held {held}   in quarantine {jailed}   waiting for you {}",
         c.bold("LAST 7 DAYS"),
         all.len(),
         if open > 0 { c.with("1;31", &open.to_string()) } else { "0".into() }
@@ -244,7 +248,7 @@ pub fn report() -> i32 {
     }
     match list.iter().find(|(t, s, _)| waiting(t, s)) {
         Some((t, ..)) => println!("\nNEXT   SPINE SHOW {}", t.id),
-        None => println!("\nBOOKS  SPINE THREATS | ACTIONS | FLAWS | LOG"),
+        None => println!("\nBOOKS  SPINE THREATS | ACTIONS | FLAWS | LOG | QUARANTINE"),
     }
     0
 }
@@ -367,11 +371,20 @@ pub fn show(args: &[String]) -> i32 {
     }
     println!();
     match state {
-        "HELD" => println!("  It cannot be opened. Delete it like any other file, or if it is a false alarm:\n  sudo SPINE ALLOW {id}"),
-        "OPEN" => println!("  Do not count on a block here: do not open it. Delete it, then: sudo SPINE CLEAR {id}\n  False alarm: sudo SPINE ALLOW {id}"),
+        "HELD" => println!("  It cannot be opened. Lock it away: sudo SPINE QUARANTINE {id}\n  False alarm: sudo SPINE ALLOW {id}"),
+        "OPEN" => println!("  Do not count on a block here: do not open it. Lock it away: sudo SPINE QUARANTINE {id}\n  False alarm: sudo SPINE ALLOW {id}"),
+        "JAILED" => {
+            if let Some(e) = quarantine::entries(&paths.quarantine).iter().find(|e| e.holds(id)) {
+                println!("  In quarantine since {}: {}", local_time(e.ts), quarantine::extent(e));
+                println!("  It was here: {}", printable(&e.from.to_string_lossy()));
+                jail_mates(e, id);
+            }
+            println!("  False alarm, put it back: sudo SPINE RESTORE {id}\n  Delete it for good: sudo SPINE DELETE {id}");
+        }
+        "DELETED" => println!("  You deleted it."),
         "SUSPECT" => println!(
             "  Only suspicious: SPINE did not block it, and it may be harmless.\n  \
-             If you do not know where it came from, delete it. Fine? sudo SPINE ALLOW {id}"
+             If you do not know where it came from: sudo SPINE QUARANTINE {id}   Fine? sudo SPINE ALLOW {id}"
         ),
         "GONE" => println!("  The file is no longer there."),
         "SEEN" if t.title.contains("decoy") => println!(
@@ -407,7 +420,7 @@ pub fn ask(args: &[String]) -> i32 {
         match file.and_then(|f: File| if f.metadata()?.is_file() { allow::sha256(&f) } else { Err(ErrorKind::InvalidInput.into()) }) {
             Ok(s) => sum = s,
             Err(e) => {
-                let hint = if e.kind() == ErrorKind::PermissionDenied { format!("   (try: sudo SPINE ASK {what})") } else { String::new() };
+                let hint = if e.kind() == ErrorKind::PermissionDenied { format!("   (try: sudo SPINE ASK {})", ask::typed(what)) } else { String::new() };
                 eprintln!("spine: cannot read {}: {e}{hint}", printable(&path));
                 return 1;
             }
@@ -474,6 +487,17 @@ pub fn permit(args: &[String], allow_it: bool) -> i32 {
         eprintln!("spine: #{id} is not a file in the THREATS book");
         return 1;
     };
+    match t.status.as_str() {
+        "quarantined" => {
+            eprintln!("spine: #{id} is in quarantine. A false alarm? sudo SPINE RESTORE {id}");
+            return 1;
+        }
+        "deleted" => {
+            eprintln!("spine: #{id} was deleted");
+            return 1;
+        }
+        _ => {}
+    }
     let mut sum = t.sha256.clone();
     if sum.is_empty() {
         // Found by a scan that does not record the sum.
@@ -505,6 +529,157 @@ pub fn permit(args: &[String], allow_it: bool) -> i32 {
     0
 }
 
+/// Other threats that lie in the same entry.
+fn jail_mates(e: &Entry, id: u64) {
+    let list: Vec<String> = e.threats.iter().filter(|(i, _)| *i != id).map(|(i, _)| format!("#{i}")).collect();
+    if !list.is_empty() {
+        println!("  Also in it: {}", list.join(" "));
+    }
+}
+
+fn places(gate: GateView) -> Places {
+    let paths = |l: Vec<String>| l.into_iter().map(PathBuf::from).collect();
+    Places { homes: "/home".into(), folders: paths(gate.folders), drives: paths(gate.mounts) }
+}
+
+/// QUARANTINE: the list. QUARANTINE <number>: lock it away. With FILE at the
+/// end only the file, even if its folder was just unpacked.
+pub fn quarantine(args: &[String]) -> i32 {
+    let paths = Paths::system();
+    if args.is_empty() {
+        return jail(&paths);
+    }
+    let only_file = args.len() == 2 && args[1].eq_ignore_ascii_case("file");
+    let Some(id) = parse_id(if only_file { &args[..1] } else { args }) else {
+        eprintln!("usage: SPINE QUARANTINE            what is in there\n       sudo SPINE QUARANTINE <number> [FILE]");
+        return 2;
+    };
+    if !need_root(&format!("QUARANTINE {id}")) {
+        return 1;
+    }
+    let done = match Quarantine::new(paths.clone()).take(id, &places(GateView::read(&paths)), only_file) {
+        Ok(d) => d,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            eprintln!("spine: the file of #{id} is no longer there");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("spine: {e}");
+            return 1;
+        }
+    };
+    let e = &done.entry;
+    println!("#{id} is in quarantine: {}  ({})", short(&e.from.to_string_lossy()), quarantine::extent(e));
+    if e.folder {
+        println!("  The whole folder, because everything in it arrived together.");
+        println!("  Only the file? sudo SPINE RESTORE {id}, sudo SPINE DENY {id}, then sudo SPINE QUARANTINE {id} FILE");
+    }
+    jail_mates(e, id);
+    for (pid, name) in &done.running {
+        println!("  WARNING: started from there and STILL RUNNING: {} (process {pid}). Stop it: sudo kill {pid}", printable(name));
+    }
+    if done.names > 1 {
+        println!("  NOTE: the same file has {} more name(s) somewhere else; it cannot be opened there either.", done.names - 1);
+    }
+    println!("  Put it back: sudo SPINE RESTORE {id}     Delete it for good: sudo SPINE DELETE {id}");
+    0
+}
+
+/// What is in quarantine, by kind.
+fn jail(paths: &Paths) -> i32 {
+    if let Err(e) = fs::read_dir(&paths.quarantine) {
+        if e.kind() != ErrorKind::NotFound {
+            eprintln!("spine: cannot read {}: {e}", paths.quarantine.display());
+            return 1;
+        }
+    }
+    let c = Paint::new();
+    let mut all = quarantine::entries(&paths.quarantine);
+    if all.is_empty() {
+        println!("The quarantine is empty.");
+        return 0;
+    }
+    println!("{}   {} in it, {}", c.bold("QUARANTINE"), all.len(), quarantine::size(all.iter().map(|e| e.bytes).sum()));
+    all.sort_by(|a, b| a.kind.cmp(&b.kind)); // keeps the order by time
+    let mut kind = "";
+    for e in &all {
+        if e.kind != kind {
+            kind = &e.kind;
+            println!("\n{}", c.bold(&printable(kind)));
+        }
+        println!("  {:<5} {} {}  {}  ({})", id_text(e.id), c.grade(&e.sev, 9), local_time(e.ts), short(&e.from.to_string_lossy()), quarantine::extent(e));
+        if e.state != "kept" {
+            println!("        was interrupted ({}); the next change in here finishes it", printable(&e.state));
+        }
+    }
+    println!("\nSPINE SHOW <number>     sudo SPINE RESTORE <number>     sudo SPINE DELETE <number>");
+    0
+}
+
+/// RESTORE <number>: a false alarm goes back to its place and is allowed.
+pub fn restore(args: &[String]) -> i32 {
+    let Some(id) = parse_id(args) else {
+        eprintln!("usage: sudo SPINE RESTORE <number>");
+        return 2;
+    };
+    if !need_root(&format!("RESTORE {id}")) {
+        return 1;
+    }
+    let paths = Paths::system();
+    match Quarantine::new(paths.clone()).restore(id, &places(GateView::read(&paths))) {
+        Ok(d) => {
+            println!("#{id} is back: {}  ({})", short(&d.to.to_string_lossy()), quarantine::extent(&d.entry));
+            if d.to != d.entry.from {
+                println!("  Not exactly where it was ({}): that place is gone or taken.", short(&d.entry.from.to_string_lossy()));
+            }
+            println!("  This exact content is allowed from now on. Take it back: sudo SPINE DENY {id}");
+            if d.entry.threats.len() > 1 {
+                jail_mates(&d.entry, id);
+                println!("  These are still not trusted.");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("spine: {e}");
+            1
+        }
+    }
+}
+
+/// DELETE <number>: only what is in quarantine, and only after a "yes".
+pub fn delete(args: &[String]) -> i32 {
+    let Some(id) = parse_id(args) else {
+        eprintln!("usage: sudo SPINE DELETE <number>");
+        return 2;
+    };
+    if !need_root(&format!("DELETE {id}")) {
+        return 1;
+    }
+    let paths = Paths::system();
+    let all = quarantine::entries(&paths.quarantine);
+    let Some(e) = all.iter().find(|e| e.holds(id)) else {
+        eprintln!("spine: #{id} is not in quarantine (first: sudo SPINE QUARANTINE {id})");
+        return 1;
+    };
+    println!("Delete for good: {}  ({})", short(&e.from.to_string_lossy()), quarantine::extent(e));
+    jail_mates(e, id);
+    println!("This cannot be undone. Type yes to delete:");
+    if !quarantine::confirmed() {
+        println!("Nothing was deleted.");
+        return 1;
+    }
+    match Quarantine::new(paths).delete(id) {
+        Ok(_) => {
+            println!("#{id} is deleted.");
+            0
+        }
+        Err(e) => {
+            eprintln!("spine: {e}");
+            1
+        }
+    }
+}
+
 /// CLEAR <number> | ALL: dealt with, stop asking.
 pub fn clear(args: &[String]) -> i32 {
     let all = matches!(args, [a] if a.eq_ignore_ascii_case("all"));
@@ -519,7 +694,7 @@ pub fn clear(args: &[String]) -> i32 {
     let paths = Paths::system();
     let hub = Hub::new(paths.clone());
     let events = load_events(&paths);
-    let open = threats(&events).into_iter().filter(|t| !matches!(t.status.as_str(), "cleared" | "allowed")).map(|t| t.id);
+    let open = threats(&events).into_iter().filter(|t| !matches!(t.status.as_str(), "cleared" | "allowed" | "quarantined" | "deleted")).map(|t| t.id);
     let ids: Vec<u64> = open.chain(open_flaws(&events).into_iter().map(|e| u64_of(e, "id"))).collect();
     let mut n = 0;
     for i in ids {

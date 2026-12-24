@@ -96,6 +96,14 @@ fn explain(code: u32, body: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// As it has to be typed: a name with a blank needs quotes.
+pub fn typed(s: &str) -> String {
+    match s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+#=:,@%".contains(&b)) && !s.starts_with('#') {
+        true => s.to_string(),
+        false => format!("'{}'", s.replace('\'', "'\\''")),
+    }
+}
+
 /// Prints what is known about this content. `again`: the command to repeat.
 pub fn ask(sha256: &str, again: &str) -> i32 {
     let sum = sha256.to_ascii_lowercase();
@@ -107,7 +115,7 @@ pub fn ask(sha256: &str, again: &str) -> i32 {
         if unsafe { libc::geteuid() } == 0 {
             println!("  To see it here, put a free API key into {KEY} (README).");
         } else {
-            println!("  With an API key (README) it can appear here: sudo SPINE ASK {again}");
+            println!("  With an API key (README) it can appear here: sudo SPINE ASK {}", typed(again));
         }
         return 0;
     };
@@ -171,6 +179,14 @@ mod tests {
         let asked = server.join().unwrap();
         assert!(asked.starts_with("GET /files/abc HTTP/1.1\r\n") && asked.contains("x-apikey: KEY123\r\n"), "{asked}");
         assert!(request(&url, "=https", "KEY123").is_err(), "only the allowed protocol");
+    }
+
+    #[test]
+    fn quotes_what_the_shell_would_split() {
+        assert_eq!(typed("Documents/a-b.pdf"), "Documents/a-b.pdf");
+        assert_eq!(typed("Insurance policy.pdf"), "'Insurance policy.pdf'");
+        assert_eq!(typed("it's $x"), "'it'\\''s $x'");
+        assert_eq!(typed("#12"), "'#12'"); // a comment for the shell
     }
 
     #[test]

@@ -98,9 +98,9 @@ fn book_for(src: &str, sev: &str, title: &str) -> &'static str {
 
 /// Holds the log lock until dropped; every writer (daemon, gate, command line)
 /// takes it, so ids are unique and trimming never loses a line.
-struct Lock(#[allow(dead_code)] File);
+pub struct Lock(#[allow(dead_code)] File);
 
-fn lock(events: &Path) -> io::Result<Lock> {
+pub fn lock(events: &Path) -> io::Result<Lock> {
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -229,7 +229,7 @@ impl Hub {
             if old.status == "allowed" {
                 return Ok(Recorded::Known(old.id));
             }
-            if old.status == "cleared" || now.saturating_sub(old.ts) > SAME_THREAT {
+            if matches!(old.status.as_str(), "cleared" | "quarantined" | "deleted") || now.saturating_sub(old.ts) > SAME_THREAT {
                 break; // back again: a new entry
             }
             if t.held && old.status == "open" {
@@ -352,8 +352,8 @@ pub struct ThreatView {
     pub path: String,
     pub sha256: String,
     pub says: Vec<(String, String)>,
-    /// open, held, suspect, allowed, cleared, or "seen" (not a file: nothing to
-    /// block)
+    /// open, held, suspect, allowed, cleared, quarantined, deleted, or "seen"
+    /// (not a file: nothing to block)
     pub status: String,
     pub odd: bool,
 }

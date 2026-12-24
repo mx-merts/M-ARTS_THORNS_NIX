@@ -1,4 +1,4 @@
-# SPINE-0.4.2 — Security Spine
+# SPINE-0.5.0 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened. SKIN watches the network, NERV the hardware.
 
@@ -17,6 +17,10 @@ sudo SPINE WATCH       # report everything, stop nothing
 sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
+SPINE QUARANTINE       # what is locked away
+sudo SPINE QUARANTINE 12   # lock it away
+sudo SPINE RESTORE 12      # false alarm: put it back and allow it
+sudo SPINE DELETE 12       # delete it for good, asks first
 ```
 
 Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
@@ -33,7 +37,7 @@ Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
 
 The type of a virus is read from the name of its signature (`grade.rs`). A name is only a hint and can be wrong. The old names used by other tools (`notice`, `warn`, `crit`) are accepted.
 
-States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspicious, not blocked · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
+States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspicious, not blocked · `OPEN` do not rely on a block · `SEEN` an event, not a file · `GONE` the file is not there any more · `JAILED` in quarantine · `DELETED` you deleted it · `ALLOWED` / `CLEARED` your decision. `HELD` is only shown while the block is **really working**.
 
 ## The gate (`spine-gate`)
 
@@ -69,6 +73,23 @@ The rules are the "core" set of [YARA Forge](https://yarahq.github.io), the one 
 - **Updates of YARA-X:** the package build tries the new library with a small rule set, and the rules are compiled again on the first start.
 
 ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the same folders, kept no answers and could not see new files before somebody opened them.
+
+## Quarantine
+
+`sudo SPINE QUARANTINE 12` moves a file from the THREATS book to `/var/lib/spine/quarantine/files`, sorted by kind and date. Only root can get in there, so nothing in it can be opened or started. Nothing is lost: `RESTORE` puts it back where it was, with its owner and rights, and `DELETE` is the only command that deletes, after you type `yes`. SPINE never deletes by itself.
+
+**Only the file, or its whole folder?** A virus often comes in a folder that was just unpacked, and the rest of it is worth nothing alone. The folder is taken whole only if **all** of this is true, otherwise only the file:
+
+- It lies directly in a guarded folder (Downloads or Desktop). So never a home folder, never Downloads, Desktop or Documents themselves, never a drive, never a hidden folder, and nothing that contains one of these.
+- It was not older than a day when the threat was found.
+- Everything in it arrived in one go, without a pause of more than a minute, and nothing in it was edited later. If you put a file of your own in there afterwards, only the virus is taken.
+- It is not a project (`.git`, `.hg`, `.svn`) and all of it is on the same disk as SPINE.
+
+`sudo SPINE QUARANTINE 12 FILE` never takes the folder. Files can only be taken from the home folders and from connected drives.
+
+- **Restore:** only #12 is allowed from then on. Other threats that lie in the same folder come back too but stay blocked. Nothing is ever replaced: if the name is taken, the file gets its number (`x (12).exe`); if its folder is gone, it goes to the nearest one that still exists.
+- **Power cut or unplugged drive:** the record is on the disk before anything moves, and a file from another drive is removed there only after its copy was checked. SPINE finishes what was interrupted at the next start. Tried on 24 Dec 2026 by killing it about 600 times at random moments: no file was lost.
+- **What it does not do:** a program that already runs goes on running. SPINE names it, so you can stop it.
 
 ## Decoys
 
@@ -122,8 +143,9 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
 | `source/src/decoy.rs`, `ask.rs` | Decoys, VirusTotal |
+| `source/src/quarantine.rs` | Quarantine |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (78 tests).
+Tests: `cd source && cargo test` (92 tests).

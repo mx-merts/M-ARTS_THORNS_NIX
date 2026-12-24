@@ -4,7 +4,8 @@
 //! SPINE - local security event hub, and a gate for malware.
 //!
 //! It sees and reports everything. In HOLD (the default) it also refuses to
-//! open a file that a scanner calls malware. It never deletes, moves or kills.
+//! open a file that a scanner calls malware. Files are moved (into quarantine and
+//! back) and deleted only by a command of the user; nothing is ever killed.
 //!
 //!   SPINE            report
 //!   spine daemon     root service: audit log, ClamAV journal, LKRG, system state
@@ -33,6 +34,7 @@ mod look;
 mod mode;
 mod notify;
 mod paths;
+mod quarantine;
 mod state;
 mod urls;
 mod util;
@@ -65,6 +67,13 @@ usage: SPINE [command]        (upper or lower case)
   ALLOW <number>  false alarm: let this exact file through
   DENY <number>   take that back
   CLEAR <number>  dealt with; CLEAR ALL for everything
+
+  quarantine      (sudo, except for the list)
+  QUARANTINE      what is in there
+  QUARANTINE <number>   lock it away, with its folder if that was just unpacked
+                  (QUARANTINE <number> FILE: never the folder)
+  RESTORE <number>      false alarm: put it back and allow it
+  DELETE <number>       delete it for good; asks first
 
   STATUS          is every part running?
   TEST            (sudo) write a test event
@@ -105,6 +114,9 @@ fn main() {
         "allow" => cli::permit(rest, true),
         "deny" => cli::permit(rest, false),
         "clear" => cli::clear(rest),
+        "quarantine" => cli::quarantine(rest),
+        "restore" => cli::restore(rest),
+        "delete" => cli::delete(rest),
         "status" => cli::status(),
         "test" => cli::test(),
         "event" => cli::event(rest),

@@ -4,6 +4,7 @@ use crate::audit::AuditTail;
 use crate::event::{self, str_of, Hub};
 use crate::flaws::{self, FailedUnits};
 use crate::paths::Paths;
+use crate::quarantine::Quarantine;
 use crate::{clam, kernel, lkrg, state, util, VERSION};
 use std::sync::Arc;
 use std::thread;
@@ -23,6 +24,10 @@ pub fn run() -> i32 {
     hub.solve(|e| str_of(e, "src") == "spine");
     if let Err(e) = flaws::check_last_shutdown(&paths, &hub) {
         eprintln!("spine: cannot write {}: {e}", paths.alive.display());
+    }
+
+    if let Err(e) = Quarantine::new(paths.clone()).settle() {
+        hub.emit("medium", "spine", "An interrupted quarantine could not be finished", &e.to_string(), None);
     }
 
     {

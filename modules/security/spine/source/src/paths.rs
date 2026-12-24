@@ -12,6 +12,8 @@ pub struct Paths {
     pub allowed: PathBuf,
     /// SHA-256 sums of the decoys that were seen intact.
     pub decoys: PathBuf,
+    /// Records of the quarantine; the files themselves are below files/.
+    pub quarantine: PathBuf,
     pub mode: PathBuf,
     pub gate: PathBuf,
     pub audit_log: PathBuf,
@@ -30,6 +32,7 @@ impl Paths {
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
             decoys: dir.join("decoys.json"),
+            quarantine: dir.join("quarantine"),
             mode: run.join("mode"),
             gate: run.join("gate.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
@@ -52,6 +55,7 @@ impl Paths {
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
             decoys: dir.join("decoys.json"),
+            quarantine: dir.join("quarantine"),
             mode: dir.join("mode"),
             gate: dir.join("gate.json"),
             audit_log: dir.join("audit.log"),
