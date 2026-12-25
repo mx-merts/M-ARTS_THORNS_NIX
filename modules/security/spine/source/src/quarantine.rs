@@ -56,7 +56,7 @@ pub struct Places {
 
 impl Places {
     /// The folder a file must stay below: the user's home, or its drive.
-    fn base(&self, path: &Path) -> Option<PathBuf> {
+    pub fn base(&self, path: &Path) -> Option<PathBuf> {
         let plain = path.components().skip(1).all(|c| matches!(c, Component::Normal(_)));
         if !path.is_absolute() || !plain {
             return None;

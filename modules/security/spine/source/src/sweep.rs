@@ -269,7 +269,7 @@ fn homes() -> Vec<PathBuf> {
 }
 
 /// Files of a process as the kernel names them: mapped into its memory, or open.
-fn files_of(p: &Proc) -> BTreeSet<PathBuf> {
+pub fn files_of(p: &Proc) -> BTreeSet<PathBuf> {
     let maps = proc_file(p.pid, "maps").unwrap_or_default();
     let mut all: BTreeSet<PathBuf> = maps.lines().filter_map(|l| l.find('/').map(|i| PathBuf::from(l[i..].replace("\\012", "\n")))).collect();
     for fd in fs::read_dir(format!("/proc/{}/fd", p.pid)).into_iter().flatten().flatten() {

@@ -1,4 +1,4 @@
-# SPINE-0.6.3 — Security Spine
+# SPINE-0.6.4 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -18,7 +18,7 @@ sudo SPINE HOLD        # malware cannot be opened (the default)
 sudo SPINE FIX         # and what is surely malware goes into quarantine
 SPINE PANIC TEST       # what would PANIC stop? Changes nothing
 sudo SPINE PANIC       # something is wrong: hold everything (only HOLD ends it)
-SPINE PANIC LIVE       # watch what is open, what is held and what happens
+SPINE PANIC LIVE       # only its screen: what is open, what is held, what it asks
 sudo SPINE PANIC OPEN x    # open program x, although nobody can judge some of its files
 sudo SPINE PANIC BOOST OFF # read gently, also when nobody uses the computer; undo: ON
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
@@ -137,7 +137,7 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 ## PANIC
 
-`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Then every file of the computer is read, and what is clean opens again, bit by bit. Nothing is deleted, moved or ended.
+`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Then every file of the computer is read, and what is clean opens again, bit by bit. Nothing is deleted or ended, and nothing is moved without a question (below).
 
 | What | During PANIC |
 | --- | --- |
@@ -161,9 +161,9 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 | What came out | What happens |
 | --- | --- |
 | Clean | The program goes on, its windows come back, and it may use the internet |
-| Something was found, or only looks odd | It stays shut. `SPINE SHOW 12`, then `sudo SPINE ALLOW 12` or `sudo SPINE QUARANTINE 12` |
+| Something was found, or only looks odd | It stays shut, and PANIC asks. By hand: `SPINE SHOW 12`, then `sudo SPINE ALLOW 12` or `sudo SPINE QUARANTINE 12` |
 | A file that is no program mentions the address of a malware site, or a text known from fraud mails (a block list, the cache or history of a browser) | Reported, but the program opens |
-| Nobody can judge a file (encrypted, packed, a scanner gives up), or a program borrows the name of a part of the desktop | It stays shut. `sudo SPINE PANIC OPEN <program>` lists these files and asks. That counts for them as they are now, also next time |
+| Nobody can judge a file (encrypted, packed, a scanner gives up), or a program borrows the name of a part of the desktop | It stays shut, and PANIC asks. By hand: `sudo SPINE PANIC OPEN <program>`. Trust counts for these files as they are now, also next time |
 | Its own file was deleted while it ran | It stays shut until PANIC ends |
 
 - **Only what was read goes on.** Another program or script that an open program starts stands still until it was read as well, usually for one or two seconds.
@@ -172,6 +172,26 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 - **PANIC does not end when everything was read.** You end it.
 - If the service that reads is ended or hangs, nothing opens; it starts again and knows what it has read.
 - **Clean means: no witness knows it as malware.** A new virus nobody has seen can still open. Do you have a program in mind? Then do not rely on this: end it, or quarantine it, before you leave PANIC. Everything that still stands still goes on when PANIC ends.
+
+### It asks
+
+`sudo SPINE PANIC` turns its terminal into a screen with nothing but values: internet, USB, how far it is, how fast, and a line for every program. A program that was read and still stays shut becomes a question below the table (`decide.rs`): which files, why, and what to do.
+
+| Key | What |
+| --- | --- |
+| `Y` | Trust these files and open the program |
+| `A` | A find: false alarm, allow this exact content |
+| `Q` | Into quarantine. The program opens if the rest of it is clean |
+| `N` | Keep it shut. Stops the clock |
+| `Tab` | The next question; the clock of this one runs on |
+| `R` | Ask again about everything that was put off |
+| `B`, `D`, `H`, `X` | BOOST on or off, details, end PANIC, close the screen (PANIC goes on) |
+
+- **Every answer needs `Enter`.** A question comes to the front (KDE) and makes a sound, perhaps while you are typing somewhere else. So the keys do nothing for two seconds, and until you have not typed for a second. If the screen is closed, it opens again.
+- **No answer within 10 minutes** (`programs.spine.panic.wait`): the files go into quarantine. Nothing is deleted, `sudo SPINE RESTORE 45` brings one back, and PANIC does not ask about it again. The clock runs without the screen, and stands still while the computer sleeps.
+- **Not moved by itself:** a file that a program has open at that moment, one that is not in a home folder, and more than 10 files in one PANIC. The program then stays shut, and the table says why.
+- An answer counts only for the files that were shown, as they were.
+- Without sudo the screen can only be looked at; a key that changes something asks for the password.
 
 ### How hard does it push?
 
@@ -187,9 +207,9 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 
 **The keyboard:** SPINE looks whether something moves, nothing else. Which key it was is thrown away unread, and nothing of it is kept.
 
-**What you see:** the command tells step by step what it did, who was talking to the internet, what is frozen and where it comes from, what goes on, and every USB device. The last lines are the short version. `SPINE PANIC LIVE` keeps that on the screen and shows what happens meanwhile, `SPINE PANIC SHOW` lists every single process. The last 20 reports are in `/var/lib/spine/panic`.
+**What you see:** the screen above. `D` tells step by step what it did, who was talking to the internet, what is frozen and where it comes from, what goes on, every USB device, and what happened since. In a script or a pipe the command prints the same once, the short version last. `SPINE PANIC SHOW` lists every single process. The last 20 reports are in `/var/lib/spine/panic`.
 
-**After a restart it is still on.** It is held before the network comes up, and after the login a terminal with the live view opens by itself. While you log in, scripts of THORNS that start the desktop may run, until the panel has been there for 5 seconds.
+**After a restart it is still on.** It is held before the network comes up, and after the login a terminal with this screen opens by itself. Questions that were put off are asked again. While you log in, scripts of THORNS that start the desktop may run, until the panel has been there for 5 seconds.
 
 **If somebody ends SPINE on purpose**, or makes it crash, nothing opens. What is held is held by the kernel, not by a running program. systemd starts SPINE again after a second, as often as it takes, and a hang ends after 20 seconds. The screen says how often it was ended. If somebody opens the internet, it is cut again within 5 seconds and reported. A program that copies itself all the time to get away is frozen with its whole group.
 
@@ -203,7 +223,7 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 - **Side effects:** downloads and online games lose their connection. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
 - **SKIN waits:** while the internet is cut it does not report the missing WARP and does not try to repair it. The moment the first program may talk again it reconnects WARP. The kill switch stays closed all the time, so nothing leaves outside the tunnel.
 - **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
-- **Hyprland:** windows are not minimised there. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
+- **Hyprland:** windows are not minimised there, and a question only makes a sound. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
 - **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code after its start. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
 - Hidden folders of the home are read, but not guarded: the desktop needs them and must not wait.
 - Off: `programs.spine.panic.enable = false`.
@@ -282,7 +302,7 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 
 | File | What |
 | --- | --- |
-| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-scan`, `spine-scan-all`, `spine-notify`) and options |
+| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-scan`, `spine-panic-decide`, `spine-scan-all`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
 | `decoys.nix`, `decoys/make.py` | The decoy files |
 | `source/src/gate.rs` | The gate |
@@ -293,9 +313,9 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/paste.rs`, `paste.nix` | Pastes |
-| `source/src/panic.rs`, `screen.rs`, `panic.nix` | PANIC, what it shows, the script that opens everything again |
+| `source/src/panic.rs`, `screen.rs`, `decide.rs`, `panic.nix` | PANIC, what it shows, what it asks, the script that opens everything again |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (166 tests).
+Tests: `cd source && cargo test` (170 tests).

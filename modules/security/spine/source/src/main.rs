@@ -18,6 +18,8 @@
 //!                    quarantine
 //!   spine panic-worker  started by `SPINE PANIC`: holds everything until it ends
 //!   spine panic-scan together with it: reads every file and says what may open
+//!   spine panic-decide  together with it: asks about what stays shut, and locks it
+//!                    away if nobody answers
 //!   spine scan-all   once a week: reads every file in the background
 //!   spine notify     user service: desktop notifications
 //!   spine decoys     user service: puts the decoy files in place
@@ -29,6 +31,7 @@ mod audit;
 mod clam;
 mod cli;
 mod daemon;
+mod decide;
 mod decoy;
 mod engine;
 mod event;
@@ -87,7 +90,9 @@ usage: SPINE [command]        (upper or lower case)
                   still, no new devices. Then read every single file; a program
                   opens when everything that belongs to it is clean. Nothing gets
                   lost. Only HOLD ends it, a restart does not
-  PANIC LIVE      watch it: what is open, what is held, what happens
+                  In a terminal it shows what is open and what is held, and asks
+                  about files nobody can judge. No answer: quarantine
+  PANIC LIVE      only this screen
   PANIC OPEN <program>   open it although nobody can look into some of its files
   PANIC BOOST OFF        read gently even when nobody uses the computer; ON undoes it
   PANIC TEST      what would be stopped? Changes nothing
@@ -116,7 +121,7 @@ usage: SPINE [command]        (upper or lower case)
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
   daemon, gate, yara, yara-build, yara-scan, fix-worker, panic-worker,
-  panic-scan, scan-all, notify, decoys, paste";
+  panic-scan, panic-decide, scan-all, notify, decoys, paste";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -132,7 +137,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-scan" | "scan-all" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-scan" | "panic-decide" | "scan-all" | "notify") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -168,6 +173,7 @@ fn main() {
         "notify" => notify::run(),
         "panic-worker" => panic::run(),
         "panic-scan" => sweep::panic_scan(rest),
+        "panic-decide" => decide::run(rest),
         "scan-all" => sweep::scan_all(rest),
         "decoys" => decoy::place(rest),
         "paste" => paste::run(),

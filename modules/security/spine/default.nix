@@ -35,6 +35,37 @@ let
     # read without touching atime. CHOWN: the log stays readable by wheel.
     CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN" ];
   };
+
+  # What both services that move files into quarantine may do.
+  mover = {
+    Nice = 10;
+    # NOT "strict" with ReadWritePaths: every such path becomes a mount of its
+    # own, and a folder cannot be moved from one mount to another (EXDEV, even
+    # on the same disk). So /home and /var/lib stay on one mount, and the rest
+    # is closed piece by piece.
+    ProtectSystem = "full";
+    ReadOnlyPaths = [ "/nix" ];
+    InaccessiblePaths = [ "-/var/lib/secrets" "-/root" "-/boot" ];
+    PrivateTmp = true;
+    PrivateDevices = true;
+    PrivateNetwork = true;
+    NoNewPrivileges = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectKernelLogs = true;
+    ProtectControlGroups = true;
+    ProtectClock = true;
+    RestrictSUIDSGID = true;
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    # DAC_*: the user's folders. CHOWN, FOWNER: lock the file up. SYS_PTRACE:
+    # which programs were started from it. LEASE: is somebody still writing?
+    CapabilityBoundingSet = [
+      "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH" "CAP_CHOWN" "CAP_FOWNER" "CAP_SYS_PTRACE" "CAP_LEASE"
+    ];
+  };
 in
 {
   imports = [ ./yara.nix ./decoys.nix ./panic.nix ./paste.nix ];
@@ -203,6 +234,23 @@ in
       };
     };
 
+    # PANIC: asks the user about what stays shut, and moves it into quarantine if he
+    # says so or nobody answers (decide.rs). The screen only shows it.
+    systemd.services.spine-panic-decide = lib.mkIf (clam.enable && cfg.panic.enable) {
+      description = "SPINE PANIC asks, and locks away";
+      wantedBy = [ "spine-panic.service" ];
+      after = [ "spine-panic.service" ];
+      unitConfig.ConditionPathExists = "/var/lib/spine/panic-on";
+      restartIfChanged = false;
+      startLimitIntervalSec = 0;
+      serviceConfig = mover // {
+        ExecStart = "${spine}/bin/spine panic-decide --wait ${toString (cfg.panic.wait * 60)}";
+        # When PANIC is over it ends by itself.
+        Restart = "on-failure";
+        RestartSec = 1;
+      };
+    };
+
     # Once a week the same for the whole computer, in the background. What it finds
     # is reported; what it finds clean, PANIC does not have to read again.
     systemd.services.spine-scan-all = lib.mkIf clam.enable {
@@ -236,38 +284,11 @@ in
     systemd.services.spine-fix = lib.mkIf clam.enable {
       description = "SPINE moves malware into quarantine (FIX)";
       startLimitIntervalSec = 0;
-      serviceConfig = {
+      serviceConfig = mover // {
         Type = "oneshot";
         ExecStart = utils.escapeSystemdExecArgs (
           [ "${spine}/bin/spine" "fix-worker" ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders
         );
-        Nice = 10;
-        # NOT "strict" with ReadWritePaths: every such path becomes a mount of its
-        # own, and a folder cannot be moved from one mount to another (EXDEV, even
-        # on the same disk). So /home and /var/lib stay on one mount, and the rest
-        # is closed piece by piece.
-        ProtectSystem = "full";
-        ReadOnlyPaths = [ "/nix" ];
-        InaccessiblePaths = [ "-/var/lib/secrets" "-/root" "-/boot" ];
-        PrivateTmp = true;
-        PrivateDevices = true;
-        PrivateNetwork = true;
-        NoNewPrivileges = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        ProtectClock = true;
-        RestrictSUIDSGID = true;
-        RestrictNamespaces = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        # DAC_*: the user's folders. CHOWN, FOWNER: lock the file up. SYS_PTRACE:
-        # which programs were started from it. LEASE: is somebody still writing?
-        CapabilityBoundingSet = [
-          "CAP_DAC_OVERRIDE" "CAP_DAC_READ_SEARCH" "CAP_CHOWN" "CAP_FOWNER" "CAP_SYS_PTRACE" "CAP_LEASE"
-        ];
       };
     };
 

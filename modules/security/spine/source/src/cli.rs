@@ -3,6 +3,7 @@
 
 use crate::allow;
 use crate::ask;
+use crate::decide;
 use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_of, threats, u64_of, Hub, ThreatView};
 use crate::fix;
 use crate::freeze::{self, Record};
@@ -554,6 +555,31 @@ pub fn set_mode(m: Mode) -> i32 {
     0
 }
 
+/// The content of #id is (not) a false alarm. Gives back whether it was only
+/// suspicious.
+pub fn set_allowed(paths: &Paths, id: u64, allow_it: bool) -> Result<bool, String> {
+    let all = threats(&load_events(paths));
+    let t = all.into_iter().find(|t| t.id == id && !t.path.is_empty()).ok_or_else(|| format!("#{id} is not a file in the THREATS book"))?;
+    match t.status.as_str() {
+        "quarantined" => return Err(format!("#{id} is in quarantine. A false alarm? sudo SPINE RESTORE {id}")),
+        "deleted" => return Err(format!("#{id} was deleted")),
+        _ => {}
+    }
+    let mut sum = t.sha256.clone();
+    if sum.is_empty() {
+        // Found by a scan that does not record the sum.
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&t.path);
+        sum = file.and_then(|f: File| allow::sha256(&f)).map_err(|e| format!("cannot read {}: {e}", printable(&t.path)))?;
+    }
+    let hub = Hub::new(paths.clone());
+    let title = format!("{} #{id} {}", if allow_it { "Allowed" } else { "No longer allowed:" }, t.path);
+    allow::set(&paths.allowed, &sum, allow_it)
+        .and_then(|()| hub.set_status(id, match (allow_it, t.odd) { (true, _) => "allowed", (_, true) => "suspect", _ => "held" }, &title, Some(&sum)))
+        .map_err(|e| e.to_string())?;
+    act(&hub, &title);
+    Ok(t.odd)
+}
+
 /// ALLOW and DENY: this content is (not) a false alarm.
 pub fn permit(args: &[String], allow_it: bool) -> i32 {
     let word = if allow_it { "ALLOW" } else { "DENY" };
@@ -564,46 +590,16 @@ pub fn permit(args: &[String], allow_it: bool) -> i32 {
     if !need_root(&format!("{word} {id}")) {
         return 1;
     }
-    let paths = Paths::system();
-    let Some(t) = threats(&load_events(&paths)).into_iter().find(|t| t.id == id && !t.path.is_empty()) else {
-        eprintln!("spine: #{id} is not a file in the THREATS book");
-        return 1;
+    let odd = match set_allowed(&Paths::system(), id, allow_it) {
+        Ok(odd) => odd,
+        Err(e) => {
+            eprintln!("spine: {e}");
+            return 1;
+        }
     };
-    match t.status.as_str() {
-        "quarantined" => {
-            eprintln!("spine: #{id} is in quarantine. A false alarm? sudo SPINE RESTORE {id}");
-            return 1;
-        }
-        "deleted" => {
-            eprintln!("spine: #{id} was deleted");
-            return 1;
-        }
-        _ => {}
-    }
-    let mut sum = t.sha256.clone();
-    if sum.is_empty() {
-        // Found by a scan that does not record the sum.
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&t.path);
-        match file.and_then(|f: File| allow::sha256(&f)) {
-            Ok(s) => sum = s,
-            Err(e) => {
-                eprintln!("spine: cannot read {}: {e}", printable(&t.path));
-                return 1;
-            }
-        }
-    }
-    let hub = Hub::new(paths.clone());
-    let title = format!("{} #{id} {}", if allow_it { "Allowed" } else { "No longer allowed:" }, t.path);
-    let done = allow::set(&paths.allowed, &sum, allow_it)
-        .and_then(|()| hub.set_status(id, match (allow_it, t.odd) { (true, _) => "allowed", (_, true) => "suspect", _ => "held" }, &title, Some(&sum)));
-    if let Err(e) = done {
-        eprintln!("spine: {e}");
-        return 1;
-    }
-    act(&hub, &title);
     if allow_it {
         println!("#{id} is fine from now on. Only this exact content is allowed; any change is judged anew.");
-    } else if t.odd {
+    } else if odd {
         println!("#{id} counts as suspicious again.");
     } else {
         println!("#{id} is blocked again.");
@@ -622,6 +618,11 @@ fn jail_mates(e: &Entry, id: u64) {
 fn places(gate: GateView) -> Places {
     let paths = |l: Vec<String>| l.into_iter().map(PathBuf::from).collect();
     Places { homes: "/home".into(), folders: paths(gate.folders), drives: paths(gate.mounts) }
+}
+
+/// Where files may be taken from right now.
+pub fn places_now(paths: &Paths) -> Places {
+    places(GateView::read(paths))
 }
 
 /// QUARANTINE: the list. QUARANTINE <number>: lock it away. With FILE at the
@@ -710,6 +711,7 @@ pub fn restore(args: &[String]) -> i32 {
     let paths = Paths::system();
     match Quarantine::new(paths.clone()).restore(id, &places(GateView::read(&paths))) {
         Ok(d) => {
+            decide::is_back(&paths, &d.to);
             println!("#{id} is back: {}  ({})", short(&d.to.to_string_lossy()), quarantine::extent(&d.entry));
             if d.to != d.entry.from {
                 println!("  Not exactly where it was ({}): that place is gone or taken.", short(&d.entry.from.to_string_lossy()));

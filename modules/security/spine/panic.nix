@@ -121,13 +121,23 @@ in
       '';
     };
 
+    wait = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 10;
+      description = ''
+        Minutes a question of PANIC waits for an answer. After that the files it is
+        about go into quarantine. Nothing is deleted.
+      '';
+    };
+
     terminal = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "${pkgs.kitty}/bin/kitty" "--title" "SPINE PANIC" ];
-      defaultText = lib.literalExpression ''[ "''${pkgs.kitty}/bin/kitty" "--title" "SPINE PANIC" ]'';
+      # No --title: the screen changes it when there is a question.
+      default = [ "${pkgs.kitty}/bin/kitty" ];
+      defaultText = lib.literalExpression ''[ "''${pkgs.kitty}/bin/kitty" ]'';
       description = ''
-        Opens by itself after the login while PANIC is on, and shows what is
-        going on. The command to run is put behind it.
+        Opens by itself after the login while PANIC is on, and when PANIC has a
+        question while its screen is closed. The command to run is put behind it.
       '';
     };
   };
@@ -216,6 +226,29 @@ in
       # The shell in this window needs the PATH of the login, not that of a service.
       enableDefaultPath = false;
       serviceConfig.ExecStart = utils.escapeSystemdExecArgs (cfg.panic.terminal ++ [ "${spine}/bin/spine" "panic" "live" "--stay" ]);
+    };
+
+    # PANIC has a question (panic.rs, call_the_user). The screen, if nobody has it open:
+    systemd.user.services.spine-panic-question = {
+      description = "SPINE PANIC has a question";
+      requisite = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      unitConfig.ConditionPathExists = "/run/spine/panic/on";
+      restartIfChanged = false;
+      enableDefaultPath = false;
+      serviceConfig.ExecStart = utils.escapeSystemdExecArgs (cfg.panic.terminal ++ [ "${spine}/bin/spine" "panic" "live" ]);
+    };
+
+    # And a sound. In session.slice: there PANIC lets it play.
+    systemd.user.services.spine-panic-sound = {
+      description = "SPINE PANIC has a question (sound)";
+      unitConfig.ConditionPathExists = "/run/spine/panic/on";
+      serviceConfig = {
+        Type = "oneshot";
+        Slice = "session.slice";
+        TimeoutStartSec = 10;
+        ExecStart = "${pkgs.pipewire}/bin/pw-play ${pkgs.sound-theme-freedesktop}/share/sounds/freedesktop/stereo/dialog-warning.oga";
+      };
     };
   };
 }

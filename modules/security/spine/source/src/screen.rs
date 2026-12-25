@@ -6,15 +6,22 @@
 //! read, what stays shut and which command decides about it.
 //!
 //! Printed once, the details come first and the summary last: the end of the text
-//! is what stays in view. `SPINE PANIC LIVE` turns it round and keeps it fresh.
+//! is what stays in view.
+//!
+//! In a terminal PANIC takes the whole window (`live`): a table with nothing but
+//! values, once a second, and below it the question that waits for an answer
+//! (decide.rs). The same keys may be meant for another window that was in front a
+//! moment ago, so a question listens only after two seconds and a second of silence,
+//! and nothing counts without Enter.
 
 use crate::cli::Paint;
 use crate::event::u64_of;
 use crate::util::{local_time, printable};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LABEL: usize = 11;
 const STATE: usize = 9;
@@ -30,6 +37,10 @@ pub struct Now {
     pub scan: Value,
     /// Packets that wanted to go out.
     pub attempts: u64,
+    /// What waits for an answer (decide.rs).
+    pub asks: Value,
+    /// BOOST was turned off by hand.
+    pub slow: bool,
     pub now: u64,
 }
 
@@ -411,8 +422,170 @@ pub fn left(c: &Paint, n: &Now, width: usize) -> Vec<String> {
     out
 }
 
-/// Keeps the screen fresh until "q". Gives the terminal back as it was.
-pub fn live(read: impl Fn() -> Option<Now>) -> io::Result<()> {
+/// Why the screen was left.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    Closed,
+    /// PANIC shall end.
+    Hold,
+    /// This needs root.
+    Root,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Act {
+    /// (question, word), see decide.rs.
+    Answer(String, String),
+    Boost(bool),
+}
+
+#[derive(Debug, PartialEq)]
+enum Do {
+    Nothing,
+    End(End),
+    Act(Act),
+}
+
+/// Before a question listens.
+const DEAF: Duration = Duration::from_secs(2);
+const SILENCE: Duration = Duration::from_secs(1);
+
+/// What the person in front of it is doing.
+struct View {
+    root: bool,
+    details: bool,
+    scroll: usize,
+    /// Waits for Enter: what is done, in words, and until when.
+    armed: Option<(Do, String, Instant)>,
+    /// The question on the screen, and all that were there already.
+    question: String,
+    known: HashSet<String>,
+    /// Keys before this are not meant for the question.
+    awake: Instant,
+    /// Something went wrong with the last key.
+    said: String,
+}
+
+fn asks<'a>(n: &'a Now, state: &'static str) -> impl Iterator<Item = &'a Value> {
+    list(&n.asks, "asks").iter().filter(move |a| a["here"] == true && a["state"] == state)
+}
+
+/// In the order they are asked: those with a clock first.
+fn queue(n: &Now) -> Vec<&Value> {
+    let (clock, other): (Vec<&Value>, Vec<&Value>) = asks(n, "ask").partition(|a| a["lock"] == true);
+    clock.into_iter().chain(other).collect()
+}
+
+impl View {
+    fn new(root: bool, now: Instant) -> View {
+        View { root, details: false, scroll: 0, armed: None, question: String::new(), known: HashSet::new(), awake: now, said: String::new() }
+    }
+
+    /// The question that is on the screen, and its place in the queue.
+    fn current<'a>(&self, n: &'a Now) -> Option<(usize, &'a Value)> {
+        let all = queue(n);
+        let at = all.iter().position(|a| a["key"] == self.question.as_str()).unwrap_or(0);
+        all.get(at).map(|a| (at, *a))
+    }
+
+    /// Is there a question that was not there a moment ago? Then it needs to be seen
+    /// first. It does not push away the one that is being read.
+    fn look(&mut self, n: &Now, now: Instant) -> bool {
+        if self.armed.as_ref().is_some_and(|(_, _, until)| now > *until) {
+            self.armed = None;
+        }
+        let keys: HashSet<String> = queue(n).iter().filter_map(|a| a["key"].as_str()).map(str::to_string).collect();
+        let new = keys.iter().any(|k| !self.known.contains(k));
+        self.known = keys;
+        let key = self.current(n).map_or(String::new(), |(_, a)| a["key"].as_str().unwrap_or("").to_string());
+        let other = key != self.question;
+        self.question = key;
+        if new || other {
+            self.armed = None;
+        }
+        if new || (other && !self.question.is_empty()) {
+            self.awake = now + DEAF;
+        }
+        self.details &= !new;
+        new
+    }
+
+    fn arm(&mut self, what: Do, words: &str, now: Instant) -> Do {
+        self.armed = Some((what, words.into(), now + Duration::from_secs(20)));
+        Do::Nothing
+    }
+
+    /// `keys`: what came in at once. One key is one byte; more is a paste, somebody
+    /// who types fast, or a key like the arrows.
+    fn press(&mut self, keys: &[u8], n: &Now, now: Instant) -> Do {
+        self.said.clear();
+        if keys.contains(&3) {
+            return Do::End(End::Closed);
+        }
+        if now < self.awake {
+            self.awake = self.awake.max(now + SILENCE);
+            return Do::Nothing;
+        }
+        match keys {
+            [0x1b, b'[' | b'O', b'A'] => self.scroll = self.scroll.saturating_sub(1),
+            [0x1b, b'[' | b'O', b'B'] => self.scroll += 1,
+            [0x1b, b'[', b'5', b'~'] => self.scroll = self.scroll.saturating_sub(15),
+            [0x1b, b'[', b'6', b'~'] => self.scroll += 15,
+            _ => {}
+        }
+        let [key] = keys else {
+            self.armed = None;
+            return Do::Nothing;
+        };
+        let was = self.armed.take();
+        if matches!(key, b'\r' | b'\n') {
+            return was.map_or(Do::Nothing, |(what, ..)| what);
+        }
+        let ask = self.current(n).map(|(_, a)| a);
+        let key = key.to_ascii_lowercase();
+        let word = ask.and_then(|a| match key {
+            b'y' if a["virus"] != true && a["trust"] == true => Some(("trust", "trust and open")),
+            b'a' if a["virus"] == true && a["trust"] == true => Some(("trust", "false alarm, trust it and open")),
+            b'q' if a["lock"] == true => Some(("quarantine", "quarantine")),
+            b'n' => Some(("keep", "keep shut")),
+            _ => None,
+        });
+        // These change something.
+        let changes = word.is_some() || matches!(key, b'b' | b'h' | b'r');
+        if changes && !self.root {
+            return Do::End(End::Root);
+        }
+        if let Some((word, words)) = word {
+            let what = Do::Act(Act::Answer(self.question.clone(), word.into()));
+            return self.arm(what, words, now);
+        }
+        match key {
+            b'h' => return self.arm(Do::End(End::Hold), "end PANIC, everything opens", now),
+            b'b' => return Do::Act(Act::Boost(n.slow)),
+            b'r' if put_off(n) => return self.arm(Do::Act(Act::Answer("all".into(), "again".into())), "ask again", now),
+            b'\t' => {
+                let all = queue(n);
+                let next = self.current(n).map_or(0, |(at, _)| at + 1) % all.len().max(1);
+                self.question = all.get(next).and_then(|a| a["key"].as_str()).unwrap_or("").to_string();
+            }
+            b'd' => (self.details, self.scroll) = (!self.details, 0),
+            0x1b => self.details = false,
+            b'x' => return Do::End(End::Closed),
+            // As in every other viewer, but not when it means "quarantine".
+            b'q' if ask.is_none() => return Do::End(End::Closed),
+            _ => {}
+        }
+        Do::Nothing
+    }
+}
+
+/// Is there anything the user, or the clock, has put off?
+fn put_off(n: &Now) -> bool {
+    asks(n, "keep").chain(asks(n, "stuck")).next().is_some()
+}
+
+/// Keeps the screen fresh until it is left. Gives the terminal back as it was.
+pub fn live(root: bool, read: impl Fn() -> Option<Now>, act: impl Fn(&Act) -> Result<(), String>) -> io::Result<End> {
     // SAFETY: termios is a plain C struct we own; stdin is open.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut old) } != 0 {
@@ -425,31 +598,70 @@ pub fn live(read: impl Fn() -> Option<Now>) -> io::Result<()> {
     unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) };
     print!("\x1b[?1049h\x1b[?25l");
     let mut over = false;
+    let mut view = View::new(root, Instant::now());
+    let mut title = String::new();
     let result = loop {
         let n = read();
         over |= n.is_none();
-        if let Err(e) = draw(n.as_ref()) {
+        let now = Instant::now();
+        let new = n.as_ref().is_some_and(|n| view.look(n, now));
+        let blink = crate::util::now() % 2 == 0;
+        let name = match (view.question.is_empty() || over, blink) {
+            (true, _) => "SPINE PANIC",
+            (_, true) => "!!!!  QUESTION  !!!!",
+            _ => "SPINE PANIC ASKS",
+        };
+        if name != title {
+            print!("\x1b]2;{name}\x07");
+            title = name.into();
+        }
+        // The bell: terminals ring it, or mark their window.
+        if new {
+            print!("\x07");
+        }
+        if let Err(e) = draw(n.as_ref(), &mut view, blink) {
             break Err(e);
         }
-        let mut key = [0u8; 16];
-        match io::stdin().read(&mut key) {
-            Ok(k) if key[..k].iter().any(|b| matches!(b, b'q' | b'Q' | 3)) => break Ok(()),
-            Ok(_) if over => std::thread::sleep(Duration::from_millis(200)),
-            Ok(_) => {}
+        let mut key = [0u8; 64];
+        let keys = match io::stdin().read(&mut key) {
+            Ok(k) => &key[..k],
             Err(e) => break Err(e),
+        };
+        let what = match &n {
+            _ if keys.is_empty() => Do::Nothing,
+            None if keys.iter().any(|b| matches!(b, b'q' | b'Q' | b'x' | b'X' | 3)) => Do::End(End::Closed),
+            None => Do::Nothing,
+            Some(n) => view.press(keys, n, Instant::now()),
+        };
+        match what {
+            Do::End(e) => break Ok(e),
+            Do::Act(a) => view.said = act(&a).err().unwrap_or_default(),
+            Do::Nothing => {}
+        }
+        if over {
+            std::thread::sleep(Duration::from_millis(200));
         }
     };
-    print!("\x1b[?25h\x1b[?1049l");
+    print!("\x1b]2;\x07\x1b[?25h\x1b[?1049l");
     let _ = io::stdout().flush();
     unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
     result
 }
 
-fn draw(n: Option<&Now>) -> io::Result<()> {
+fn draw(n: Option<&Now>, view: &mut View, blink: bool) -> io::Result<()> {
     let (c, (width, height)) = (Paint::new(), size());
     let lines = match n {
-        None => vec![bar(&c, "1;30;42", "PANIC IS OVER", "everything goes on where it stopped", "", width), String::new(), "  q  close this".into()],
-        Some(n) => page(&c, n, width, height),
+        None => vec![bar(&c, "1;30;42", "PANIC IS OVER", "everything goes on where it stopped", "", width), String::new(), " [X] close screen".into()],
+        Some(n) if view.details => {
+            let all = everything(&c, n, width);
+            let room = height.saturating_sub(2);
+            view.scroll = view.scroll.min(all.len().saturating_sub(room));
+            let mut page: Vec<String> = all.iter().skip(view.scroll).take(room).cloned().collect();
+            page.push(String::new());
+            page.push(c.with("90", &format!(" {} - {} / {}    [UP] [DOWN] [PAGE UP] [PAGE DOWN]    [D] back", view.scroll + 1, view.scroll + page.len() - 1, all.len())));
+            page
+        }
+        Some(n) => page(&c, n, view, blink, width, height),
     };
     // Written over the old text, line by line: nothing flickers.
     let body: String = lines.iter().map(|l| format!("{l}\x1b[K\r\n")).collect();
@@ -458,26 +670,209 @@ fn draw(n: Option<&Now>) -> io::Result<()> {
     out.flush()
 }
 
-/// The live page: the summary, what just happened, then as much as fits.
-fn page(c: &Paint, n: &Now, width: usize, height: usize) -> Vec<String> {
-    let mut lines = summary(c, n, width);
-    lines.push(format!("  {}", c.with("90", "q leaves this view, PANIC goes on.   Everything: SPINE PANIC SHOW")));
-    let room = height.saturating_sub(lines.len() + 1);
-    let latest = Now { on: Value::Null, since: n.since.iter().rev().take(6).rev().cloned().collect(), ..Now::default() };
-    let mut more = if n.since.is_empty() { Vec::new() } else {
+/// The summary, what happened since then, and everything else.
+fn everything(c: &Paint, n: &Now, width: usize) -> Vec<String> {
+    let mut all = summary(c, n, width);
+    all.push(String::new());
+    let latest = Now { on: Value::Null, since: n.since.clone(), ..Now::default() };
+    if !n.since.is_empty() {
         let mut l = details(c, &latest, width, false);
         l.drain(..l.iter().position(|t| t.contains("SINCE THEN")).unwrap_or(0));
-        l.push(String::new());
-        l
-    };
-    more.extend(details(c, &Now { on: n.on.clone(), scan: n.scan.clone(), ..Now::default() }, width, false));
-    lines.push(String::new());
-    let hidden = more.len().saturating_sub(room);
-    lines.extend(more.into_iter().take(if hidden > 0 { room.saturating_sub(1) } else { room }));
-    if hidden > 0 {
-        lines.push(format!("    {}", c.with("90", &format!("... {} more lines", hidden + 1))));
+        all.extend(l);
+        all.push(String::new());
     }
-    lines
+    all.extend(details(c, &Now { on: n.on.clone(), scan: n.scan.clone(), ..Now::default() }, width, false));
+    all
+}
+
+/// The page with nothing but values: how it stands, the table, and the question.
+fn page(c: &Paint, n: &Now, view: &View, blink: bool, width: usize, height: usize) -> Vec<String> {
+    const RED: &str = "1;31";
+    const YELLOW: &str = "1;33";
+    const GREEN: &str = "1;32";
+    let (v, s) = (&n.on, &n.scan);
+    let num = |k: &str| u64_of(s, k);
+    let mut top = vec![bar(c, "1;97;41", "PANIC", "", &clock(n.now.saturating_sub(u64_of(v, "since"))), width), String::new()];
+    let mut two = |a: &str, code: &str, state: &str, b: &str, code2: &str, value: &str, more: &str| {
+        top.push(format!(" {a:<9} : {} {b:<5} : {}{more}", c.with(code, &format!("{state:<18}")), c.with(code2, value)));
+    };
+    // How far the reading is.
+    let (known, done, up) = (s.is_object(), s["done"] == true, s["up"] == true);
+    let counted = known && s["listed"] == true;
+    let part = if done { 1.0 } else if counted {
+        // By what is left to read, so a hundred thousand small files do not pretend
+        // that the big ones are done.
+        (1.0 - num("left") as f64 / num("bytes").max(1) as f64).min(num("files") as f64 / num("of").max(1) as f64).clamp(0.0, 0.99)
+    } else { 0.0 };
+    let full = (part * 20.0) as usize;
+    let (code, scan, line) = match (known && up, done, counted) {
+        (false, ..) => (YELLOW, "WAITS".to_string(), String::new()),
+        (_, true, _) => (GREEN, "DONE".into(), String::new()),
+        (_, _, false) => (YELLOW, "COUNTING".into(), String::new()),
+        _ => (YELLOW, format!("{:.0}%", part * 100.0), format!("  [{}{}]", "#".repeat(full), "-".repeat(20 - full))),
+    };
+    match (v["net"] == true, v["talking"] == true) {
+        (true, true) => two("INTERNET", YELLOW, "LIMITED", "SCAN", code, &scan, &line),
+        (true, false) => two("INTERNET", RED, "CUT", "SCAN", code, &scan, &line),
+        _ => two("INTERNET", "1;97;41", "NOT CUT", "SCAN", code, &scan, &line),
+    }
+    let files = if counted { format!("{} / {}", thousands(num("files")), thousands(num("of"))) } else { thousands(num("read_files")) };
+    let usb = v["usb"] == true;
+    two("USB", if usb { RED } else { YELLOW }, if usb { "LOCKED" } else { "OPEN" }, "FILES", "0", &files, "");
+    let speed = if done || !up { "-".into() } else { format!("{}/s", bytes(num("speed"))) };
+    let pair = v["pairing"] == true;
+    two("BLUETOOTH", if pair { YELLOW } else { "90" }, if pair { "CLOSED" } else { "AS IT WAS" }, "SPEED", "0", &speed, "");
+    // WAITS: until nobody uses the computer.
+    let (code, boost) = if n.slow { (RED, "OFF") } else if done { ("90", "-") } else if s["boost"] == true { (GREEN, "ON") } else { (YELLOW, "WAITS") };
+    let left = match num("seconds") {
+        _ if done || !counted => "-".into(),
+        0 => "-".into(),
+        t => crate::util::span(t.max(60)),
+    };
+    two("BOOST", code, boost, "LEFT", "0", &left, "");
+    // Only if there is any.
+    let mut one = |label: &str, code: &str, text: String| top.push(format!(" {label:<9} : {}", c.with(code, &cut(&text, width.saturating_sub(13)))));
+    let ended = u64_of(v, "ended");
+    if ended > 0 {
+        one("SPINE", RED, format!("WAS ENDED {ended}x AND CAME BACK"));
+    }
+    let notes = list(v, "notes").len();
+    if notes > 0 {
+        one("PROBLEMS", RED, format!("{notes}   [D]"));
+    }
+    let programs = list(s, "programs");
+    let belongs = |id: u64| programs.iter().flat_map(|p| list(p, "problems")).any(|x| x[1].as_u64() == Some(id));
+    let found: Vec<String> = list(s, "found").iter().filter(|f| !can_be_opened(f) && f[0] != "mention").filter_map(|f| f[1].as_u64()).filter(|i| *i > 0 && !belongs(*i)).map(|i| format!("#{i}")).collect();
+    if !found.is_empty() {
+        let more = if found.len() > 6 { format!(" + {}", found.len() - 6) } else { String::new() };
+        one("FOUND", RED, format!("{}{more}   SPINE SHOW <number>", found[..found.len().min(6)].join(" ")));
+    }
+    let ids: Vec<u64> = list(&n.asks, "ids").iter().filter_map(Value::as_u64).collect();
+    if let Some(last) = ids.last() {
+        let some: Vec<String> = ids.iter().rev().take(5).rev().map(|i| format!("#{i}")).collect();
+        let more = if ids.len() > 5 { format!("{} + ", ids.len() - 5) } else { String::new() };
+        one("LOCKED UP", YELLOW, format!("{more}{}   BACK : sudo SPINE RESTORE {last}", some.join(" ")));
+    }
+    top.push(String::new());
+
+    let mut bottom = vec![String::new()];
+    let now = list(s, "now").first().and_then(Value::as_str).filter(|_| !done);
+    if let Some(p) = now {
+        bottom.push(format!(" FILE : {}", place(p, width.saturating_sub(9))));
+        bottom.push(String::new());
+    }
+    bottom.extend(question(c, n, view, blink, width));
+    if !view.said.is_empty() {
+        bottom.push(format!(" {}", c.with(RED, &cut(&printable(&view.said), width.saturating_sub(2)))));
+    }
+    bottom.push(match &view.armed {
+        Some((_, words, _)) => format!(" {}    [ANY OTHER KEY] no", c.with("1;30;43", &format!(" [ENTER] {words} "))),
+        None => format!(" [B] boost {}    [D] details    {}[H] end PANIC    [X] close screen", if n.slow { "on" } else { "off" }, if put_off(n) { "[R] ask again    " } else { "" }),
+    });
+
+    let room = height.saturating_sub(top.len() + bottom.len());
+    top.extend(table(c, n, width, room));
+    // A window that is much too small: the question is what counts.
+    let too_much = (top.len() + bottom.len()).saturating_sub(height);
+    top.truncate(top.len().saturating_sub(too_much).max(1));
+    top.extend(bottom);
+    top
+}
+
+/// Every program in a line, `room` lines at most: first what needs somebody, what is
+/// open last.
+fn table(c: &Paint, n: &Now, width: usize, room: usize) -> Vec<String> {
+    let name_width = width.saturating_sub(48).clamp(14, 30);
+    let ask_of = |name: &str| {
+        let mine = |state| asks(n, state).find(|a| list(a, "programs").iter().any(|p| p == name));
+        ["ask", "moving", "wait", "stuck", "keep"].into_iter().find_map(mine)
+    };
+    let mut rows: Vec<(u8, String)> = list(&n.scan, "programs").iter().map(|p| {
+        let name = p["name"].as_str().unwrap_or("");
+        let (all, left, files) = (u64_of(p, "bytes"), u64_of(p, "left"), u64_of(p, "to_do"));
+        let part = if all == 0 { 0 } else { all.saturating_sub(left) * 100 / all };
+        let label = cut(&printable(name), name_width);
+        let row = |code: &str, state: &str, part: u64| format!(" {label:<name_width$}  {}  {:>4}  {:>8}  {:>10}", c.with(code, &format!("{state:<9}")), format!("{part}%"), bytes(all), thousands(files));
+        let said = |code: &str, state: &str, text: &str| format!(" {label:<name_width$}  {}   {}", c.with(code, &format!("{state:<9}")), cut(&printable(text), width.saturating_sub(name_width + 16)));
+        match p["state"].as_str() {
+            Some("open") => (6, said("1;32", "OPEN", "").trim_end().to_string()),
+            Some("held") => match ask_of(name) {
+                Some(a) if a["state"] == "ask" && a["virus"] == true => (0, row("1;97;41", "VIRUS", 100)),
+                Some(a) if a["state"] == "ask" => (1, row("1;31", "QUESTION", 100)),
+                Some(a) if a["state"] == "moving" => (2, said("1;33", "MOVING", "into quarantine")),
+                Some(a) if a["state"] == "stuck" => (5, said("31", "SHUT", a["note"].as_str().unwrap_or(""))),
+                Some(a) if a["state"] == "keep" => (5, said("31", "SHUT", "your answer")),
+                _ => (3, row("1;33", "READING", 100)),
+            },
+            _ if p["busy"] == true => (3, row("1;33", "READING", part.min(99))),
+            _ => (4, row("0", "NEXT", part.min(99))),
+        }
+    }).collect();
+    // Stable: the names stay in their order.
+    rows.sort_by_key(|(rank, _)| *rank);
+    if rows.is_empty() || room < 3 {
+        return Vec::new();
+    }
+    let mut out = vec![c.with("1", &format!(" {:<name_width$}  {:<9}  {:>4}  {:>8}  {:>10}", "PROGRAM", "STATE", "DONE", "SIZE", "FILES LEFT"))];
+    let fits = if rows.len() < room { rows.len() } else { room - 2 };
+    let more = rows.len() - fits;
+    let open = rows[fits..].iter().filter(|(rank, _)| *rank == 6).count();
+    out.extend(rows.into_iter().take(fits).map(|(_, l)| l));
+    if more > 0 {
+        out.push(format!(" + {more} more{}", if open == more { " OPEN".into() } else { format!(", {open} of them OPEN") }));
+    }
+    out
+}
+
+/// The question whose turn it is.
+fn question(c: &Paint, n: &Now, view: &View, blink: bool, width: usize) -> Vec<String> {
+    const SHOWN: usize = 4;
+    let all = queue(n).len();
+    let Some((at, a)) = view.current(n) else { return Vec::new() };
+    let words = format!("  {}  {} / {all}  ", if a["virus"] == true { "VIRUS" } else { "QUESTION" }, at + 1);
+    let side = width.saturating_sub(words.len() + 2) / 2;
+    let line = |label: &str, text: &str| format!("  {label:<7} : {}", cut(&printable(text), width.saturating_sub(13)));
+    let mut out = vec![
+        format!(" {}", c.with(if blink { "1;97;41" } else { "1;31" }, &format!("{}{words}{}", "#".repeat(side), "#".repeat(side)))),
+        String::new(),
+        line("PROGRAM", &self::words(&a["programs"]).join(", ")),
+        line("REASON", a["why"].as_str().unwrap_or("")),
+    ];
+    let files = list(a, "files");
+    for (i, f) in files.iter().take(SHOWN).enumerate() {
+        let (path, site, day) = (text(f, 0), text(f, 3), text(f, 4));
+        let id = f[2].as_u64().filter(|i| *i > 0).map_or(String::new(), |i| format!("#{i}  "));
+        let space = width.saturating_sub(13 + 10 + id.len() + day.len() + 3);
+        let what = if site.is_empty() { place(&path, space) } else { cut(&site, space) };
+        let head = if i == 0 { "FILES   :" } else { "         " };
+        out.push(format!("  {head} {:>8}  {id}{what}   {day}", bytes(f[1].as_u64().unwrap_or(0))).trim_end().to_string());
+    }
+    if files.len() > SHOWN {
+        out.push(format!("            + {} more   [D]", files.len() - SHOWN));
+    }
+    let mut keys = Vec::new();
+    if a["trust"] == true {
+        keys.push(if a["virus"] == true { "[A] false alarm, open" } else { "[Y] trust and open" });
+    }
+    if a["lock"] == true {
+        keys.push("[Q] quarantine");
+    }
+    keys.push("[N] keep shut");
+    if all > 1 {
+        keys.push("[TAB] next");
+    }
+    let awake = Instant::now() >= view.awake;
+    out.extend([
+        String::new(),
+        format!("  {}", c.with(if awake { "1" } else { "90" }, &keys.join("    "))),
+        String::new(),
+        match a["lock"] == true {
+            true => { let t = u64_of(a, "left"); format!("  NO ANSWER : {}", c.with("1;33", &format!("QUARANTINE IN {:02}:{:02}", t / 60, t % 60))) }
+            false => "  NO ANSWER : STAYS SHUT".into(),
+        },
+        String::new(),
+    ]);
+    out
 }
 
 /// "1735000000<tab>froze bash" lines.
@@ -513,6 +908,8 @@ mod tests {
                 "found": [["bad", 34, "high", "/home/me/x\u{1b}[2J", "trojan", 1, ""], ["closed", 0, "low", "/home/me/Games/x.pak", "packed or encrypted", 43_800_000_000u64, ""]],
             }),
             attempts: 31,
+            asks: Value::Null,
+            slow: false,
             now: 1000 + 86_400 + 100,
         }
     }
@@ -557,18 +954,118 @@ mod tests {
         assert!(over.contains("1 new") && over.contains("1 USB device refused") && over.contains("Quanta"));
     }
 
+    fn asked() -> Now {
+        let mut n = now();
+        let of = |name: &str, state: &str| json!({"name": name, "state": state, "bytes": 3_200_000_000u64, "left": 0, "to_do": 0, "problems": []});
+        n.scan["programs"] = json!([of("akonadi", "open"), of("firefox", "held"), of("game", "held"), of("kept", "held"), n.scan["programs"][1], n.scan["programs"][2], of("test-bad", "held")]);
+        let ask = |key: &str, state: &str, virus: bool, name: &str, files: Value| json!({"key": key, "state": state, "here": true, "virus": virus, "programs": [name], "why": if virus { "trojan (X)" } else { "cannot be read (packed or encrypted)" },
+            "files": files, "trust": true, "lock": true, "note": "firefox has it open, not moved", "left": 581});
+        n.asks = json!({"asks": [
+            ask("k1", "ask", false, "firefox", json!([["/home/me/s/AAEAQBI", 390_000_000, 0, "www.example.com", "15 Dec"], ["/home/me/Games/x\u{1b}[2J.pak", 592_000_000, 0, "", "1 Dec"]])),
+            ask("k2", "ask", true, "test-bad", json!([["/home/me/bad", 3000, 44, "", "25 Dec"]])),
+            ask("k3", "stuck", false, "game", json!([])), ask("k4", "keep", false, "kept", json!([]))],
+            "ids": [45, 46], "log": []});
+        n
+    }
+
     #[test]
-    fn the_page_fits_the_window() {
+    fn the_page_shows_values_and_the_question() {
         let c = Paint::plain();
-        for height in [10, 24, 50, 200] {
-            let p = page(&c, &now(), 80, height);
-            assert!(p.len() <= height.max(26), "{height}: {}", p.len());
-            assert!(p.join("\n").contains("END IT"));
+        let start = Instant::now();
+        let v = View::new(true, start);
+        let all = page(&c, &asked(), &v, false, 90, 50).join("\n");
+        for part in [
+            " PANIC", "1d 00:01:40", "INTERNET  : CUT", "SCAN  : 0%  [-----", "FILES : 1,500 / 1,234,567", "BLUETOOTH : CLOSED", "SPEED : 81 MB/s", "BOOST     : ON", "LEFT  : 1h 6m",
+            "PROGRAM", "FILES LEFT", "QUESTION   100%    3.2 GB", "VIRUS      100%", "READING     55%      9 MB       1,200", "NEXT         0%", "SHUT        firefox has it open", "SHUT        your answer",
+            "FILE : ~/Games/x.pak", "QUESTION  1 / 2", "  PROGRAM : firefox", "  REASON  : cannot be read (packed", "  FILES   :   390 MB  www.example.com   15 Dec", "              592 MB  ~/Games/x?[2J.pak   1 Dec",
+            "[Y] trust and open    [Q] quarantine    [N] keep shut    [TAB] next", "NO ANSWER : QUARANTINE IN 09:41", "[B] boost off    [D] details    [R] ask again    [H] end PANIC    [X] close", "LOCKED UP : #45 #46   BACK : sudo SPINE RESTORE 46", "FOUND     : #34",
+        ] {
+            assert!(all.contains(part), "{part}\n{all}");
         }
+        assert!(!all.contains('\u{1b}') && all.lines().all(|l| l.chars().count() <= 90), "{all}");
+        // What needs somebody stands first, what is open last.
+        let at = |t: &str| all.find(t).unwrap();
+        assert!(at("test-bad") < at("firefox ") && at("firefox ") < at("kate") && at("kate") < at("obex") && at("obex") < at("game ") && at("game ") < at("akonadi"));
+        for height in [10, 24, 30, 50] {
+            let p = page(&c, &asked(), &v, true, 60, height);
+            assert!(p.len() <= height.max(20) && p.join("\n").contains("[Q] quarantine"), "{height}: {}\n{}", p.len(), p.join("\n"));
+        }
+        let small = page(&c, &asked(), &v, true, 80, 31);
+        assert!(small.len() <= 31 && small.join("\n").contains(" more, 1 of them OPEN"), "{}", small.join("\n"));
+        // One that has no clock waits until the others are answered.
+        let mut other = asked();
+        other.asks["asks"][0]["lock"] = json!(false);
+        assert!(page(&c, &other, &v, false, 90, 50).join("\n").contains("PROGRAM : test-bad"));
+        // Without a question, and with nothing known at all.
+        let calm = page(&c, &now(), &v, false, 80, 40).join("\n");
+        assert!(!calm.contains("QUESTION") && !calm.contains("[R]") && calm.contains("[H] end PANIC"), "{calm}");
+        assert!(page(&c, &Now::default(), &v, false, 80, 40).join("\n").contains("WAITS"));
+        assert!(everything(&c, &now(), 80).join("\n").contains("USB DEVICES"));
         assert_eq!((thousands(7), thousands(1234), bytes(5), bytes(2_500_000), bytes(43_800_000_000)), ("7".into(), "1,234".into(), "1 KB".into(), "2 MB".into(), "43.8 GB".into()));
         assert!(place("/home/me/abcdefghij", 8) == "...fghij" && place("/x", 8) == "/x");
-        assert!(page(&c, &now(), 80, 34).join("\n").contains("more lines"));
-        assert!(page(&c, &now(), 80, 200).join("\n").contains("USB DEVICES"));
+    }
+
+    #[test]
+    fn nobody_answers_by_accident() {
+        let n = asked();
+        let t = Instant::now();
+        let s = |x: u64| t + Duration::from_millis(x * 100);
+        let mut v = View::new(true, t);
+        assert!(v.look(&n, t) && !v.look(&n, s(1)));
+        // Somebody writes a letter while the window comes to the front.
+        for (i, k) in b"why quit\r".iter().enumerate() {
+            assert_eq!(v.press(&[*k], &n, s(15 + i as u64)), Do::Nothing);
+        }
+        assert_eq!(v.press(b"\r", &n, s(24)), Do::Nothing);
+        assert!(v.armed.is_none());
+        // Then silence: now it listens, and Enter has to follow.
+        let key = |v: &mut View, k: &[u8], at: u64| v.press(k, &n, s(at));
+        assert_eq!(key(&mut v, b"q", 40), Do::Nothing);
+        assert_eq!(key(&mut v, b"u", 41), Do::Nothing);
+        assert_eq!(key(&mut v, b"\r", 42), Do::Nothing);
+        assert_eq!(key(&mut v, b"y\r", 43), Do::Nothing);
+        assert_eq!(key(&mut v, b"Q", 44), Do::Nothing);
+        assert_eq!(key(&mut v, b"\r", 45), Do::Act(Act::Answer("k1".into(), "quarantine".into())));
+        // Too late: it is not armed any more.
+        key(&mut v, b"y", 50);
+        v.look(&n, s(300));
+        assert_eq!(key(&mut v, b"\r", 301), Do::Nothing);
+        // A look at the next one, and back.
+        assert_eq!((key(&mut v, b"\t", 302), v.question.as_str()), (Do::Nothing, "k2"));
+        assert!(!v.look(&n, s(303)) && page(&Paint::plain(), &n, &v, false, 90, 50).join("\n").contains("VIRUS  2 / 2"));
+        assert_eq!((key(&mut v, b"\t", 304), v.question.as_str()), (Do::Nothing, "k1"));
+        // The next question: deaf again. A virus cannot be opened with Y.
+        let mut second = asked();
+        second.asks["asks"][0]["state"] = json!("wait");
+        assert!(!v.look(&second, s(310)) && v.question == "k2");
+        assert_eq!(v.press(b"n", &second, s(311)), Do::Nothing);
+        assert!(v.armed.is_none());
+        v.press(b"y", &second, s(400));
+        assert!(v.armed.is_none());
+        v.press(b"a", &second, s(401));
+        assert_eq!(v.press(b"\n", &second, s(402)), Do::Act(Act::Answer("k2".into(), "trust".into())));
+        // The other keys.
+        let calm = now();
+        v.look(&calm, s(500));
+        assert_eq!(v.press(b"b", &calm, s(501)), Do::Act(Act::Boost(false)));
+        assert_eq!(v.press(b"h", &calm, s(502)), Do::Nothing);
+        assert_eq!(v.press(b"\r", &calm, s(503)), Do::End(End::Hold));
+        assert_eq!((v.press(b"q", &calm, s(504)), v.press(&[3], &calm, s(504))), (Do::End(End::Closed), Do::End(End::Closed)));
+        v.press(b"d", &calm, s(505));
+        v.press(b"\x1b[B", &calm, s(506));
+        assert!(v.details && v.scroll == 1);
+        assert!(v.look(&n, s(507)) && !v.details, "a question is not hidden behind the details");
+        // One more arrives while the first one is read: that one stays, but nobody
+        // answers it with what was typed somewhere else.
+        let mut more = asked();
+        more.asks["asks"][2]["state"] = json!("ask");
+        v.press(b"q", &n, s(600));
+        assert!(v.armed.is_some() && v.look(&more, s(601)) && v.question == "k1" && v.armed.is_none());
+        v.press(b"q", &more, s(602));
+        assert!(v.armed.is_none());
+        // Without sudo it can only be looked at.
+        let mut v = View::new(false, t);
+        assert_eq!((v.press(b"b", &calm, s(1)), v.press(b"d", &calm, s(1)), v.press(b"x", &calm, s(1))), (Do::End(End::Root), Do::Nothing, Do::End(End::Closed)));
     }
 
     #[test]

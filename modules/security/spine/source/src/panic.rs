@@ -33,19 +33,19 @@
 //! (panic.nix) undoes it.
 
 use crate::cli::Paint;
+use crate::decide;
 use crate::event::Hub;
 use crate::freeze::{self, package, proc_file, Proc, Stopped, KEEP};
 use crate::gate::{program_of, tell_systemd};
-use crate::memory::{Memory, Print};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
-use crate::screen::{self, Now};
+use crate::screen::{self, Act, End, Now};
 use crate::util::{self, printable};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -889,7 +889,7 @@ fn users() -> Vec<(u32, u32)> {
 /// what is changed here gets the mark "skipSwitcher", so only that comes back.
 fn hide_windows(paths: &Paths, user: (u32, u32), keep: &[i32]) -> Result<(), String> {
     note(paths, "users", &format!("{} {}", user.0, user.1)).map_err(|e| e.to_string())?;
-    kwin_script(paths, user, &format!(
+    kwin_script(paths, user, "spine-panic", &format!(
         "const keep = {keep:?};\nfor (const w of workspace.windowList()) {{\n  \
          if (w.normalWindow && w.minimizable && !w.minimized && !w.skipSwitcher && !keep.includes(w.pid)) {{\n    \
          w.skipSwitcher = true;\n    w.minimized = true;\n  }}\n}}\n"
@@ -898,15 +898,16 @@ fn hide_windows(paths: &Paths, user: (u32, u32), keep: &[i32]) -> Result<(), Str
 
 /// Brings back the windows of programs that go on.
 fn show_windows(paths: &Paths, user: (u32, u32), of: &[i32]) -> Result<(), String> {
-    kwin_script(paths, user, &format!(
+    kwin_script(paths, user, "spine-panic", &format!(
         "const of = {of:?};\nfor (const w of workspace.windowList()) {{\n  \
          if (w.normalWindow && w.minimized && w.skipSwitcher && of.includes(w.pid)) {{\n    \
          w.skipSwitcher = false;\n    w.minimized = false;\n  }}\n}}\n"
     ))
 }
 
-fn kwin_script(paths: &Paths, user: (u32, u32), script: &str) -> Result<(), String> {
-    let file = paths.panic.join("windows.js");
+/// `name`: two of them at the same time must not be in each other's way.
+fn kwin_script(paths: &Paths, user: (u32, u32), name: &str, script: &str) -> Result<(), String> {
+    let file = paths.panic.join(format!("{name}.js"));
     fs::write(&file, script).map_err(|e| e.to_string())?;
     let kwin = |args: &[&str]| {
         let mut c = Command::new("busctl");
@@ -916,12 +917,67 @@ fn kwin_script(paths: &Paths, user: (u32, u32), script: &str) -> Result<(), Stri
     };
     const ALL: [&str; 2] = ["/Scripting", "org.kde.kwin.Scripting"];
     // No desktop, or another one: this is where it ends.
-    kwin(&[&ALL[..], &["unloadScript", "s", "spine-panic"]].concat())?;
-    let id = kwin(&[&ALL[..], &["loadScript", "ss", &file.to_string_lossy(), "spine-panic"]].concat())?; // "i 7"
+    kwin(&[&ALL[..], &["unloadScript", "s", name]].concat())?;
+    let id = kwin(&[&ALL[..], &["loadScript", "ss", &file.to_string_lossy(), name]].concat())?; // "i 7"
     let id = id.split_whitespace().nth(1).ok_or("KWin gave no number")?.to_string();
     kwin(&[&format!("/Scripting/Script{id}"), "org.kde.kwin.Script", "run"])?;
-    let _ = kwin(&[&ALL[..], &["unloadScript", "s", "spine-panic"]].concat());
+    let _ = kwin(&[&ALL[..], &["unloadScript", "s", name]].concat());
     Ok(())
+}
+
+/// `SPINE PANIC` or `SPINE PANIC LIVE`: a terminal that shows it.
+fn is_screen(cmdline: &str) -> bool {
+    let words: Vec<String> = cmdline.split('\0').filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let spine = words.first().is_some_and(|w| w.rsplit('/').next() == Some("spine"));
+    spine && matches!(words[1..], ["panic"] | ["panic", "live", ..])
+}
+
+/// For every screen the processes above it, the nearest first: one of them has the
+/// window.
+fn screens() -> Vec<Vec<i32>> {
+    let all: HashMap<i32, i32> = freeze::everybody().into_iter().map(|p| (p.pid, p.parent)).collect();
+    let above = |pid: i32| std::iter::successors(Some(pid), |p| all.get(p).copied().filter(|p| *p > 1)).take(30).collect();
+    all.keys().filter(|p| is_screen(&proc_file(**p, "cmdline").unwrap_or_default())).map(|p| above(*p)).collect()
+}
+
+/// Something has to be decided: a sound, and the screen of PANIC in front of all other
+/// windows. If nobody has it open, it opens.
+fn call_the_user(paths: &Paths) {
+    let start = |user: (u32, u32), unit: &str| {
+        let mut c = Command::new("systemctl");
+        c.args(["--user", "--no-block", "start", unit]);
+        c.env("XDG_RUNTIME_DIR", format!("/run/user/{}", user.0)).env_remove("DBUS_SESSION_BUS_ADDRESS").uid(user.0).gid(user.1);
+        if let Err(e) = tool(&mut c, 5) {
+            eprintln!("spine panic: {unit}: {e}");
+        }
+    };
+    let here = !screens().is_empty();
+    for user in users() {
+        start(user, "spine-panic-sound.service");
+        if !here {
+            start(user, "spine-panic-question.service");
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(8);
+    while screens().is_empty() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(500));
+    }
+    let of = screens();
+    for user in users() {
+        // Not KDE: then the sound has to do.
+        let _ = kwin_script(paths, user, "spine-panic-question", &to_the_front(&of));
+    }
+}
+
+fn to_the_front(of: &[Vec<i32>]) -> String {
+    format!(
+        "const of = {of:?};\nfor (const above of of) {{\n  for (const pid of above) {{\n    \
+         const w = workspace.windowList().find(w => w.normalWindow && w.pid === pid);\n    if (!w) continue;\n    \
+         w.skipSwitcher = false;\n    w.minimized = false;\n    \
+         if (w.desktops && w.desktops.length > 0 && !w.desktops.includes(workspace.currentDesktop)) workspace.currentDesktop = w.desktops[0];\n    \
+         workspace.activeWindow = w;\n    break;\n  }}\n}}\n"
+    )
 }
 
 /// A program that copies itself and ends, a thousand times a second, is always
@@ -1399,10 +1455,25 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         });
     }
     let mut round = 0u64;
+    // Questions (decide.rs) that somebody was called for, and lines of its diary.
+    let mut asked: HashSet<String> = HashSet::new();
+    let mut told = if ended > 0 { decide::read(paths)["log"].as_array().map_or(0, Vec::len) } else { 0 };
     loop {
         tell_systemd("WATCHDOG=1");
         thread::sleep(ROUND);
         round += 1;
+        let q = decide::read(paths);
+        let open = |a: &&Value| a["state"] == "ask" && a["here"] == true;
+        let new: Vec<String> = q["asks"].as_array().into_iter().flatten().filter(open).filter_map(|a| a["key"].as_str()).filter(|k| !asked.contains(*k)).map(str::to_string).collect();
+        if !new.is_empty() {
+            asked.extend(new);
+            // Beside this: a desktop that hangs must not keep it from holding.
+            let paths = paths.clone();
+            thread::spawn(move || call_the_user(&paths));
+        }
+        let log = q["log"].as_array().map_or(&[][..], Vec::as_slice);
+        log.iter().skip(told).filter_map(|l| l[1].as_str()).for_each(|l| diary.write(l));
+        told = told.max(log.len());
         findings.read(paths).iter().for_each(|l| diary.write(l));
         let (new, look) = stop_programs(paths, &known, &caller, began, &findings.cleared, &mut done);
         new.iter().for_each(|w| diary.write(&format!("froze {w}")));
@@ -1510,7 +1581,8 @@ pub fn state(paths: &Paths) -> Option<Value> {
 fn current(paths: &Paths) -> Option<Now> {
     let attempts = read(paths.panic.join("attempts")).parse().unwrap_or(0);
     let scan = fs::read(paths.panic.join("scan")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    Some(Now { on: state(paths)?, since: screen::read_since(&paths.panic.join("since")), attempts, scan, now: util::now() })
+    let slow = paths.panic.join("boost-off").exists();
+    Some(Now { on: state(paths)?, since: screen::read_since(&paths.panic.join("since")), attempts, scan, asks: decide::read(paths), slow, now: util::now() })
 }
 
 /// The details first, the summary last: the end is what stays in view.
@@ -1539,8 +1611,16 @@ pub fn command(args: &[String]) -> i32 {
     }
 }
 
+/// Somebody sits in front of it: not a script, not a pipe.
+fn is_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
 fn start(paths: &Paths) -> i32 {
     if let Some(n) = current(paths) {
+        if is_terminal() {
+            return live(paths, false);
+        }
         show_state(&n);
         return 0;
     }
@@ -1569,6 +1649,9 @@ fn start(paths: &Paths) -> i32 {
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         if let Some(n) = current(paths) {
+            if is_terminal() {
+                return live(paths, false);
+            }
             show_state(&n);
             return i32::from(n.on["net"] != true);
         }
@@ -1580,6 +1663,12 @@ fn start(paths: &Paths) -> i32 {
          End it:  sudo SPINE HOLD"
     );
     1
+}
+
+fn set_boost(paths: &Paths, on: bool) -> io::Result<()> {
+    let file = paths.panic.join("boost-off");
+    let done = if on { fs::remove_file(&file) } else { fs::write(&file, "") };
+    done.or_else(|e| if e.kind() == io::ErrorKind::NotFound && on { Ok(()) } else { Err(e) })
 }
 
 /// OFF: the reading stays light until ON, or until PANIC ends (the folder goes away).
@@ -1599,14 +1688,12 @@ fn boost(paths: &Paths, what: Option<&str>) -> i32 {
         println!("PANIC is not on.");
         return 1;
     }
-    let file = paths.panic.join("boost-off");
-    let done = if on { fs::remove_file(&file) } else { fs::write(&file, "") };
-    match done {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            eprintln!("spine: {}: {e}", file.display());
+    match set_boost(paths, on) {
+        Err(e) => {
+            eprintln!("spine: {e}");
             1
         }
-        _ => {
+        Ok(()) => {
             println!("{}", if on { "BOOST is on: fast while nobody uses the computer, light as soon as you do." } else { "BOOST is off: the reading stays light. What is being read right now is finished first." });
             0
         }
@@ -1666,23 +1753,62 @@ fn open(paths: &Paths, args: &[String]) -> i32 {
         println!("It stays shut.");
         return 1;
     }
-    let accepted = Memory::new(&paths.accepted);
-    closed.iter().filter_map(|x| Print::parse(x[6].as_str()?)).for_each(|p| accepted.add(p));
-    if let Err(e) = accepted.save() {
+    let prints: Vec<&str> = closed.iter().filter_map(|x| x[6].as_str()).collect();
+    if let Err(e) = decide::trust(paths, &name, &prints) {
         eprintln!("spine: {e}");
         return 1;
     }
-    Hub::new(paths.clone()).emit("info", "action", &format!("Opened {name} in PANIC, {} of its files were not judged", closed.len()), "", None);
     println!("{name} opens within a few seconds. If one of these files changes, SPINE asks again.");
     0
 }
 
+/// The keys of the screen that change something.
+fn act(paths: &Paths, what: &Act) -> Result<(), String> {
+    match what {
+        Act::Boost(on) => set_boost(paths, *on),
+        Act::Answer(key, word) => decide::answer(paths, key, word),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// The same screen as root. True = it was used there and is closed now.
+fn live_as_root() -> bool {
+    let first = |all: &[&str]| all.iter().find(|p| Path::new(p).exists()).map(PathBuf::from);
+    let sudo = first(&["/run/wrappers/bin/sudo"]).unwrap_or_else(|| "sudo".into());
+    let own = first(&["/run/current-system/sw/bin/SPINE"]).or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "SPINE".into());
+    println!("This key needs sudo.");
+    match Command::new(sudo).arg(own).args(["panic", "live"]).status() {
+        Ok(s) => s.success(),
+        Err(e) => {
+            eprintln!("spine: sudo: {e}");
+            false
+        }
+    }
+}
+
 fn live(paths: &Paths, stay: bool) -> i32 {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
     if current(paths).is_none() {
         println!("PANIC is not on.");
-    } else if let Err(e) = screen::live(|| current(paths)) {
-        eprintln!("spine: {e}");
-        return 1;
+    } else {
+        let used = loop {
+            match screen::live(root, || current(paths), |a| act(paths, a)) {
+                Ok(End::Closed) => break false,
+                Ok(End::Hold) => return crate::cli::set_mode(Mode::Hold),
+                // Not the right password: look at it without.
+                Ok(End::Root) if live_as_root() => break true,
+                Ok(End::Root) => {}
+                Err(e) => {
+                    eprintln!("spine: {e}");
+                    return 1;
+                }
+            }
+        };
+        // Said by the other one already.
+        if !used && current(paths).is_some() {
+            println!("PANIC goes on.   This screen again:  sudo SPINE PANIC      End it:  sudo SPINE HOLD");
+        }
     }
     if stay {
         // The window that opened by itself after the login: it becomes a terminal.
