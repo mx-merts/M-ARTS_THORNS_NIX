@@ -139,6 +139,8 @@ struct Program {
     rounds: usize,
     /// Somebody new, or a decision of the user: look again.
     new: bool,
+    /// It was open, and uses a folder now that nobody has read: it stops until then.
+    again: bool,
     state: State,
     problems: Vec<Arc<Problem>>,
     /// Processes whose own file is gone: nobody can read what they are.
@@ -163,9 +165,21 @@ struct Item {
     size: u64,
 }
 
+/// A part of the disk as the screen shows it: a game, ~/.cache/x, /var/lib.
+#[derive(Default)]
+struct Region {
+    path: PathBuf,
+    bytes: u64,
+    left: u64,
+    files: usize,
+}
+
 #[derive(Default)]
 struct Rest {
     folders: Vec<PathBuf>,
+    /// For every folder, where it is in `regions`.
+    region: Vec<u32>,
+    regions: Vec<Region>,
     /// Newest last: taken from the end.
     items: Vec<Item>,
     packages: Vec<PathBuf>,
@@ -193,19 +207,20 @@ enum Job {
     Danger,
 }
 
-/// Bytes of a file that is not finished, on the account of a program until it is.
+/// Bytes of a file that is not finished, on the account of a program until it is; of
+/// a big one that is for no program, on its own.
 struct Doing<'a> {
     sweep: &'a Sweep,
-    program: Option<&'a str>,
+    account: Option<String>,
     bytes: AtomicU64,
 }
 
 impl Drop for Doing<'_> {
     fn drop(&mut self) {
         let mut all = held(&self.sweep.doing);
-        if let Some(n) = self.program.and_then(|p| all.get_mut(p)) {
-            *n = n.saturating_sub(self.bytes.load(Relaxed));
-        }
+        let Some(name) = &self.account else { return };
+        let left = all.get(name).map_or(0, |n| n.saturating_sub(self.bytes.load(Relaxed)));
+        if left > 0 { all.insert(name.clone(), left) } else { all.remove(name) };
     }
 }
 
@@ -261,6 +276,18 @@ fn area(home: &Path, file: &Path) -> Option<PathBuf> {
     };
     (rest.len() > deep).then(|| home.join(rest[..deep].iter().collect::<PathBuf>()))
 }
+
+/// The part of the disk a folder belongs to.
+fn region(homes: &[PathBuf], folder: &Path) -> PathBuf {
+    if let Some(h) = homes.iter().find(|h| folder.starts_with(h)) {
+        return area(h, &folder.join("x")).unwrap_or_else(|| folder.into());
+    }
+    let deep = if folder.starts_with("/var") { 4 } else { 3 }; // "/" counts
+    folder.iter().take(deep).collect()
+}
+
+/// Folders with another name than their program.
+const ELSEWHERE: [(&str, &[&str]); 1] = [("firefox", &[".config/mozilla", ".cache/mozilla", ".mozilla"])];
 
 /// Homes of people.
 fn homes() -> Vec<PathBuf> {
@@ -447,12 +474,13 @@ impl Sweep {
             }
             return true;
         }
-        let (whole, here) = (Instant::now(), Doing { sweep: self, program, bytes: AtomicU64::new(0) });
+        let account = program.map(str::to_string).or_else(|| (m.size() > PIECE).then(|| path.display().to_string()));
+        let (whole, here) = (Instant::now(), Doing { sweep: self, account, bytes: AtomicU64::new(0) });
         let on = |n: u64| {
             self.read.fetch_add(n, Relaxed);
             here.bytes.fetch_add(n, Relaxed);
-            if let Some(p) = program {
-                *held(&self.doing).entry(p.into()).or_default() += n;
+            if let Some(a) = &here.account {
+                *held(&self.doing).entry(a.clone()).or_default() += n;
             }
             let same = file.metadata().is_ok_and(|now| Print::of(&file, &now) == print);
             same && !self.stop.load(Relaxed)
@@ -639,6 +667,9 @@ impl Sweep {
                 let r = &mut plan.rest;
                 if let Some(i) = r.items.pop_if(|i| short(i.size)) {
                     r.left -= i.size;
+                    if let Some(g) = r.region.get(i.folder as usize).and_then(|g| r.regions.get_mut(*g as usize)) {
+                        (g.left, g.files) = (g.left.saturating_sub(i.size), g.files.saturating_sub(1));
+                    }
                     let path = r.folders[i.folder as usize].join(&i.name);
                     return Some((Task::File { path, size: i.size, fresh: false, rest: true }, None));
                 }
@@ -738,8 +769,45 @@ impl Sweep {
         for n in name.into_iter().chain([program.to_string()]).filter(|n| !n.is_empty() && !n.contains('/')) {
             let places = [format!(".config/{n}"), format!(".cache/{n}"), format!(".local/share/{n}"), format!(".local/state/{n}"), format!(".var/app/{n}"), format!(".{n}")];
             b.areas.extend(homes.iter().flat_map(|h| places.iter().map(|p| h.join(p))).filter(|p| p.is_dir()));
+            let known = ELSEWHERE.iter().filter(|(name, _)| *name == n).flat_map(|(_, all)| all.iter());
+            b.areas.extend(known.flat_map(|p| homes.iter().map(move |h| h.join(p))).filter(|p| p.is_dir()));
         }
         b
+    }
+
+    /// Everything in this folder was read, and is as it was then.
+    fn all_known(&self, folder: &Path) -> bool {
+        let known = std::cell::Cell::new(true);
+        // The first one is enough: then nothing more is listed.
+        walk(folder, &|_| !known.get(), &mut |f, m| {
+            if known.get() && self.print(&f, m).is_some_and(|p| self.answer(&p, m, false).is_none()) {
+                known.set(false);
+            }
+        });
+        known.get()
+    }
+
+    /// A program that is stopped the moment it starts has nothing open yet, so nobody
+    /// can see which folders it is going to use. Once it is open and uses one that was
+    /// not read, it stops again until that is done.
+    fn further(&self) {
+        let open: Vec<(String, Vec<(i32, u64)>, BTreeSet<PathBuf>)> =
+            held(&self.plan).programs.iter().filter(|(_, p)| !p.open.is_empty()).map(|(n, p)| (n.clone(), p.procs.iter().copied().collect(), p.areas.clone())).collect();
+        for (name, procs, areas) in open {
+            let live = procs.iter().filter_map(|(pid, start)| Proc::read(*pid).filter(|p| p.start == *start));
+            let more: BTreeSet<PathBuf> = live.flat_map(|p| self.belongings(&name, &p).areas).filter(|a| !areas.contains(a)).collect();
+            if more.is_empty() {
+                continue;
+            }
+            let known = more.iter().all(|a| self.all_known(a));
+            if let Some(p) = held(&self.plan).programs.get_mut(&name) {
+                p.areas.extend(more);
+                if !known {
+                    p.open.clear();
+                    (p.new, p.again) = (true, true);
+                }
+            }
+        }
     }
 
     /// Who stands still, as PANIC has written it down: {"firefox": [[pid, start, false],
@@ -751,6 +819,7 @@ impl Sweep {
     }
 
     fn programs(&self, round: u64) {
+        self.further();
         for (name, procs) in self.standing() {
             let seen = held(&self.plan).programs.get(&name).map(|p| p.procs.clone()).unwrap_or_default();
             for (id, pretends) in procs.into_iter().filter(|(id, _)| !seen.contains(id)) {
@@ -852,6 +921,7 @@ impl Sweep {
             _ => State::Held,
         };
         p.queue = queue;
+        p.again &= p.state == State::Reading;
         match p.state {
             State::Open => p.open = p.tickets.clone(),
             // Malware: nothing of it goes on, not even what did before.
@@ -896,6 +966,8 @@ impl Sweep {
     /// Every file of this computer, the newest last.
     fn list(&self, packages: bool) {
         let away = no_disks();
+        let homes = homes();
+        let mut numbers: HashMap<PathBuf, u32> = HashMap::new();
         let skip = |d: &Path| NOT_READ.iter().any(|n| d == Path::new(n)) || away.iter().any(|a| d == a);
         let mut r = Rest { listed: true, ..Rest::default() };
         let drives = mounts().into_iter().map(|(_, at)| PathBuf::from(at)).filter(|at| at.starts_with("/run/media"));
@@ -904,6 +976,13 @@ impl Sweep {
                 let (Some(folder), Some(name)) = (f.parent(), f.file_name()) else { return };
                 if r.folders.last().is_none_or(|l| l != folder) {
                     r.folders.push(folder.into());
+                    let path = region(&homes, folder);
+                    let next = r.regions.len() as u32;
+                    let g = *numbers.entry(path.clone()).or_insert(next);
+                    if g == next {
+                        r.regions.push(Region { path, ..Region::default() });
+                    }
+                    r.region.push(g);
                 }
                 let made = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
                 let print = self.print(&f, m);
@@ -915,6 +994,9 @@ impl Sweep {
                 r.items.push(Item { folder: r.folders.len() as u32 - 1, name: name.into(), time: m.ctime().max(made), size });
                 r.left += size;
                 r.bytes += m.size();
+                if let Some(g) = r.region.last().and_then(|g| r.regions.get_mut(*g as usize)) {
+                    (g.left, g.bytes, g.files) = (g.left + size, g.bytes + m.size(), g.files + 1);
+                }
             });
         }
         r.items.sort_by_key(|i| i.time);
@@ -937,7 +1019,8 @@ impl Sweep {
     /// Everything there is to tell, for PANIC and for the screen.
     fn state(&self, since: Instant) -> Value {
         let done = self.done();
-        let now: Vec<String> = held(&self.busy).values().take(3).map(|p| p.display().to_string()).collect();
+        let busy: Vec<PathBuf> = held(&self.busy).values().cloned().collect();
+        let now: Vec<String> = busy.iter().take(3).map(|p| p.display().to_string()).collect();
         let plan = held(&self.plan);
         let r = &plan.rest;
         let read = self.read.load(Relaxed);
@@ -967,8 +1050,30 @@ impl Sweep {
             .iter()
             .map(|(n, p)| {
                 let left = p.left.saturating_sub(doing.get(n).copied().unwrap_or(0));
-                json!({"name": n, "busy": p.out > 0, "to_do": p.queue.len(), "state": word(if p.new { State::Reading } else { p.state }), "files": p.count, "bytes": p.bytes, "left": left, "open": p.open,
+                let live = p.procs.iter().any(|(pid, start)| Proc::read(*pid).is_some_and(|q| q.start == *start && !q.dead()));
+                json!({"name": n, "live": live, "again": p.again, "busy": p.out > 0, "to_do": p.queue.len(), "state": word(if p.new { State::Reading } else { p.state }), "files": p.count, "bytes": p.bytes, "left": left, "open": p.open,
                     "problems": p.problems.iter().map(|x| line(x)).collect::<Vec<_>>()})
+            })
+            .collect();
+        // Where the reading of everything else is, and where it goes on.
+        let homes = homes();
+        let mut folders: Vec<(usize, bool)> = Vec::new();
+        let here = busy.iter().filter_map(|f| f.parent()).map(|f| region(&homes, f));
+        let here: Vec<usize> = here.filter_map(|p| r.regions.iter().position(|g| g.path == p)).collect();
+        let next = r.items.iter().rev().take(5000).filter_map(|i| r.region.get(i.folder as usize)).map(|g| *g as usize);
+        for (g, now) in here.into_iter().map(|g| (g, true)).chain(next.map(|g| (g, false))) {
+            if folders.len() < 12 && !folders.iter().any(|(f, _)| *f == g) {
+                folders.push((g, now));
+            }
+        }
+        let folders: Vec<Value> = folders
+            .into_iter()
+            .map(|(g, now)| {
+                let g = &r.regions[g];
+                // Taken from the row, but a big one is far from finished.
+                let mine = busy.iter().filter(|f| now && region(&homes, f.parent().unwrap_or(f)) == g.path);
+                let big: Vec<u64> = mine.filter_map(|f| Some(fs::symlink_metadata(f).ok()?.size().saturating_sub(*doing.get(f.to_string_lossy().as_ref())?))).collect();
+                json!({"path": g.path.display().to_string(), "busy": now, "bytes": g.bytes, "left": g.left + big.iter().sum::<u64>(), "files": g.files + big.len()})
             })
             .collect();
         let found: Vec<Value> = held(&self.found).iter().filter(|p| !self.settled(p)).take(200).map(|p| line(p)).collect();
@@ -990,6 +1095,7 @@ impl Sweep {
             "why": why,
             "now": now,
             "programs": programs,
+            "folders": folders,
             "found": found,
             "done": done,
         })
@@ -1156,6 +1262,36 @@ mod tests {
         for f in ["/home/me/x", "/home/me/Downloads/a.zip", "/home/me/.bashrc", "/home/me/.config/kdeglobals", "/tmp/x", "/home/me", "/home/me/."] {
             assert_eq!(of(f), None, "{f}");
         }
+    }
+
+    #[test]
+    fn the_disk_has_parts() {
+        let homes = [PathBuf::from("/home/me")];
+        let of = |f: &str| region(&homes, Path::new(f)).display().to_string();
+        for (folder, part) in [
+            ("/home/me/GAMES/RDR2/x/y", "/home/me/GAMES/RDR2"), ("/home/me/GAMES", "/home/me/GAMES"), ("/home/me", "/home/me"), ("/home/me/.cache/mozilla/firefox/x", "/home/me/.cache/mozilla"),
+            ("/var/lib/flatpak/app/x", "/var/lib/flatpak"), ("/etc/ssh/x", "/etc/ssh"), ("/", "/"), ("/run/media/me/STICK/a", "/run/media"),
+        ] {
+            assert_eq!(of(folder), part, "{folder}");
+        }
+    }
+
+    #[test]
+    fn an_open_program_stops_for_a_folder_nobody_has_read() {
+        let paths = Paths::temp("further");
+        let cfg = gate::parse_args(&["--folder".into(), "/a".into()]).unwrap();
+        let pace = Pace::new(4, 2, true, paths.panic.join("boost-off"));
+        let folder = paths.quarantine.join("profile");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a"), "x").unwrap();
+        let s = Sweep::new(paths, &cfg, Vec::new(), 7, pace);
+        assert!(!s.all_known(&folder));
+        let m = fs::symlink_metadata(folder.join("a")).unwrap();
+        let print = s.print(&folder.join("a"), &m).unwrap();
+        held(&s.answers).insert(print, Answer::Clean);
+        assert!(s.all_known(&folder));
+        fs::write(folder.join("b"), "y").unwrap();
+        assert!(!s.all_known(&folder));
     }
 
     #[test]

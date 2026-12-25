@@ -730,6 +730,15 @@ fn page(c: &Paint, n: &Now, view: &View, blink: bool, width: usize, height: usiz
         t => crate::util::span(t.max(60)),
     };
     two("BOOST", code, boost, "LEFT", "0", &left, "");
+    let programs = list(s, "programs");
+    let count = |f: &dyn Fn(&Value) -> bool| programs.iter().filter(|p| f(p)).count();
+    let open = count(&|p| p["state"] == "open" && p["live"] != false);
+    let (reads, waits) = (count(&|p| p["state"] == "reading" && p["busy"] == true), count(&|p| p["state"] == "reading" && p["busy"] != true));
+    let shut = count(&|p| p["state"] == "held");
+    let said: Vec<String> = [(open, "OPEN", GREEN), (reads, "READING", YELLOW), (waits, "NEXT", "0"), (shut, "SHUT", RED)].iter().filter(|(n, ..)| *n > 0).map(|(n, w, code)| c.with(code, &format!("{n} {w}"))).collect();
+    if !said.is_empty() {
+        top.push(format!(" {:<9} : {}", "PROGRAMS", said.join("   ")));
+    }
     // Only if there is any.
     let mut one = |label: &str, code: &str, text: String| top.push(format!(" {label:<9} : {}", c.with(code, &cut(&text, width.saturating_sub(13)))));
     let ended = u64_of(v, "ended");
@@ -740,7 +749,6 @@ fn page(c: &Paint, n: &Now, view: &View, blink: bool, width: usize, height: usiz
     if notes > 0 {
         one("PROBLEMS", RED, format!("{notes}   [D]"));
     }
-    let programs = list(s, "programs");
     let belongs = |id: u64| programs.iter().flat_map(|p| list(p, "problems")).any(|x| x[1].as_u64() == Some(id));
     let found: Vec<String> = list(s, "found").iter().filter(|f| !can_be_opened(f) && f[0] != "mention").filter_map(|f| f[1].as_u64()).filter(|i| *i > 0 && !belongs(*i)).map(|i| format!("#{i}")).collect();
     if !found.is_empty() {
@@ -779,23 +787,26 @@ fn page(c: &Paint, n: &Now, view: &View, blink: bool, width: usize, height: usiz
     top
 }
 
-/// Every program in a line, `room` lines at most: first what needs somebody, what is
-/// open last.
+/// What there is to do, `room` lines at most: first what needs somebody, then what is
+/// read now and what comes next, programs before the rest of the disk. What is open is
+/// done, and only a number above.
 fn table(c: &Paint, n: &Now, width: usize, room: usize) -> Vec<String> {
     let name_width = width.saturating_sub(48).clamp(14, 30);
     let ask_of = |name: &str| {
         let mine = |state| asks(n, state).find(|a| list(a, "programs").iter().any(|p| p == name));
         ["ask", "moving", "wait", "stuck", "keep"].into_iter().find_map(mine)
     };
-    let mut rows: Vec<(u8, String)> = list(&n.scan, "programs").iter().map(|p| {
+    let row = |label: &str, code: &str, state: &str, part: u64, all: u64, files: u64| {
+        format!(" {:<name_width$}  {}  {:>4}  {:>8}  {:>10}", label, c.with(code, &format!("{state:<9}")), format!("{part}%"), bytes(all), thousands(files))
+    };
+    let mut rows: Vec<(u8, String)> = list(&n.scan, "programs").iter().filter(|p| p["state"] != "open").map(|p| {
         let name = p["name"].as_str().unwrap_or("");
         let (all, left, files) = (u64_of(p, "bytes"), u64_of(p, "left"), u64_of(p, "to_do"));
         let part = if all == 0 { 0 } else { all.saturating_sub(left) * 100 / all };
         let label = cut(&printable(name), name_width);
-        let row = |code: &str, state: &str, part: u64| format!(" {label:<name_width$}  {}  {:>4}  {:>8}  {:>10}", c.with(code, &format!("{state:<9}")), format!("{part}%"), bytes(all), thousands(files));
+        let row = |code: &str, state: &str, part: u64| row(&label, code, state, part, all, files);
         let said = |code: &str, state: &str, text: &str| format!(" {label:<name_width$}  {}   {}", c.with(code, &format!("{state:<9}")), cut(&printable(text), width.saturating_sub(name_width + 16)));
         match p["state"].as_str() {
-            Some("open") => (6, said("1;32", "OPEN", "").trim_end().to_string()),
             Some("held") => match ask_of(name) {
                 Some(a) if a["state"] == "ask" && a["virus"] == true => (0, row("1;97;41", "VIRUS", 100)),
                 Some(a) if a["state"] == "ask" => (1, row("1;31", "QUESTION", 100)),
@@ -808,18 +819,23 @@ fn table(c: &Paint, n: &Now, width: usize, room: usize) -> Vec<String> {
             _ => (4, row("0", "NEXT", part.min(99))),
         }
     }).collect();
+    rows.extend(list(&n.scan, "folders").iter().map(|f| {
+        let (all, left, busy) = (u64_of(f, "bytes"), u64_of(f, "left"), f["busy"] == true);
+        let part = if all == 0 { 0 } else { (all.saturating_sub(left) * 100 / all).min(99) };
+        let label = place(f["path"].as_str().unwrap_or(""), name_width);
+        (if busy { 6 } else { 7 }, row(&label, if busy { "1;33" } else { "0" }, if busy { "READING" } else { "NEXT" }, part, all, u64_of(f, "files")))
+    }));
     // Stable: the names stay in their order.
     rows.sort_by_key(|(rank, _)| *rank);
     if rows.is_empty() || room < 3 {
         return Vec::new();
     }
-    let mut out = vec![c.with("1", &format!(" {:<name_width$}  {:<9}  {:>4}  {:>8}  {:>10}", "PROGRAM", "STATE", "DONE", "SIZE", "FILES LEFT"))];
+    let mut out = vec![c.with("1", &format!(" {:<name_width$}  {:<9}  {:>4}  {:>8}  {:>10}", "PROGRAM / FOLDER", "STATE", "DONE", "SIZE", "FILES LEFT"))];
     let fits = if rows.len() < room { rows.len() } else { room - 2 };
     let more = rows.len() - fits;
-    let open = rows[fits..].iter().filter(|(rank, _)| *rank == 6).count();
     out.extend(rows.into_iter().take(fits).map(|(_, l)| l));
     if more > 0 {
-        out.push(format!(" + {more} more{}", if open == more { " OPEN".into() } else { format!(", {open} of them OPEN") }));
+        out.push(format!(" + {more} more"));
     }
     out
 }
@@ -958,6 +974,7 @@ mod tests {
         let mut n = now();
         let of = |name: &str, state: &str| json!({"name": name, "state": state, "bytes": 3_200_000_000u64, "left": 0, "to_do": 0, "problems": []});
         n.scan["programs"] = json!([of("akonadi", "open"), of("firefox", "held"), of("game", "held"), of("kept", "held"), n.scan["programs"][1], n.scan["programs"][2], of("test-bad", "held")]);
+        n.scan["folders"] = json!([{"path": "/home/me/GAMES/RDR2", "busy": true, "bytes": 203_000_000_000u64, "left": 100_000_000_000u64, "files": 1204}, {"path": "/var/lib/x", "busy": false, "bytes": 5000, "left": 5000, "files": 3}]);
         let ask = |key: &str, state: &str, virus: bool, name: &str, files: Value| json!({"key": key, "state": state, "here": true, "virus": virus, "programs": [name], "why": if virus { "trojan (X)" } else { "cannot be read (packed or encrypted)" },
             "files": files, "trust": true, "lock": true, "note": "firefox has it open, not moved", "left": 581});
         n.asks = json!({"asks": [
@@ -976,7 +993,7 @@ mod tests {
         let all = page(&c, &asked(), &v, false, 90, 50).join("\n");
         for part in [
             " PANIC", "1d 00:01:40", "INTERNET  : CUT", "SCAN  : 0%  [-----", "FILES : 1,500 / 1,234,567", "BLUETOOTH : CLOSED", "SPEED : 81 MB/s", "BOOST     : ON", "LEFT  : 1h 6m",
-            "PROGRAM", "FILES LEFT", "QUESTION   100%    3.2 GB", "VIRUS      100%", "READING     55%      9 MB       1,200", "NEXT         0%", "SHUT        firefox has it open", "SHUT        your answer",
+            "PROGRAM / FOLDER", "FILES LEFT", "PROGRAMS  : 1 OPEN   1 READING   1 NEXT   4 SHUT", "~/GAMES/RDR2", "QUESTION   100%    3.2 GB", "VIRUS      100%", "READING     55%      9 MB       1,200", "NEXT         0%", "SHUT        firefox has it open", "SHUT        your answer",
             "FILE : ~/Games/x.pak", "QUESTION  1 / 2", "  PROGRAM : firefox", "  REASON  : cannot be read (packed", "  FILES   :   390 MB  www.example.com   15 Dec", "              592 MB  ~/Games/x?[2J.pak   1 Dec",
             "[Y] trust and open    [Q] quarantine    [N] keep shut    [TAB] next", "NO ANSWER : QUARANTINE IN 09:41", "[B] boost off    [D] details    [R] ask again    [H] end PANIC    [X] close", "LOCKED UP : #45 #46   BACK : sudo SPINE RESTORE 46", "FOUND     : #34",
         ] {
@@ -985,13 +1002,15 @@ mod tests {
         assert!(!all.contains('\u{1b}') && all.lines().all(|l| l.chars().count() <= 90), "{all}");
         // What needs somebody stands first, what is open last.
         let at = |t: &str| all.find(t).unwrap();
-        assert!(at("test-bad") < at("firefox ") && at("firefox ") < at("kate") && at("kate") < at("obex") && at("obex") < at("game ") && at("game ") < at("akonadi"));
+        assert!(at("test-bad") < at("firefox ") && at("firefox ") < at("kate") && at("kate") < at("obex") && at("obex") < at("game ") && at("game ") < at("~/GAMES/RDR2") && at("~/GAMES/RDR2") < at("/var/lib/x"));
+        // Open is done: it needs no line.
+        assert!(!all.contains("akonadi"));
         for height in [10, 24, 30, 50] {
             let p = page(&c, &asked(), &v, true, 60, height);
             assert!(p.len() <= height.max(20) && p.join("\n").contains("[Q] quarantine"), "{height}: {}\n{}", p.len(), p.join("\n"));
         }
         let small = page(&c, &asked(), &v, true, 80, 31);
-        assert!(small.len() <= 31 && small.join("\n").contains(" more, 1 of them OPEN"), "{}", small.join("\n"));
+        assert!(small.len() <= 31 && small.join("\n").contains(" more\n"), "{}", small.join("\n"));
         // One that has no clock waits until the others are answered.
         let mut other = asked();
         other.asks["asks"][0]["lock"] = json!(false);

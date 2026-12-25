@@ -901,6 +901,18 @@ fn hide_windows(paths: &Paths, user: (u32, u32), keep: &[i32]) -> Result<(), Str
     ))
 }
 
+/// The same for the windows of these alone: a program that stops again. One that is
+/// stopped does not read what the mouse does over it, and after a while the desktop
+/// ends it for that.
+fn hide_these(paths: &Paths, user: (u32, u32), of: &[i32]) -> Result<(), String> {
+    note(paths, "users", &format!("{} {}", user.0, user.1)).map_err(|e| e.to_string())?;
+    kwin_script(paths, user, "spine-panic", &format!(
+        "const of = {of:?};\nfor (const w of workspace.windowList()) {{\n  \
+         if (w.normalWindow && w.minimizable && !w.minimized && !w.skipSwitcher && of.includes(w.pid)) {{\n    \
+         w.skipSwitcher = true;\n    w.minimized = true;\n  }}\n}}\n"
+    ))
+}
+
 /// Brings back the windows of programs that go on.
 fn show_windows(paths: &Paths, user: (u32, u32), of: &[i32]) -> Result<(), String> {
     kwin_script(paths, user, "spine-panic", &format!(
@@ -1111,6 +1123,8 @@ struct Findings {
     cleared: Cleared,
     /// Told already: "#12", or the name and state of a program.
     told: HashSet<String>,
+    /// Were open, and stop again: their windows have to go.
+    again: Vec<String>,
 }
 
 impl Findings {
@@ -1123,12 +1137,18 @@ impl Findings {
         }
         let Some(v) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
         self.stamp = stamp;
+        let mut lines = Vec::new();
         for p in v["programs"].as_array().into_iter().flatten() {
             let Some(name) = p["name"].as_str() else { continue };
             let tickets: HashSet<String> = p["open"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
             // While it is being read, what was open before stays open. The service may
             // have been ended, and then it knows nothing yet.
-            if p["state"] == "reading" && !tickets.is_empty() {
+            if p["again"] == true {
+                if self.cleared.0.remove(name).is_some() {
+                    lines.push(format!("stops {name} again: it uses a folder that nobody has read yet"));
+                    self.again.push(name.into());
+                }
+            } else if p["state"] == "reading" && !tickets.is_empty() {
                 self.cleared.0.entry(name.into()).or_default().extend(tickets);
             } else if p["state"] != "reading" {
                 self.cleared.0.remove(name);
@@ -1137,7 +1157,6 @@ impl Findings {
                 }
             }
         }
-        let mut lines = Vec::new();
         for f in v["found"].as_array().into_iter().flatten().filter(|f| matches!(f[0].as_str(), Some("bad" | "odd" | "mention"))) {
             let (id, path, what) = (f[1].as_u64().unwrap_or(0), f[3].as_str().unwrap_or(""), f[4].as_str().unwrap_or(""));
             if self.told.insert(format!("{id} {path}")) {
@@ -1484,6 +1503,13 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         findings.read(paths).iter().for_each(|l| diary.write(l));
         let (new, look) = stop_programs(paths, &known, &caller, began, &findings.cleared, &mut done);
         new.iter().for_each(|w| diary.write(&format!("froze {w}")));
+        let again = std::mem::take(&mut findings.again);
+        if !again.is_empty() {
+            let of: Vec<i32> = look.all.iter().filter(|(_, w, why)| why.is_none() && again.contains(&w.program)).map(|(p, ..)| p.pid).collect();
+            for u in users() {
+                let _ = hide_these(paths, u, &of);
+            }
+        }
         write_programs(paths, &look, &mut standing);
         let opened = let_go(paths, &look, &done, &mut talking, &mut trouble);
         opened.iter().for_each(|w| diary.write(w));

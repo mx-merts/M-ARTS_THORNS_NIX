@@ -1,4 +1,4 @@
-# SPINE-0.6.5 — Security Spine
+# SPINE-0.6.6 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -175,7 +175,7 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 
 ### It asks
 
-`sudo SPINE PANIC` turns its terminal into a screen with nothing but values: internet, USB, how far it is, how fast, and a line for every program. A program that was read and still stays shut becomes a question below the table (`decide.rs`): which files, why, and what to do. Programs with the same files (Firefox and its crash helper) are one question.
+`sudo SPINE PANIC` turns its terminal into a screen with nothing but values: internet, USB, how far it is, how fast, and a table of what there is to do: what waits for you, the programs that are read or come next, and then the folders of the rest of the disk. What is open is done and only a number; `D` names it. A program that was read and still stays shut becomes a question below the table (`decide.rs`): which files, why, and what to do. Programs with the same files (Firefox and its crash helper) are one question.
 
 | Key | What |
 | --- | --- |
@@ -225,7 +225,7 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 - **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
 - **Hyprland:** windows are not minimised there, and a question only makes a sound. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
 - **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code after its start. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
-- Hidden folders of the home are read, but not guarded: the desktop needs them and must not wait.
+- Hidden folders of the home are read, but not guarded: the desktop needs them and must not wait. A program that begins during PANIC shows only later which ones it uses. If nobody has read them yet it stops again, within about a second, until that is done; what it read in that second it has read.
 - Off: `programs.spine.panic.enable = false`.
 
 ## Decoys
@@ -318,4 +318,4 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (171 tests).
+Tests: `cd source && cargo test` (173 tests).
