@@ -1,5 +1,5 @@
-//! ClamAV detections from the journal: the weekly scan and everything else that
-//! asks clamd ("<path>: <signature> FOUND").
+//! ClamAV detections from the journal: CSCAN and everything else that asks
+//! clamd ("<path>: <signature> FOUND").
 //!
 //! One infected file is mentioned several times: clamd and its client both log
 //! it, and the gate records it as well. So a line waits a few seconds before it
@@ -12,6 +12,7 @@
 use crate::event::{Hub, Threat};
 use crate::grade;
 use crate::util;
+use crate::witness::cannot_see;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -19,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const UNITS: [&str; 2] = ["clamav-daemon.service", "clamav-weekly-scan.service"];
+const UNITS: [&str; 1] = ["clamav-daemon.service"];
 const ASK: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(4);
 /// clamd may log only "fd[12]"; the client's line with the path is close by.
@@ -37,6 +38,9 @@ pub struct Hit {
 fn detection(v: &Value) -> Option<Hit> {
     let msg = v.get("MESSAGE")?.as_str()?.trim(); // binary messages are arrays: skipped
     let (path, name) = msg.strip_suffix(" FOUND")?.rsplit_once(": ")?;
+    if cannot_see(name).is_some() {
+        return None; // not a virus: ClamAV could not look inside
+    }
     let path = path.starts_with('/').then(|| path.to_string());
     let at = v.get("__REALTIME_TIMESTAMP").and_then(Value::as_str).and_then(|t| t.parse::<u64>().ok());
     Some(Hit { path, name: name.to_string(), at: at.map_or_else(util::now, |us| us / 1_000_000) })
@@ -165,6 +169,7 @@ mod tests {
         let fd = r#"{"MESSAGE":"fd[12]: Win.Trojan.A-1 FOUND","__REALTIME_TIMESTAMP":"7000001"}"#;
         assert_eq!(detection(fd).unwrap(), hit(None, "Win.Trojan.A-1"));
         assert!(detection(r#"{"MESSAGE":"SelfCheck: Database status OK."}"#).is_none());
+        assert!(detection(r#"{"MESSAGE":"/x.zip: Heuristics.Encrypted.Zip FOUND"}"#).is_none());
         assert!(detection(r#"{"MESSAGE":[1,2,3]}"#).is_none());
         assert!(detection("not json").is_none());
         assert!(detection(r#"{"MESSAGE":"Infected files: 1"}"#).is_none());

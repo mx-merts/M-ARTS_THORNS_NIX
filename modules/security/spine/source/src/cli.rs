@@ -88,6 +88,8 @@ struct GateView {
     alive: bool,
     ready: bool,
     folders: Vec<String>,
+    /// Only while PANIC is on: every folder of the home that can be seen.
+    more: Vec<String>,
     mounts: Vec<String>,
 }
 
@@ -108,12 +110,13 @@ impl GateView {
             alive,
             ready: alive && v.get("ready").and_then(Value::as_bool).unwrap_or(false),
             folders: list("folders"),
+            more: list("more"),
             mounts: list("mounts"),
         }
     }
 
     fn covers(&self, path: &str) -> bool {
-        self.folders.iter().chain(&self.mounts).any(|d| Path::new(path).starts_with(d))
+        self.folders.iter().chain(&self.more).chain(&self.mounts).any(|d| Path::new(path).starts_with(d))
     }
 }
 
@@ -223,7 +226,7 @@ pub fn report() -> i32 {
     let t0 = now();
 
     match panic::state(&paths) {
-        Some(p) => println!("{}", screen::bar(&c, "1;97;41", "PANIC", "everything is held   sudo SPINE HOLD ends it", &screen::clock(t0.saturating_sub(u64_of(&p, "since"))), screen::size().0)),
+        Some(p) => println!("{}", screen::bar(&c, "1;97;41", "PANIC", "SPINE PANIC shows it   sudo SPINE HOLD ends it", &screen::clock(t0.saturating_sub(u64_of(&p, "since"))), screen::size().0)),
         None => println!("{}", mode_bar(&c, mode, &format!("SPINE {VERSION}"))),
     }
     println!();
@@ -883,10 +886,11 @@ pub fn status() -> i32 {
         mode::read(&paths.mode).name()
     );
     println!(
-        "gate count : {} files examined, {} openings blocked, {} too slow, limit {} MB",
+        "gate count : {} files examined, {} openings blocked, {} too slow, {} above {} MB wait to be read",
         u64_of(&g, "scanned"),
         u64_of(&g, "blocked"),
         u64_of(&g, "slow"),
+        u64_of(&g, "large"),
         u64_of(&g, "max_mb")
     );
     println!(

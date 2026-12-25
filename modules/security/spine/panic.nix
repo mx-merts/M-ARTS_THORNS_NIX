@@ -1,7 +1,8 @@
 # PANIC (panic.rs): holds the whole computer where it is, until SPINE HOLD.
 #
-# The service does the holding, this script the opening, and nothing else does. It
-# needs nothing of SPINE, only the lists in /run/spine/panic. By hand:
+# The service does the holding, this script the opening, and nothing else does. (A
+# program that was read and is clean goes on earlier; spine-panic-scan in default.nix
+# reads.) It needs nothing of SPINE, only the lists in /run/spine/panic. By hand:
 # sudo spine-panic-open
 #
 # /var/lib/spine/panic-on says that PANIC is wanted; only SPINE HOLD (or this script
@@ -110,6 +111,15 @@ in
 {
   options.programs.spine.panic = {
     enable = lib.mkEnableOption "PANIC, which holds the whole computer until SPINE HOLD" // { default = true; };
+
+    first = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "firefox" ];
+      description = ''
+        Programs that are read before all others, so that they open first. After
+        them whoever has the least to read is next.
+      '';
+    };
 
     terminal = lib.mkOption {
       type = lib.types.listOf lib.types.str;

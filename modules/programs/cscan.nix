@@ -181,10 +181,13 @@ let
       START="$(date +%s)"
       START_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
 
+      # "Encrypted" and "limit exceeded" are no viruses: ClamAV only says that it could
+      # not look inside (scanning.nix). Such a file must never be reported here, and
+      # above all never be deleted by --TERMINATE.
       (
-        find "$TMP" -maxdepth 1 -name 'chunk.[0-9]*' ! -name '*.out' ! -name '*.rc' -print0 |
+        find "$TMP" -maxdepth 1 -name 'chunk.[0-9]*' ! -name '*.*.*' -print0 |
           xargs -0 -P "$JOBS" -I{} sh -c \
-            'clamdscan --fdpass --infected --no-summary --file-list="$1" > "$1.out" 2>&1; echo $? > "$1.rc"' _ {}
+            'clamdscan --fdpass --infected --no-summary --file-list="$1" > "$1.raw" 2>&1; echo $? > "$1.code"; grep -vE ": Heuristics\.(Encrypted|Limits\.Exceeded)\..* FOUND$" "$1.raw" > "$1.out"; mv "$1.code" "$1.rc"' _ {}
       ) &
       BG=$!
 

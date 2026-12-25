@@ -15,8 +15,8 @@ in
   # and runs next Sunday.
   # PURPOSE: real-time protection only where danger comes in: Downloads, Desktop,
   # USB. Game and Steam folders are not watched. SPINE stands at the door
-  # (spine-gate) and asks ClamAV and its other witnesses. The weekly scan covers
-  # the home folder (through clamd, fast). Lynis writes a weekly log. Monthly:
+  # (spine-gate) and asks ClamAV and its other witnesses. The weekly scan reads
+  # every file. Lynis writes a weekly log. Monthly:
   # the integrity of the Nix store. All on Sunday (see SUNDAY RULE).
   # fangfrisch: community signatures in addition to the official ones.
 
@@ -32,11 +32,23 @@ in
       MaxThreads = 6;
       MaxQueue = 200;
 
-      MaxFileSize = "4000M";
+      # ClamAV cannot do more than 2 GB (minus one byte) in one file. SPINE hands
+      # bigger ones over in pieces of 64 MB (spine/source/src/scan.rs).
+      MaxFileSize = "2047M";
       MaxScanSize = "4000M";
       MaxScanTime = 0;
       MaxFiles = 1000000;
       ConcurrentDatabaseReload = true;
+      # Above these sizes ClamAV leaves out a part of its work without a word (40, 40,
+      # 8 and 20 MB by default). A piece has to fit.
+      MaxEmbeddedPE = "65M";
+      MaxHTMLNormalize = "65M";
+      MaxHTMLNoTags = "65M";
+      MaxScriptNormalize = "65M";
+      # "I could not look inside" is an answer too. SPINE and CSCAN know that these
+      # names (Heuristics.Encrypted, Heuristics.Limits.Exceeded) are no viruses.
+      AlertEncrypted = true;
+      AlertExceedsMax = true;
     };
 
     # ClamAV's own folder watcher (clamonacc) is OFF on purpose since SPINE
@@ -178,26 +190,13 @@ in
       Porcupine.Malware.58887
     '');
 
-  systemd.services.clamav-weekly-scan = {
-    description = "Weekly ClamAV scan of the home folder (log only)";
-    after = [ "clamav-daemon.service" ];
-    requires = [ "clamav-daemon.service" ];
-    script = ''
-      list="$(${pkgs.coreutils}/bin/mktemp)"
-      trap '${pkgs.coreutils}/bin/rm -f "$list"' EXIT
-      ${pkgs.findutils}/bin/find /home/m-arts -xdev '(' -path /home/m-arts/.local/share/cell -o -path /home/m-arts/.local/share/Trash -o -path /home/m-arts/.cache -o -path /home/m-arts/Games -o -path /home/m-arts/OYUNLAR -o -path /home/m-arts/GAMES -o -path /home/m-arts/.local/share/Steam -o -path /home/m-arts/.var/app ')' -prune -o -type f -print > "$list" 2>/dev/null || true
-      if [ -s "$list" ]; then
-        ${pkgs.clamav}/bin/clamdscan --config-file=/etc/clamav/clamd.conf --fdpass --infected --file-list="$list" || true
-      fi
-    '';
-    serviceConfig = {
-      Type = "oneshot";
-      ExecCondition = sundayOnly;
-      Nice = 19;
-      IOSchedulingClass = "idle";
-    };
-  };
-  systemd.timers.clamav-weekly-scan = {
+  # Every file of the computer, of any size and in every folder, by all witnesses of
+  # SPINE (sweep.rs). Until SPINE 0.6.1 this was clamdscan over the home folder: it
+  # left out games, Steam, Flatpaks, the trash and caches, and ClamAV silently calls
+  # everything above 2 GB clean (25 Dec 2026: 38 files, 290 GB). The first run takes
+  # hours; big files that have not changed are read again after 30 days.
+  systemd.services.spine-scan-all.serviceConfig.ExecCondition = sundayOnly;
+  systemd.timers.spine-scan-all = {
     wantedBy = [ "timers.target" ];
     timerConfig = { OnCalendar = "Sun 14:00"; Persistent = true; };
   };

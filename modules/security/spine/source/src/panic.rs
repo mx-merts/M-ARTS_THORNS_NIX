@@ -9,6 +9,11 @@
 //!   windows     minimised (KDE). A frozen program does not read what the mouse
 //!               does; when 1 MB of that has piled up, the desktop closes it.
 //!
+//! Then every single file is read (sweep.rs, a service of its own), and a program goes
+//! on when everything that belongs to it is clean. The internet comes back with the
+//! first one, and only for those that go on. What was found, or cannot be looked into,
+//! stays shut until the user has decided.
+//!
 //! Not stopped: the desktop, terminals, sound, and what is typed after PANIC began.
 //! A name is not enough for that: the program has to come from a generation of
 //! THORNS. The system disk is never touched; if it cannot be found, no USB is.
@@ -29,13 +34,15 @@
 
 use crate::cli::Paint;
 use crate::event::Hub;
-use crate::freeze::{self, package, proc_file, Proc, KEEP};
+use crate::freeze::{self, package, proc_file, Proc, Stopped, KEEP};
 use crate::gate::{program_of, tell_systemd};
+use crate::memory::{Memory, Print};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
 use crate::screen::{self, Now};
 use crate::util::{self, printable};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -65,24 +72,54 @@ const CORE: [&str; 9] = [
 ];
 /// How often new programs are looked for.
 const ROUND: Duration = Duration::from_secs(1);
-const FIREWALL: &str = "table inet spine_panic
+/// These bring the internet to a program: the tunnel, names, the network itself.
+const NETWORK: [&str; 5] = [
+    "/system.slice/cloudflare-warp.service", "/system.slice/dnscrypt-proxy.service", "/system.slice/systemd-resolved.service",
+    "/system.slice/NetworkManager.service", "/system.slice/systemd-timesyncd.service",
+];
+/// Everything that belongs to it was read, and nothing was found.
+const EXAMINED: &str = "was read";
+
+/// `open`: groups of programs that may talk. Without any, nobody may.
+fn firewall(open: &BTreeSet<String>) -> String {
+    let group = |g: &String| {
+        let g = g.trim_start_matches('/');
+        format!("    socket cgroupv2 level {} \"{g}\" accept\n", g.split('/').count())
+    };
+    let (mut out, mut back) = (String::new(), "");
+    if !open.is_empty() {
+        let network = NETWORK.iter().map(|s| s.to_string()).filter(|g| Path::new(GROUPS).join(&g[1..]).exists());
+        out = network.chain(open.iter().cloned()).map(|g| group(&g)).collect();
+        // Neighbours in the own network, which IPv6 asks for by itself.
+        out += "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n";
+        back = "    ct state established,related accept\n    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n";
+    }
+    format!(
+        "table inet spine_panic
 delete table inet spine_panic
-table inet spine_panic {
-  counter tried { }
-  chain out {
+table inet spine_panic {{
+  counter tried {{ }}
+  chain out {{
     type filter hook output priority filter; policy drop;
     oifname \"lo\" accept
-    counter name tried reject with icmpx admin-prohibited
-  }
-  chain in {
+{out}    counter name tried reject with icmpx admin-prohibited
+  }}
+  chain in {{
     type filter hook input priority filter; policy drop;
     iifname \"lo\" accept
-  }
-  chain routed {
+{back}  }}
+  chain routed {{
     type filter hook forward priority filter; policy drop;
-  }
+  }}
+}}
+"
+    )
 }
-";
+
+/// The name of a group goes into the rules above, and a user can choose it.
+fn plain(group: &str) -> bool {
+    group.starts_with("/user.slice/") && group.len() < 200 && group.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-@:\\".contains(&b))
+}
 
 // ---- who is stopped, who is not
 
@@ -104,6 +141,10 @@ struct Program {
     caller: bool,
     /// Started after PANIC began, from a shell that is not stopped.
     typed: bool,
+    /// The program it is a part of: "firefox" for all twelve processes of it.
+    program: String,
+    /// Read, and clean.
+    cleared: bool,
 }
 
 /// Why it goes on; None = it is stopped.
@@ -115,15 +156,16 @@ fn stays(p: &Program) -> Option<&'static str> {
     if p.old && CORE.contains(&name) {
         return Some("desktop");
     }
+    let examined = p.cleared.then_some(EXAMINED);
     if !p.known {
-        return None;
+        return examined;
     }
     if KEEP.contains(&name) || HELPERS.contains(&name) {
         return Some("desktop");
     }
     match p.script {
         Some(false) => return Some("shell"),
-        Some(true) => return p.typed.then_some("typed just now"),
+        Some(true) => return p.typed.then_some("typed just now").or(examined),
         None => {}
     }
     // systemd puts what a session needs into session.slice, programs into
@@ -131,7 +173,7 @@ fn stays(p: &Program) -> Option<&'static str> {
     if p.slice == "session.slice" || (p.slice == "background.slice" && p.unit.starts_with("plasma-")) {
         return Some("desktop");
     }
-    p.typed.then_some("typed just now")
+    p.typed.then_some("typed just now").or(examined)
 }
 
 /// "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope"
@@ -172,10 +214,53 @@ impl Known {
 /// Is its path the truth? With a view of the folders of its own (bubblewrap) a
 /// program can put any file at any path. Then it has to be the same file here.
 fn genuine(pid: i32, exe: &Path) -> bool {
-    let link = |f: &str| fs::read_link(format!("/proc/{f}/ns/mnt")).ok();
     let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let own_view = link(&pid.to_string());
-    (own_view.is_some() && own_view == link("1")) || id(exe).is_some_and(|i| Some(i) == id(Path::new(&format!("/proc/{pid}/exe"))))
+    !own_view(pid) || id(exe).is_some_and(|i| Some(i) == id(Path::new(&format!("/proc/{pid}/exe"))))
+}
+
+/// Does it see other folders than the rest of the computer (Flatpak, bubblewrap)?
+pub fn own_view(pid: i32) -> bool {
+    let link = |f: &str| fs::read_link(format!("/proc/{f}/ns/mnt")).ok();
+    let own = link(&pid.to_string());
+    own.is_none() || own != link("1")
+}
+
+/// Programs that run others, next to the interpreters: what matters is what they were
+/// told to run.
+fn runs_others(p: &Proc) -> bool {
+    let name = program_of(p.pid);
+    p.script() == Some(true) || name.starts_with("wine") || matches!(name.as_str(), "java" | "mono" | "proton" | "bwrap" | "env" | "box64")
+}
+
+/// Files a script or another program of that kind was started with.
+pub fn scripts(p: &Proc) -> Vec<PathBuf> {
+    if !runs_others(p) {
+        return Vec::new();
+    }
+    let args = p.args().into_iter().filter(|a| !a.is_empty() && !a.starts_with('-')).take(8);
+    let cwd = fs::read_link(format!("/proc/{}/cwd", p.pid)).unwrap_or_default();
+    args.map(|a| cwd.join(a)).filter(|f| fs::metadata(format!("/proc/{}/root{}", p.pid, f.display())).is_ok_and(|m| m.is_file())).collect()
+}
+
+/// What exactly runs here: the program it belongs to, its file as it is now, and for
+/// everything that runs others also what it was told. Only what was read may go on, so
+/// a new file or another script has a ticket nobody knows.
+pub fn ticket(program: &str, p: &Proc) -> String {
+    let mut h = Sha256::new();
+    let mut add = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s);
+    };
+    let file = |f: String| fs::metadata(f).map(|m| format!("{} {} {} {} {}", m.dev(), m.ino(), m.size(), m.mtime_nsec(), m.ctime_nsec())).unwrap_or_default();
+    add(program);
+    add(&p.exe().unwrap_or_default().to_string_lossy());
+    add(&file(format!("/proc/{}/exe", p.pid)));
+    add(&proc_file(p.pid, "environ").unwrap_or_default().split('\0').filter(|v| LOADERS.iter().any(|l| v.starts_with(l))).collect::<String>());
+    if runs_others(p) {
+        add(&p.args().join("\0"));
+        scripts(p).iter().for_each(|f| add(&file(format!("/proc/{}/root{}", p.pid, f.display()))));
+    }
+    h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// These make a good program run foreign code from its first moment on.
@@ -183,7 +268,11 @@ const LOADERS: [&str; 3] = ["LD_PRELOAD=", "LD_AUDIT=", "BASH_ENV="];
 
 /// `environ`: what it was started with, as in /proc/<pid>/environ.
 fn clean(environ: &str) -> bool {
-    let ours = |p: &str| p.is_empty() || p.starts_with("/nix/store/") || p.starts_with("/run/current-system/");
+    let store = |p: &str| p.is_empty() || p.starts_with("/nix/store/") || p.starts_with("/run/current-system/");
+    // Firefox puts this one in front of its own children, without a path: it is found
+    // where the libraries are, so these have to be ours too.
+    let found = environ.split('\0').filter_map(|v| v.strip_prefix("LD_LIBRARY_PATH=")).all(|v| v.split(':').all(store));
+    let ours = |p: &str| store(p) || (p == "libmozsandbox.so" && found);
     let value = |v: &str| LOADERS.iter().find_map(|l| v.strip_prefix(l).map(str::to_string));
     environ.split('\0').filter_map(value).all(|v| v.split([':', ' ']).all(ours))
 }
@@ -210,6 +299,8 @@ const USB: &str = "/sys/bus/usb/devices";
 /// Every process of the users of this computer, with the reason why it stays.
 struct Look {
     all: Vec<(Proc, Program, Option<&'static str>)>,
+    /// Programs of root and of services: not looked at, but they are there.
+    system: usize,
 }
 
 fn ancestors(of: i32, all: &HashMap<i32, i32>) -> Vec<i32> {
@@ -297,7 +388,9 @@ impl Caller {
 
 impl Look {
     /// `began`: when PANIC began, in ticks; 0 = not yet.
-    fn now(known: &Known, caller: &Caller, began: u64) -> Look {
+    /// `cleared`: what was read and is clean.
+    fn now(known: &Known, caller: &Caller, began: u64, cleared: &Cleared) -> Look {
+        let mut system = 0;
         let procs: Vec<Proc> = freeze::everybody().into_iter().filter(|p| p.pid > 1 && !p.dead()).collect();
         let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.parent)).collect();
         // `SPINE PANIC | tee x`: tee starts a moment BEFORE it, but in the same group.
@@ -308,6 +401,7 @@ impl Look {
         for p in procs.into_iter().filter(|p| p.pid != me) {
             let cgroup = proc_file(p.pid, "cgroup").unwrap_or_default();
             if !of_a_user(&p.uids, &cgroup) {
+                system += usize::from(p.exe().is_some()); // not the kernel's own threads
                 continue;
             }
             let Some(exe) = p.exe() else { continue };
@@ -320,6 +414,8 @@ impl Look {
                 script: p.script(),
                 caller: caller.has(&p),
                 typed: false,
+                program: String::new(),
+                cleared: false,
                 slice,
                 unit,
                 group: cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").to_string(),
@@ -350,18 +446,24 @@ impl Look {
                 }
             }
         }
-        Look { all }
+        name_programs(&mut all, &parents);
+        for (p, what, why) in all.iter_mut().filter(|(_, _, why)| why.is_none()) {
+            what.cleared = cleared.has(p, what);
+            *why = stays(what);
+        }
+        Look { all, system }
     }
 
     /// The same look, now that the packages of THORNS are known: who is not from
     /// there was let through too easily.
     fn again(look: Look, known: &Known) -> Look {
+        let system = look.system;
         let all = look.all.into_iter().map(|(p, mut w, why)| {
             w.known &= p.exe().is_some_and(|e| known.has(&e));
             let why = if why.is_none() { None } else { stays(&w) };
             (p, w, why)
         });
-        Look { all: all.collect() }
+        Look { all: all.collect(), system }
     }
 
     fn count(&self, stopped: bool) -> usize {
@@ -372,7 +474,7 @@ impl Look {
     fn frozen(&self) -> Vec<Value> {
         let mut n: BTreeMap<(String, String), usize> = BTreeMap::new();
         for (p, w, _) in self.all.iter().filter(|(_, _, why)| why.is_none()) {
-            *n.entry((title(w), origin(p, w))).or_default() += 1;
+            *n.entry((w.program.clone(), origin(p, w))).or_default() += 1;
         }
         let mut n: Vec<_> = n.into_iter().collect();
         n.sort_by_key(|((name, _), n)| (std::cmp::Reverse(*n), name.to_lowercase()));
@@ -384,12 +486,43 @@ impl Look {
         let mut by: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
         for (_, w, why) in &self.all {
             if let Some(why) = why {
-                *by.entry(why).or_default().entry(&w.name).or_default() += 1;
+                *by.entry(why).or_default().entry(if *why == EXAMINED { &w.program } else { &w.name }).or_default() += 1;
             }
         }
         let name = |(name, n): (&&str, &usize)| if *n > 1 { format!("{name} ({n})") } else { name.to_string() };
         by.iter().map(|(why, names)| json!([why, names.iter().map(name).collect::<Vec<_>>()])).collect()
     }
+}
+
+/// Firefox can start qBittorrent, and both are then in one unit. So whoever hangs on
+/// the first process of a unit has the name of the unit, everybody else has the name
+/// of the one at the top of the own family. A Flatpak is always one program.
+fn name_programs(all: &mut [(Proc, Program, Option<&'static str>)], parents: &HashMap<i32, i32>) {
+    let places: HashMap<i32, usize> = all.iter().enumerate().map(|(i, (p, ..))| (p.pid, i)).collect();
+    let free = |i: usize| all[i].2.is_none();
+    let top = |i: usize| {
+        let mut at = i;
+        for _ in 0..200 {
+            match parents.get(&all[at].0.pid).and_then(|p| places.get(p)) {
+                Some(up) if free(*up) && *up != at && all[*up].1.unit == all[i].1.unit => at = *up,
+                _ => break,
+            }
+        }
+        at
+    };
+    let mut first: HashMap<&str, (u64, i32)> = HashMap::new();
+    for (p, w, _) in all.iter() {
+        let e = first.entry(&w.unit).or_insert((p.start, p.pid));
+        *e = (*e).min((p.start, p.pid));
+    }
+    let names: Vec<String> = (0..all.len())
+        .map(|i| {
+            let (at, w) = (top(i), &all[i].1);
+            let is_first = first.get(w.unit.as_str()).is_some_and(|f| *f == (all[at].0.start, all[at].0.pid));
+            if w.unit.starts_with("app-flatpak-") || is_first { title(w) } else { all[at].1.name.clone() }
+        })
+        .collect();
+    all.iter_mut().zip(names).for_each(|((_, w, _), n)| w.program = n);
 }
 
 /// The program a process belongs to, as systemd knows it:
@@ -622,7 +755,7 @@ fn disks(source: &Path) -> Vec<PathBuf> {
 }
 
 /// (device, folder) of everything that is mounted from a device, and the swap.
-fn mounts() -> Vec<(PathBuf, String)> {
+pub fn mounts() -> Vec<(PathBuf, String)> {
     let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let one = |l: &str| {
         let (left, right) = l.split_once(" - ")?;
@@ -704,7 +837,8 @@ fn note(paths: &Paths, file: &str, line: &str) -> io::Result<()> {
     writeln!(OpenOptions::new().create(true).append(true).open(paths.panic.join(file))?, "{line}")
 }
 
-fn cut_the_net() -> Result<(), String> {
+fn cut_the_net(open: &BTreeSet<String>) -> Result<(), String> {
+    let rules = firewall(open);
     let load = |rules: &str| {
         let mut c = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
         c.stdin.take().map_or(Ok(()), |mut i| i.write_all(rules.as_bytes()))?;
@@ -712,8 +846,8 @@ fn cut_the_net() -> Result<(), String> {
         if out.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())) }
     };
     // "reject" only makes commands give up at once; without it, it is cut as well.
-    let plain: String = FIREWALL.lines().filter(|l| !l.contains("reject")).map(|l| format!("{l}\n")).collect();
-    load(FIREWALL).or_else(|_| load(&plain)).map_err(|e| e.to_string())
+    let plain: String = rules.lines().filter(|l| !l.contains("reject")).map(|l| format!("{l}\n")).collect();
+    load(&rules).or_else(|_| load(&plain)).map_err(|e| e.to_string())
 }
 
 /// How many packets wanted to go out? None = the table is gone.
@@ -754,14 +888,26 @@ fn users() -> Vec<(u32, u32)> {
 /// Minimises every window that does not belong to one of `keep`, in KDE. Only
 /// what is changed here gets the mark "skipSwitcher", so only that comes back.
 fn hide_windows(paths: &Paths, user: (u32, u32), keep: &[i32]) -> Result<(), String> {
-    let script = format!(
+    note(paths, "users", &format!("{} {}", user.0, user.1)).map_err(|e| e.to_string())?;
+    kwin_script(paths, user, &format!(
         "const keep = {keep:?};\nfor (const w of workspace.windowList()) {{\n  \
          if (w.normalWindow && w.minimizable && !w.minimized && !w.skipSwitcher && !keep.includes(w.pid)) {{\n    \
          w.skipSwitcher = true;\n    w.minimized = true;\n  }}\n}}\n"
-    );
-    let file = paths.panic.join("hide.js");
+    ))
+}
+
+/// Brings back the windows of programs that go on.
+fn show_windows(paths: &Paths, user: (u32, u32), of: &[i32]) -> Result<(), String> {
+    kwin_script(paths, user, &format!(
+        "const of = {of:?};\nfor (const w of workspace.windowList()) {{\n  \
+         if (w.normalWindow && w.minimized && w.skipSwitcher && of.includes(w.pid)) {{\n    \
+         w.skipSwitcher = false;\n    w.minimized = false;\n  }}\n}}\n"
+    ))
+}
+
+fn kwin_script(paths: &Paths, user: (u32, u32), script: &str) -> Result<(), String> {
+    let file = paths.panic.join("windows.js");
     fs::write(&file, script).map_err(|e| e.to_string())?;
-    note(paths, "users", &format!("{} {}", user.0, user.1)).map_err(|e| e.to_string())?;
     let kwin = |args: &[&str]| {
         let mut c = Command::new("busctl");
         c.args(["--user", "--timeout=3", "--auto-start=no", "call", "org.kde.KWin"]).args(args);
@@ -830,13 +976,16 @@ fn frozen_groups(paths: &Paths) -> HashSet<String> {
 
 /// Stops everything that may not go on, until a look finds nobody new. Gives what
 /// was stopped now, in words.
-fn stop_programs(paths: &Paths, known: &Known, caller: &Caller, began: u64, done: &mut HashSet<(i32, u64)>) -> Vec<String> {
+/// And the last look.
+fn stop_programs(paths: &Paths, known: &Known, caller: &Caller, began: u64, cleared: &Cleared, done: &mut HashSet<(i32, u64)>) -> (Vec<String>, Look) {
     let mut stopped = Vec::new();
     let mut groups = frozen_groups(paths);
     let mut hidden: HashMap<String, usize> = HashMap::new();
-    for _ in 0..20 {
+    let mut turns = 0;
+    loop {
+        turns += 1;
         let before = stopped.len();
-        let look = Look::now(known, caller, began);
+        let look = Look::now(known, caller, began, cleared);
         let staying: Vec<&str> = look.all.iter().filter(|(_, _, why)| why.is_some()).map(|(_, w, _)| w.group.as_str()).collect();
         let mut tricks = Vec::new();
         hiding(Path::new(GROUPS), "/user.slice", &look.all.iter().map(|(_, w, _)| w.group.as_str()).collect(), &mut tricks);
@@ -854,7 +1003,7 @@ fn stop_programs(paths: &Paths, known: &Known, caller: &Caller, began: u64, done
                 }
             }
         }
-        for (p, what, why) in look.all {
+        for (p, what, why) in &look.all {
             // Stopped by somebody else (Ctrl+Z, a decoy): that is not ours to undo.
             if why.is_some() || matches!(p.state, 'T' | 't') || groups.contains(&what.group) {
                 continue;
@@ -869,15 +1018,147 @@ fn stop_programs(paths: &Paths, known: &Known, caller: &Caller, began: u64, done
                 continue;
             }
             if freeze::signal(&fd, libc::SIGSTOP).is_ok() {
-                stopped.push(describe(&p, &what));
+                stopped.push(describe(p, what));
             }
         }
-        if stopped.len() == before && tricks.is_empty() {
-            break;
+        if (stopped.len() == before && tricks.is_empty()) || turns >= 20 {
+            return (stopped, look);
         }
         thread::sleep(Duration::from_millis(20));
     }
-    stopped
+}
+
+/// What may go on: programs, and the tickets of what they run.
+#[derive(Default)]
+struct Cleared(HashMap<String, HashSet<String>>);
+
+impl Cleared {
+    /// Another program of THORNS that does only what it is made for needs no ticket of
+    /// its own once the program it belongs to is open: a new tab of Firefox.
+    fn has(&self, p: &Proc, w: &Program) -> bool {
+        let Some(tickets) = self.0.get(&w.program) else { return false };
+        (w.known && !runs_others(p)) || tickets.contains(&ticket(&w.program, p))
+    }
+}
+
+/// What the service that reads has found out so far.
+#[derive(Default)]
+struct Findings {
+    stamp: Option<(u64, i64, i64)>,
+    cleared: Cleared,
+    /// Told already: "#12", or the name and state of a program.
+    told: HashSet<String>,
+}
+
+impl Findings {
+    /// True = there is something new. Gives what is worth a line.
+    fn read(&mut self, paths: &Paths) -> Vec<String> {
+        let file = paths.panic.join("scan");
+        let stamp = fs::metadata(&file).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
+        if stamp.is_none() || stamp == self.stamp {
+            return Vec::new();
+        }
+        let Some(v) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+        self.stamp = stamp;
+        for p in v["programs"].as_array().into_iter().flatten() {
+            let Some(name) = p["name"].as_str() else { continue };
+            let tickets: HashSet<String> = p["open"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            // While it is being read, what was open before stays open. The service may
+            // have been ended, and then it knows nothing yet.
+            if p["state"] == "reading" && !tickets.is_empty() {
+                self.cleared.0.entry(name.into()).or_default().extend(tickets);
+            } else if p["state"] != "reading" {
+                self.cleared.0.remove(name);
+                if !tickets.is_empty() {
+                    self.cleared.0.insert(name.into(), tickets);
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        for f in v["found"].as_array().into_iter().flatten().filter(|f| matches!(f[0].as_str(), Some("bad" | "odd" | "mention"))) {
+            let (id, path, what) = (f[1].as_u64().unwrap_or(0), f[3].as_str().unwrap_or(""), f[4].as_str().unwrap_or(""));
+            if self.told.insert(format!("{id} {path}")) {
+                lines.push(format!("found {}{path}  {what}", if id > 0 { format!("#{id}  ") } else { String::new() }));
+            }
+        }
+        for p in v["programs"].as_array().into_iter().flatten() {
+            let (name, state) = (p["name"].as_str().unwrap_or(""), p["state"].as_str().unwrap_or(""));
+            if state != "reading" {
+                let other = if state == "held" { "open" } else { "held" };
+                self.told.remove(&format!("{name}={other}"));
+                if self.told.insert(format!("{name}={state}")) && state == "held" {
+                    let n = p["problems"].as_array().map_or(0, Vec::len);
+                    lines.push(format!("keeps {name} shut: {n} of its files need{} your decision", if n == 1 { "s" } else { "" }));
+                }
+            }
+        }
+        lines
+    }
+}
+
+/// Lets go on what was read and is clean: the internet first, then the programs, then
+/// their windows. `talking`: who may talk already. `trouble`: why the internet cannot be
+/// opened, told once.
+fn let_go(paths: &Paths, look: &Look, done: &HashSet<(i32, u64)>, talking: &mut BTreeSet<String>, trouble: &mut String) -> Vec<String> {
+    let go: Vec<&(Proc, Program, Option<&'static str>)> = look.all.iter().filter(|(_, _, why)| *why == Some(EXAMINED)).collect();
+    let groups: BTreeSet<String> = go.iter().map(|(_, w, _)| w.group.clone()).filter(|g| plain(g) && Path::new(GROUPS).join(g.trim_start_matches('/')).exists()).collect();
+    let mut lines = Vec::new();
+    if groups != *talking {
+        match cut_the_net(&groups) {
+            Ok(()) => {
+                if talking.is_empty() {
+                    // SKIN looks at this one: from now on WARP has to work again.
+                    let _ = fs::write(paths.panic.join("net"), "");
+                    lines.push("opened the internet, only for programs that were read".into());
+                }
+                *talking = groups;
+                trouble.clear();
+            }
+            Err(e) if e != *trouble => {
+                lines.push(format!("the internet could not be opened for them: {}", e.lines().next().unwrap_or("")));
+                *trouble = e;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut programs: BTreeMap<&str, Vec<Stopped>> = BTreeMap::new();
+    for (p, w, _) in go.iter().filter(|(p, ..)| p.state == 'T' && done.contains(&(p.pid, p.start))) {
+        programs.entry(&w.program).or_default().push(Stopped { pid: p.pid, start: p.start, name: w.name.clone() });
+    }
+    for (name, list) in programs {
+        let n = freeze::wake(&list, libc::SIGCONT);
+        lines.push(format!("opened {name}, all of it was read, nothing bad was found  ({n} process{})", if n == 1 { "" } else { "es" }));
+        // Also those that did not stand still themselves: the window can be theirs.
+        let of: Vec<i32> = go.iter().filter(|(_, w, _)| w.program == name).map(|(p, ..)| p.pid).collect();
+        for u in users() {
+            let _ = show_windows(paths, u, &of);
+        }
+    }
+    lines
+}
+
+/// Does it carry the name of a part of the desktop without being one? A Flatpak brings
+/// its own programs along, also some of these.
+fn pretends(p: &Proc, w: &Program) -> bool {
+    let name = w.name.as_str();
+    let sandbox = || Path::new(&format!("/proc/{}/root/.flatpak-info", p.pid)).exists();
+    !w.known && (KEEP.contains(&name) || HELPERS.contains(&name) || CORE.contains(&name)) && !sandbox()
+}
+
+/// Who stands still, for the service that reads. And who went on because of it: that
+/// service may have been ended, and has to know them again.
+fn write_programs(paths: &Paths, look: &Look, last: &mut String) {
+    let mut by: BTreeMap<&str, BTreeSet<(i32, u64, bool)>> = BTreeMap::new();
+    for (p, w, _) in look.all.iter().filter(|(_, _, why)| why.is_none() || *why == Some(EXAMINED)) {
+        by.entry(&w.program).or_default().insert((p.pid, p.start, pretends(p, w)));
+    }
+    let text = json!(by).to_string();
+    if text != *last {
+        let tmp = paths.panic.join("programs.tmp");
+        if fs::write(&tmp, &text).and_then(|()| fs::rename(&tmp, paths.panic.join("programs"))).is_ok() {
+            *last = text;
+        }
+    }
 }
 
 /// Every single process, for the report: name, number, from, why, unit, program.
@@ -990,27 +1271,33 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
     let (mut notes, mut steps): (Vec<String>, Vec<Value>) = (Vec::new(), Vec::new());
     let mut step = |what: String| steps.push(json!([format!("+{:.2} s", start.elapsed().as_secs_f64()), what]));
 
+    let mut findings = Findings::default();
+    findings.read(paths);
+    let (mut talking, mut trouble) = (BTreeSet::new(), String::new());
     // 1. Who talks to whom? In a moment nobody does.
     let talk = if before.is_none() { talks() } else { Vec::new() };
     step(format!("wrote down {} connections", talk.iter().filter(|t| !t.waits).count()));
     // 2. The net first: what is out cannot be taken back.
-    let net = if before.is_some() && attempts().is_some() { Ok(()) } else { cut_the_net() };
+    let net = if before.is_some() && attempts().is_some() { Ok(()) } else { cut_the_net(&talking) };
     match &net {
         Ok(()) => step("cut the internet, in both directions".into()),
         Err(e) => notes.push(format!("the internet is NOT cut: {e}")),
     }
     // 3. Programs. First what is foreign for sure, without waiting for anybody; then
     // with the list of THORNS packages.
-    let look = Look::now(&Known::nothing(), &caller, began);
+    let look = Look::now(&Known::nothing(), &caller, began, &findings.cleared);
     let mut done = stopped_before(paths);
-    let mut late = stop_programs(paths, &Known::nothing(), &caller, began, &mut done);
+    let (mut late, _) = stop_programs(paths, &Known::nothing(), &caller, began, &findings.cleared, &mut done);
     let first = done.len();
     if first > 0 {
         step(format!("froze {first} processes"));
     }
     let mut known = Known::read();
     let look = if known.0.is_empty() { look } else { Look::again(look, &known) };
-    late.extend(stop_programs(paths, &known, &caller, began, &mut done));
+    let (more, last) = stop_programs(paths, &known, &caller, began, &findings.cleared, &mut done);
+    late.extend(more);
+    let mut standing = String::new();
+    write_programs(paths, &last, &mut standing);
     if done.len() > first {
         step(format!("froze {} more that do not come from THORNS", done.len() - first));
     }
@@ -1044,7 +1331,7 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         Ok(false) => {}
         Err(e) => notes.push(format!("Bluetooth can still be paired: {e}")),
     }
-    let keep: Vec<i32> = Look::now(&known, &caller, began).all.iter().filter(|(_, _, why)| why.is_some()).map(|(p, ..)| p.pid).collect();
+    let keep: Vec<i32> = last.all.iter().filter(|(_, _, why)| why.is_some()).map(|(p, ..)| p.pid).collect();
     let hidden = users().into_iter().map(|u| hide_windows(paths, u, &keep)).filter(|r| r.is_ok()).count() > 0;
     if hidden {
         step("minimised the windows of frozen programs".into());
@@ -1055,7 +1342,8 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         Some(mut v) => {
             v["net"] = json!(net.is_ok());
             v["notes"] = json!(notes);
-            v["ended"] = json!(v["ended"].as_u64().unwrap_or(0) + 1);
+            // Counted by the script: also when it was ended before it was ready.
+            v["ended"] = json!(read(paths.panic.join("ended")).lines().count().max(1));
             v
         }
         None => {
@@ -1115,14 +1403,18 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         tell_systemd("WATCHDOG=1");
         thread::sleep(ROUND);
         round += 1;
-        let new = stop_programs(paths, &known, &caller, began, &mut done);
+        findings.read(paths).iter().for_each(|l| diary.write(l));
+        let (new, look) = stop_programs(paths, &known, &caller, began, &findings.cleared, &mut done);
         new.iter().for_each(|w| diary.write(&format!("froze {w}")));
+        write_programs(paths, &look, &mut standing);
+        let opened = let_go(paths, &look, &done, &mut talking, &mut trouble);
+        opened.iter().for_each(|w| diary.write(w));
         // The lists on the screen: after a login everything is different.
-        if !new.is_empty() || round % 10 == 0 {
-            let look = Look::now(&known, &caller, began);
+        if !new.is_empty() || !opened.is_empty() || round % 10 == 0 {
             let (stopped, frozen, goes) = (json!(look.count(true)), json!(look.frozen()), json!(look.goes()));
-            if (&on["stopped"], &on["frozen"], &on["goes"]) != (&stopped, &frozen, &goes) {
-                (on["stopped"], on["frozen"], on["goes"]) = (stopped, frozen, goes);
+            let talks = json!(!talking.is_empty());
+            if (&on["stopped"], &on["frozen"], &on["goes"], &on["talking"]) != (&stopped, &frozen, &goes, &talks) {
+                (on["stopped"], on["frozen"], on["goes"], on["talking"]) = (stopped, frozen, goes, talks);
                 if let Err(e) = save(paths, &on) {
                     eprintln!("spine panic: {e}");
                 }
@@ -1145,7 +1437,7 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
                 Some(n) => drop(fs::write(paths.panic.join("attempts"), n.to_string())),
                 // Only root can do that.
                 None => {
-                    let again = cut_the_net();
+                    let again = cut_the_net(&talking);
                     diary.write(if again.is_ok() { "somebody opened the internet, cut it again" } else { "the internet is OPEN and cannot be cut" });
                     hub.emit("high", "spine", "Somebody opened the internet during PANIC", if again.is_ok() { "It is cut again." } else { "It could NOT be cut again." }, Some(("panic-net", 60)));
                 }
@@ -1182,6 +1474,7 @@ fn facts(talk: &[Talk], look: &Look, usb: Option<&Usb>) -> Value {
         "stopped": look.count(true),
         "frozen": look.frozen(),
         "goes": look.goes(),
+        "system": look.system,
         "usb": usb.is_some(),
         "usb_off": u.cut.iter().map(line).chain(u.drives.iter().map(|(d, _)| json!([d.id, d.name, "disk, is unmounted first"]))).collect::<Vec<_>>(),
         "usb_on": u.keep.iter().map(system).collect::<Vec<_>>(),
@@ -1216,7 +1509,8 @@ pub fn state(paths: &Paths) -> Option<Value> {
 /// Everything about it, for the screen.
 fn current(paths: &Paths) -> Option<Now> {
     let attempts = read(paths.panic.join("attempts")).parse().unwrap_or(0);
-    Some(Now { on: state(paths)?, since: screen::read_since(&paths.panic.join("since")), attempts, now: util::now() })
+    let scan = fs::read(paths.panic.join("scan")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    Some(Now { on: state(paths)?, since: screen::read_since(&paths.panic.join("since")), attempts, scan, now: util::now() })
 }
 
 /// The details first, the summary last: the end is what stays in view.
@@ -1228,16 +1522,17 @@ fn show_state(n: &Now) {
     println!("  LIVE        SPINE PANIC LIVE\n  EVERYTHING  SPINE PANIC SHOW");
 }
 
-/// SPINE PANIC [LIVE | TEST | SHOW]
+/// SPINE PANIC [LIVE | TEST | SHOW | OPEN <program>]
 pub fn command(args: &[String]) -> i32 {
     let paths = Paths::system();
     match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
         None => start(&paths),
         Some("test") => test(),
         Some("show") => show(&paths),
+        Some("open") => open(&paths, &args[1..]),
         Some("live") => live(&paths, args.get(1).is_some_and(|a| a == "--stay")),
         Some(_) => {
-            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC LIVE | TEST | SHOW");
+            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC LIVE | TEST | SHOW | OPEN <program>");
             2
         }
     }
@@ -1286,6 +1581,70 @@ fn start(paths: &Paths) -> i32 {
     1
 }
 
+/// Lets a program open although nobody can look into some of its files. Counts for
+/// these files as they are now, also next time. Never for what was found.
+fn open(paths: &Paths, args: &[String]) -> i32 {
+    let wanted = args.join(" ").to_lowercase();
+    if wanted.is_empty() {
+        eprintln!("usage: sudo SPINE PANIC OPEN <program>");
+        return 2;
+    }
+    if !crate::cli::need_root(&format!("PANIC OPEN {}", args.join(" "))) {
+        return 1;
+    }
+    let Some(n) = current(paths) else {
+        println!("PANIC is not on.");
+        return 1;
+    };
+    let programs = n.scan["programs"].as_array().cloned().unwrap_or_default();
+    let Some(p) = programs.iter().find(|p| p["name"].as_str().is_some_and(|x| x.to_lowercase() == wanted)) else {
+        eprintln!("spine: no such program is held. They are: {}", programs.iter().filter(|p| p["state"] == "held").filter_map(|p| p["name"].as_str()).collect::<Vec<_>>().join(", "));
+        return 1;
+    };
+    let name = printable(p["name"].as_str().unwrap_or(""));
+    match p["state"].as_str() {
+        Some("open") => {
+            println!("{name} is open.");
+            return 0;
+        }
+        Some("held") => {}
+        _ => {
+            eprintln!("spine: {name} is still being read. Wait for the end: SPINE PANIC LIVE");
+            return 1;
+        }
+    }
+    let problems = p["problems"].as_array().cloned().unwrap_or_default();
+    let (closed, other): (Vec<&Value>, Vec<&Value>) = problems.iter().partition(|x| matches!(x[0].as_str(), Some("closed" | "failed" | "poses")));
+    for x in &other {
+        let id = x[1].as_u64().unwrap_or(0);
+        let what = if id > 0 { format!("#{id}  look at it: SPINE SHOW {id}") } else { "cannot be judged".into() };
+        eprintln!("  {}  {}\n      {what}", printable(x[3].as_str().unwrap_or("")), printable(x[4].as_str().unwrap_or("")));
+    }
+    if !other.is_empty() {
+        let decide = other.iter().any(|x| x[1].as_u64().unwrap_or(0) > 0);
+        eprintln!("spine: {name} stays shut because of this. {}", if decide { "Decide first: sudo SPINE ALLOW <number> or sudo SPINE QUARANTINE <number>" } else { "It opens when PANIC ends." });
+        return 1;
+    }
+    println!("Nobody can say whether these files of {name} are good:");
+    for x in &closed {
+        println!("  {:>8}  {}  ({})", screen::bytes(x[5].as_u64().unwrap_or(0)), printable(x[3].as_str().unwrap_or("")), printable(x[4].as_str().unwrap_or("")));
+    }
+    println!("Everything else of it was read and is clean. Do you know where they come from? Type yes to open {name}:");
+    if !crate::quarantine::confirmed() {
+        println!("It stays shut.");
+        return 1;
+    }
+    let accepted = Memory::new(&paths.accepted);
+    closed.iter().filter_map(|x| Print::parse(x[6].as_str()?)).for_each(|p| accepted.add(p));
+    if let Err(e) = accepted.save() {
+        eprintln!("spine: {e}");
+        return 1;
+    }
+    Hub::new(paths.clone()).emit("info", "action", &format!("Opened {name} in PANIC, {} of its files were not judged", closed.len()), "", None);
+    println!("{name} opens within a few seconds. If one of these files changes, SPINE asks again.");
+    0
+}
+
 fn live(paths: &Paths, stay: bool) -> i32 {
     if current(paths).is_none() {
         println!("PANIC is not on.");
@@ -1310,6 +1669,7 @@ pub fn leave(paths: &Paths) -> bool {
         return true;
     }
     let was = current(paths);
+    let begin = Instant::now();
     // First of all it is not wanted any more: only then the script opens.
     if let Err(e) = fs::remove_file(&paths.panic_on) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -1332,6 +1692,11 @@ pub fn leave(paths: &Paths) -> bool {
         println!("  REPORT      SPINE PANIC SHOW\n");
         let report = OpenOptions::new().append(true).open(n.on["report"].as_str().unwrap_or(""));
         let _ = report.and_then(|mut f| writeln!(f, "    {}  ended by the user", util::local_time(util::now())));
+        // The gate starts again, with the rules of every day.
+        let busy = |t: &str| !t.is_empty() && (t.contains("\"strict\":true") || !t.contains("\"ready\":true"));
+        while begin.elapsed() < Duration::from_secs(12) && busy(&read(paths.gate.clone())) {
+            thread::sleep(Duration::from_millis(300));
+        }
         Hub::new(paths.clone()).emit("info", "action", &format!("PANIC ended after {}: {} processes go on", util::span(n.now.saturating_sub(n.on["since"].as_u64().unwrap_or(0))), n.on["stopped"]), "", None);
     }
     true
@@ -1341,7 +1706,7 @@ pub fn leave(paths: &Paths) -> bool {
 fn test() -> i32 {
     let caller = Caller::of(std::process::id() as i32);
     let known = Known::read();
-    let look = Look::now(&known, &caller, 0);
+    let look = Look::now(&known, &caller, 0, &Cleared::default());
     let usb = usb_now();
     let n = Now { on: facts(&talks(), &look, usb.as_ref()), now: util::now(), ..Now::default() };
     let (c, (width, _)) = (Paint::new(), screen::size());
@@ -1437,6 +1802,8 @@ mod tests {
             ("firefox", true, "session-3.scope", "session-3.scope"),
         ] {
             assert_eq!(stays(&p(name, known, slice, unit)), None, "{name}");
+            let read = Program { cleared: true, ..p(name, known, slice, unit) };
+            assert_eq!(stays(&read), Some(EXAMINED), "{name}");
         }
     }
 
@@ -1461,6 +1828,74 @@ mod tests {
         assert!(stays(&Program { typed: true, ..script.clone() }).is_some());
         assert_eq!(stays(&Program { typed: true, ..p("x", false, "app.slice", "kitty-1-0.scope") }), None);
         assert!(stays(&Program { caller: true, ..script }).is_some());
+    }
+
+    #[test]
+    fn only_groups_that_were_read_may_talk() {
+        let none = firewall(&BTreeSet::new());
+        assert!(!none.contains("cgroupv2") && !none.contains("ct state") && none.contains("policy drop"));
+        let g = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@1.service".to_string();
+        let open = firewall(&BTreeSet::from([g.clone()]));
+        assert!(open.contains("socket cgroupv2 level 5 \"user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@1.service\" accept"), "{open}");
+        // The last word is still no.
+        assert!(open.find("cgroupv2") < open.find("reject") && open.matches("policy drop").count() == 3);
+        assert!(plain(&g) && plain("/user.slice/a\\x2db.scope"));
+        for bad in ["/system.slice/x.service", "/user.slice/x\" accept; accept comment \"", "/user.slice/a b", ""] {
+            assert!(!plain(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_ticket_is_for_one_file_and_one_order() {
+        let sh = |what: &str| Command::new("sh").args(["-c", what]).stdin(Stdio::null()).spawn().unwrap();
+        let (mut a, mut b, mut c) = (sh("sleep 5; :"), sh("sleep 5; :"), sh("sleep 6; :"));
+        thread::sleep(Duration::from_millis(200));
+        let of = |c: &std::process::Child, name: &str| ticket(name, &Proc::read(c.id() as i32).unwrap());
+        assert_eq!(of(&a, "x"), of(&b, "x"));
+        assert_ne!(of(&a, "x"), of(&a, "y"));
+        assert_ne!(of(&a, "x"), of(&c, "x"), "another order");
+        for p in [&mut a, &mut b, &mut c] {
+            let _ = (p.kill(), p.wait());
+        }
+    }
+
+    #[test]
+    fn two_programs_in_one_unit_are_two_programs() {
+        let unit = "app-firefox@1.service";
+        let proc = |pid: i32, parent: i32| Proc { pid, parent, start: pid as u64, state: 'S', uids: vec![1000; 4] };
+        let one = |pid, parent, name: &str, unit: &str, why| (proc(pid, parent), p(name, true, "app.slice", unit), why);
+        let lutris = "app-flatpak-net.lutris.Lutris-1.scope";
+        let mut all = vec![
+            one(10, 2, "firefox", unit, None),
+            one(11, 10, "firefox-bin", unit, None),
+            one(12, 2, "qbittorrent", unit, None),
+            one(20, 2, "bwrap", lutris, None),
+            one(21, 2, "wineserver", lutris, None),
+            one(30, 2, "kitty", "app-kitty@1.service", Some("desktop")),
+            one(31, 30, "zsh", "app-kitty@1.service", Some("shell")),
+            one(32, 31, "nano", "app-kitty@1.service", None),
+        ];
+        let parents = all.iter().map(|(p, ..)| (p.pid, p.parent)).collect();
+        name_programs(&mut all, &parents);
+        let names: Vec<&str> = all.iter().map(|(_, w, _)| w.program.as_str()).collect();
+        assert_eq!(names[..5], ["firefox", "firefox", "qbittorrent", "net.lutris.Lutris", "net.lutris.Lutris"]);
+        assert_eq!(names[7], "nano");
+    }
+
+    #[test]
+    fn tells_every_finding_once() {
+        let p = Paths::temp("findings");
+        fs::create_dir_all(&p.panic).unwrap();
+        let mut f = Findings::default();
+        assert!(f.read(&p).is_empty());
+        let write = |state: &str| fs::write(p.panic.join("scan"), json!({"found": [["bad", 7, "high", "/x", "trojan", 1, ""], ["closed", 0, "low", "/y", "packed", 1, ""]],
+            "programs": [{"name": "a", "state": state, "open": ["aa"], "problems": [1]}]}).to_string()).unwrap();
+        write("held");
+        assert_eq!(f.read(&p), ["found #7  /x  trojan", "keeps a shut: 1 of its files needs your decision"]);
+        assert!(f.cleared.0["a"].contains("aa") && f.read(&p).is_empty());
+        thread::sleep(Duration::from_millis(15));
+        write("open");
+        assert!(f.read(&p).is_empty());
     }
 
     #[test]
@@ -1720,7 +2155,7 @@ mod tests {
     #[test]
     fn the_report_is_kept_and_old_ones_go() {
         let paths = Paths::temp("panic-report");
-        let text = report(&json!({"notes": ["x"]}), &Look { all: Vec::new() });
+        let text = report(&json!({"notes": ["x"]}), &Look { all: Vec::new(), system: 0 });
         assert!(text.contains("WAS TALKING TO THE INTERNET\n    nobody") && text.contains("PROBLEMS\n    x"));
         for day in 0..25 {
             write_report(&paths, 86_400 * (day + 1), &text).unwrap();

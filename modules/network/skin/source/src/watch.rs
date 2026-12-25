@@ -22,6 +22,8 @@ const KS_FIRST_S: u64 = 30 * 60;
 const KS_EVERY_S: u64 = 60 * 60;
 /// Exists while SPINE PANIC holds the computer (modules/security/spine/panic.rs).
 const PANIC: &str = "/run/spine/panic";
+/// Exists as soon as PANIC lets the first program talk again.
+const PANIC_NET: &str = "/run/spine/panic/net";
 
 #[derive(Default)]
 struct Watch {
@@ -39,6 +41,8 @@ struct Watch {
     ks_off_seen: Option<Instant>,
     ks_reminded: Option<Instant>,
     panic: bool,
+    /// The internet has just come back after PANIC: WARP still sits on a dead tunnel.
+    wake: bool,
 }
 
 impl Watch {
@@ -59,12 +63,18 @@ impl Watch {
         }
         let told = match (self.panic, panic) {
             (false, true) => Some(("HELD BY SPINE PANIC", "internet cut on purpose · kill switch stays · ends with: sudo SPINE HOLD")),
-            (true, false) => Some(("SPINE PANIC IS OVER", "WARP reconnects · kill switch holds the traffic until then")),
+            (true, false) => Some(("SPINE LETS THE INTERNET BACK", "WARP reconnects now · kill switch holds the traffic until then")),
             _ => None,
         };
+        self.wake |= self.panic && !panic;
         self.panic = panic;
         told
     }
+}
+
+fn kick() {
+    let _ = sys::run("warp-cli", &["--accept-tos", "disconnect"], 10);
+    let _ = sys::run("warp-cli", &["--accept-tos", "connect"], 10);
 }
 
 pub fn run() -> i32 {
@@ -167,7 +177,7 @@ fn tick(w: &mut Watch) {
     w.first = false;
 
     // 3b. SPINE PANIC.
-    if let Some((title, body)) = w.hold(p(PANIC).exists()) {
+    if let Some((title, body)) = w.hold(p(PANIC).exists() && !p(PANIC_NET).exists()) {
         state::event(title, body, false);
     }
     if w.panic {
@@ -176,6 +186,14 @@ fn tick(w: &mut Watch) {
 
     // 4. Tunnel. What warp-cli said is kept in /run/skin/watch (SKIN TUN).
     if st.mode(Layer::Tun) == Mode::Seal && n.iface.is_some() {
+        // WARP does not notice by itself that it may talk again, and after 30 seconds
+        // is late (25 Dec 2026: about 40 s without internet). What it says about itself
+        // right now is still from before.
+        if std::mem::take(&mut w.wake) {
+            w.tun_kicked = true;
+            kick();
+            state::event("TUNNEL KICKED", "internet is back after SPINE PANIC · disconnected and reconnected WARP", false);
+        }
         let (warp, said) = net::warp_said();
         let _ = sys::write_atomic(&p(&format!("{}/watch", state::DIR)), &format!("{now}\t{warp:?}\t{said}\n"));
         if warp == Warp::Connected {
@@ -195,8 +213,7 @@ fn tick(w: &mut Watch) {
             // got it going in 3 s (22 Nov 2026, by hand: SKIN ROT, SKIN SEAL).
             if down >= 30 && !w.tun_kicked {
                 w.tun_kicked = true;
-                let _ = sys::run("warp-cli", &["--accept-tos", "disconnect"], 10);
-                let _ = sys::run("warp-cli", &["--accept-tos", "connect"], 10);
+                kick();
                 state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it once", false);
             }
             let held = st.mode(Layer::Ks) == Mode::Seal;
@@ -303,8 +320,11 @@ mod tests {
         assert_eq!(w.hold(true).unwrap().0, "HELD BY SPINE PANIC");
         assert!(!w.tun_kicked && !w.tun_severed && w.tun_down_since.is_none() && w.dns_fails == 0);
         assert!(w.hold(true).is_none(), "said once");
-        assert_eq!(w.hold(false).unwrap().0, "SPINE PANIC IS OVER");
-        assert!(w.hold(false).is_none());
+        assert!(!w.wake);
+        assert_eq!(w.hold(false).unwrap().0, "SPINE LETS THE INTERNET BACK");
+        assert!(w.wake, "WARP is reconnected at once");
+        w.wake = false;
+        assert!(w.hold(false).is_none() && !w.wake);
         // Without PANIC nothing is touched.
         w.tun_kicked = true;
         assert!(w.hold(false).is_none() && w.tun_kicked);

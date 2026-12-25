@@ -2,6 +2,9 @@
 //! so it has to answer two questions: what is going on (one look: `summary`), and
 //! what happened to what, where and when (`details`).
 //!
+//! How far the reading is stands in the middle: what is open, what is still being
+//! read, what stays shut and which command decides about it.
+//!
 //! Printed once, the details come first and the summary last: the end of the text
 //! is what stays in view. `SPINE PANIC LIVE` turns it round and keeps it fresh.
 
@@ -23,6 +26,8 @@ pub struct Now {
     pub on: Value,
     /// (time, what) of everything after that.
     pub since: Vec<(u64, String)>,
+    /// What the service that reads says (sweep.rs, `state`).
+    pub scan: Value,
     /// Packets that wanted to go out.
     pub attempts: u64,
     pub now: u64,
@@ -114,6 +119,15 @@ fn text(v: &Value, i: usize) -> String {
     printable(v[i].as_str().unwrap_or(""))
 }
 
+/// "43.8 GB"
+pub fn bytes(n: u64) -> String {
+    match n {
+        0..1_000_000 => format!("{} KB", n.div_ceil(1000)),
+        1_000_000..1_000_000_000 => format!("{} MB", n / 1_000_000),
+        _ => format!("{:.1} GB", n as f64 / 1e9),
+    }
+}
+
 fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
@@ -126,10 +140,12 @@ pub fn summary(c: &Paint, n: &Now, width: usize) -> Vec<String> {
     let v = &n.on;
     let began = u64_of(v, "since");
     let mut out = vec![
-        bar(c, "1;97;41", "PANIC", "everything is held where it is", &clock(n.now.saturating_sub(began)), width),
+        bar(c, "1;97;41", "PANIC", if reading(n) { "everything is held until it was read" } else { "everything is held where it is" }, &clock(n.now.saturating_sub(began)), width),
         String::new(),
     ];
-    out.push(if v["net"] == true {
+    out.push(if v["net"] == true && v["talking"] == true {
+        row(c, "INTERNET", YELLOW, "LIMITED", "only for the open programs below")
+    } else if v["net"] == true {
         let tried = if n.attempts > 0 { format!(" ({} packets tried)", n.attempts) } else { String::new() };
         row(c, "INTERNET", RED, "CUT", &format!("nothing goes out, nothing comes in{tried}"))
     } else {
@@ -159,6 +175,7 @@ pub fn summary(c: &Paint, n: &Now, width: usize) -> Vec<String> {
         row(c, "WINDOWS", YELLOW, "STAY", "keep the mouse off frozen ones, they can close")
     });
     out.push(row(c, "DESKTOP", GREEN, "WORKS", "mouse, sound, and what you type into a terminal"));
+    out.extend(progress(c, &n.scan, width));
     let ended = u64_of(v, "ended");
     if ended > 0 {
         out.push(row(c, "SPINE", YELLOW, "WAS ENDED", &format!("{} and came back; nothing was let go", if ended == 1 { "once".into() } else { format!("{ended} times") })));
@@ -166,6 +183,117 @@ pub fn summary(c: &Paint, n: &Now, width: usize) -> Vec<String> {
     out.push(String::new());
     out.push(format!("  {}", c.with("90", "Nothing was deleted. It stays like this until you end it, also after a restart.")));
     out.push(format!("  {:<LABEL$} sudo SPINE HOLD", c.with(GREEN, &format!("{:<LABEL$}", "END IT"))));
+    out
+}
+
+/// Nothing was found, only nobody can say what it is: PANIC OPEN is enough.
+fn can_be_opened(problem: &Value) -> bool {
+    matches!(problem[0].as_str(), Some("closed" | "failed" | "poses"))
+}
+
+fn reading(n: &Now) -> bool {
+    n.scan.is_object()
+}
+
+/// "/home/me/Games/x" -> "~/Games/x"; the end of a long one is what tells.
+fn place(path: &str, width: usize) -> String {
+    let p = printable(path);
+    let p = p.strip_prefix("/home/").and_then(|r| r.split_once('/')).map_or(p.clone(), |(_, r)| format!("~/{r}"));
+    let n = p.chars().count();
+    if n <= width { p } else { format!("...{}", p.chars().skip(n - width.saturating_sub(3)).collect::<String>()) }
+}
+
+/// "123456" -> "123,456"
+fn thousands(n: u64) -> String {
+    let d = n.to_string();
+    d.char_indices().flat_map(|(i, c)| (i > 0 && (d.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect()
+}
+
+/// How far the reading is, and what came of it.
+fn progress(c: &Paint, v: &Value, width: usize) -> Vec<String> {
+    const RED: &str = "1;31";
+    const YELLOW: &str = "1;33";
+    const GREEN: &str = "1;32";
+    if !v.is_object() {
+        return Vec::new();
+    }
+    let mut out = vec![String::new()];
+    let n = |k: &str| u64_of(v, k);
+    if v["up"] != true {
+        out.push(row(c, "READING", YELLOW, "WAITS", "the virus scanner is not answering yet: nothing opens without it"));
+    } else if v["done"] == true {
+        out.push(row(c, "READING", GREEN, "DONE", &format!("all {} files, {}", thousands(n("of")), bytes(n("bytes")))));
+    } else if v["listed"] != true {
+        out.push(row(c, "READING", YELLOW, "BEGINS", &format!("{} files so far, counting the rest", thousands(n("read_files")))));
+    } else {
+        // By what is left to read, so a hundred thousand small files do not pretend
+        // that the big ones are done.
+        let (files, all, left) = (n("files"), n("of").max(1), n("left"));
+        let part = (1.0 - left as f64 / n("bytes").max(1) as f64).min(files as f64 / all as f64).clamp(0.0, 0.99);
+        let full = (part * 20.0) as usize;
+        let time = match n("seconds") {
+            0 => String::new(),
+            s => format!(", about {} left", crate::util::span(s.max(60))),
+        };
+        out.push(row(c, "READING", YELLOW, &format!("{:.0}%", part * 100.0), &format!("[{}{}] {} of {} files{time}", "#".repeat(full), "-".repeat(20 - full), thousands(files), thousands(all))));
+    }
+    let programs = list(v, "programs");
+    let of = |state: &'static str| programs.iter().filter(move |p| p["state"] == state);
+    let name = |p: &Value| printable(p["name"].as_str().unwrap_or(""));
+    let open: Vec<String> = of("open").map(name).collect();
+    if !open.is_empty() {
+        let lines = wrap(&open, LABEL + STATE + 4, width);
+        out.push(row(c, "OPEN", GREEN, &open.len().to_string(), &lines[0]));
+        out.extend(lines[1..].iter().cloned());
+    }
+    let mut busy: Vec<&Value> = of("reading").collect();
+    busy.sort_by_key(|p| u64_of(p, "left"));
+    for p in busy.iter().take(4) {
+        let (all, left) = (u64_of(p, "bytes"), u64_of(p, "left"));
+        let text = if all == 0 { "is next".into() } else { format!("{} of {}", bytes(all.saturating_sub(left)), bytes(all)) };
+        out.push(row(c, "IS READ", YELLOW, "WAITS", &format!("{:<24} {text}", cut(&name(p), 24))));
+    }
+    if busy.len() > 4 {
+        out.push(row(c, "", YELLOW, "", &format!("and {} more", busy.len() - 4)));
+    }
+    let held: Vec<&Value> = of("held").collect();
+    for p in held.iter().take(6) {
+        let all = list(p, "problems");
+        let unclear = all.iter().filter(|x| can_be_opened(x)).count();
+        let (why, what) = if unclear == all.len() {
+            (format!("{} nobody can judge", plural(unclear, "file")), format!("sudo SPINE PANIC OPEN {}", name(p)))
+        } else {
+            let first = all.iter().find(|x| !can_be_opened(x));
+            match first.and_then(|x| x[1].as_u64()).unwrap_or(0) {
+                0 => (first.map_or(String::new(), |x| text(x, 4)), String::new()),
+                id => (format!("{} found", all.len() - unclear), format!("SPINE SHOW {id}")),
+            }
+        };
+        let room = width.saturating_sub(LABEL + STATE + 4);
+        let line = format!("{:<20} {why}", cut(&name(p), 20));
+        // A command must not be cut: then it gets a line of its own.
+        if line.chars().count() + what.chars().count() + 3 <= room && !what.is_empty() {
+            out.push(row(c, "STAYS SHUT", RED, "DECIDE", &format!("{line}   {what}")));
+        } else {
+            out.push(row(c, "STAYS SHUT", RED, if what.is_empty() { "HELD" } else { "DECIDE" }, &cut(&line, room)));
+            if !what.is_empty() {
+                out.push(format!("{}{what}", " ".repeat(LABEL + STATE + 25)));
+            }
+        }
+    }
+    if held.len() > 6 {
+        out.push(row(c, "", RED, "", &format!("and {} more", held.len() - 6)));
+    }
+    let bad: Vec<&Value> = list(v, "found").iter().filter(|f| !can_be_opened(f)).collect();
+    if !bad.is_empty() {
+        let ids: Vec<String> = bad.iter().filter_map(|f| f[1].as_u64().filter(|i| *i > 0)).take(8).map(|i| format!("#{i}")).collect();
+        out.push(row(c, "FOUND", "1;97;41", &format!("{:^STATE$}", bad.len()), &format!("{}{}", ids.join(" "), if ids.len() < bad.len() { " ..." } else { "" })));
+    }
+    if v["done"] != true {
+        if let Some(p) = list(v, "now").first().and_then(Value::as_str) {
+            out.push(row(c, "NOW", "0", "", &place(p, width.saturating_sub(LABEL + STATE + 4))));
+        }
+    }
     out
 }
 
@@ -211,6 +339,27 @@ pub fn details(c: &Paint, n: &Now, width: usize, test: bool) -> Vec<String> {
         out.push(format!("    {:<17} {}", text(g, 0), lines[0]));
         out.extend(lines[1..].iter().cloned());
     }
+    if u64_of(v, "system") > 0 {
+        out.push(format!("    {:<17} {} of root and services are not looked at here", "system", plural(u64_of(v, "system") as usize, "process").replace("processs", "processes")));
+    }
+    let (closed, found): (Vec<&Value>, Vec<&Value>) = list(&n.scan, "found").iter().partition(|f| can_be_opened(f));
+    if !found.is_empty() {
+        title(&mut out, "FOUND", "nothing was deleted; more about one: SPINE SHOW <number>");
+        for f in &found {
+            let id = f[1].as_u64().filter(|i| *i > 0).map_or("-".into(), |i| format!("#{i}"));
+            out.push(format!("    {id:<5} {:<9} {}", text(f, 2).to_uppercase(), place(&text(f, 3), width.saturating_sub(22))));
+            out.push(format!("    {:<15} {}", "", c.with("90", &cut(&text(f, 4), width.saturating_sub(22)))));
+        }
+    }
+    if !closed.is_empty() {
+        title(&mut out, "NOBODY CAN JUDGE THESE", "packed, encrypted, or a scanner gives up");
+        for f in closed.iter().take(40) {
+            out.push(format!("    {:>8}  {}  {}", bytes(f[5].as_u64().unwrap_or(0)), place(&text(f, 3), width.saturating_sub(40)), c.with("90", &text(f, 4))));
+        }
+        if closed.len() > 40 {
+            out.push(format!("    and {} more", closed.len() - 40));
+        }
+    }
     if v["usb"] == true {
         title(&mut out, "USB DEVICES", "port, name, what it is");
         let off = if test { "WOULD GO" } else { "OFF" };
@@ -243,11 +392,15 @@ pub fn left(c: &Paint, n: &Now, width: usize) -> Vec<String> {
     let v = &n.on;
     let mut out = vec![bar(c, "1;30;42", "PANIC IS OVER", "everything goes on where it stopped", &clock(n.now.saturating_sub(u64_of(v, "since"))), width), String::new()];
     let frozen = n.since.iter().filter(|(_, t)| t.starts_with("froze ")).count();
+    let read = n.scan["files"].as_u64().unwrap_or(0);
     let refused = n.since.iter().filter(|(_, t)| t.starts_with("refused ")).count();
     out.push(row(c, "INTERNET", "1;32", "OPEN", "a VPN (WARP) needs a few seconds to come back"));
     out.push(row(c, "PROGRAMS", "1;32", "GO ON", &format!("{}, with everything they had in memory", plural(list(v, "frozen").len(), "program"))));
     out.push(row(c, "USB", "1;32", "OPEN", &words(&Value::from(list(v, "usb_off").iter().map(|d| d[1].clone()).collect::<Vec<_>>())).join(", ")));
     out.push(row(c, "MEANWHILE", "0", &format!("{frozen} new"), &format!("frozen as well, {} refused, {} packets stopped", plural(refused, "USB device"), n.attempts)));
+    if n.scan.is_object() && n.scan["done"] != true {
+        out.push(row(c, "READING", "1;33", "NOT DONE", &format!("{} of {} files; what was clean is remembered", thousands(read), thousands(u64_of(&n.scan, "of")))));
+    }
     out
 }
 
@@ -310,7 +463,7 @@ fn page(c: &Paint, n: &Now, width: usize, height: usize) -> Vec<String> {
         l.push(String::new());
         l
     };
-    more.extend(details(c, &Now { on: n.on.clone(), ..Now::default() }, width, false));
+    more.extend(details(c, &Now { on: n.on.clone(), scan: n.scan.clone(), ..Now::default() }, width, false));
     lines.push(String::new());
     let hidden = more.len().saturating_sub(room);
     lines.extend(more.into_iter().take(if hidden > 0 { room.saturating_sub(1) } else { room }));
@@ -343,6 +496,13 @@ mod tests {
                 "notes": [],
             }),
             since: vec![(1005, "froze bash  /home/me/x.sh".into()), (1006, "refused USB stick (1-2)".into())],
+            scan: json!({
+                "up": true, "listed": true, "files": 1500, "of": 1_234_567, "bytes": 1000, "left": 530, "seconds": 4000, "now": ["/home/me/Games/x.pak"],
+                "programs": [{"name": "firefox", "state": "open"}, {"name": "kate", "state": "reading", "bytes": 9_000_000, "left": 4_000_000},
+                    {"name": "game", "state": "held", "problems": [["closed", 0, "low", "/home/me/Games/x.pak", "packed or encrypted", 43_800_000_000u64, ""]]},
+                    {"name": "tool", "state": "held", "problems": [["bad", 34, "high", "/home/me/x", "trojan", 1, ""]]}],
+                "found": [["bad", 34, "high", "/home/me/x\u{1b}[2J", "trojan", 1, ""], ["closed", 0, "low", "/home/me/Games/x.pak", "packed or encrypted", 43_800_000_000u64, ""]],
+            }),
             attempts: 31,
             now: 1000 + 86_400 + 100,
         }
@@ -357,6 +517,12 @@ mod tests {
         for part in ["INTERNET    CUT ", "31 packets", "2 programs with 12 processes", "1 device off", "DESKTOP     WORKS", "END IT", "sudo SPINE HOLD"] {
             assert!(all.contains(part), "{part}\n{all}");
         }
+        for part in ["0%", "1,500 of 1,234,567 files, about 1h 6m left", "OPEN        1         firefox", "5 MB of 9 MB", "SPINE PANIC OPEN game", "SPINE SHOW 34", "FOUND", "~/Games/x.pak"] {
+            assert!(all.contains(part), "{part}\n{all}");
+        }
+        let mut done = now();
+        done.scan["done"] = json!(true);
+        assert!(summary(&c, &done, 80).join("\n").contains("DONE      all 1,234,567 files"));
         assert!(!all.contains("WAS ENDED"));
         let mut n = now();
         n.on["net"] = json!(false);
@@ -371,7 +537,7 @@ mod tests {
     fn the_details_name_everything_and_nothing_takes_over_the_terminal() {
         let c = Paint::plain();
         let all = details(&c, &now(), 80, false).join("\n");
-        for part in ["+0.02 s  cut the internet", "firefox           tcp 34.1.1.1:443", "nobody", "10   THORNS", "OFF      3-6", "system disk", "froze bash  /home/me/x.sh"] {
+        for part in ["+0.02 s  cut the internet", "firefox           tcp 34.1.1.1:443", "nobody", "10   THORNS", "OFF      3-6", "system disk", "froze bash  /home/me/x.sh", "#34   HIGH      ~/x?[2J", "43.8 GB  ~/Games/x.pak  packed"] {
             assert!(all.contains(part), "{part}\n{all}");
         }
         assert!(!all.contains('\u{1b}') && all.contains("x?[2J"));
@@ -387,10 +553,12 @@ mod tests {
         let c = Paint::plain();
         for height in [10, 24, 50, 200] {
             let p = page(&c, &now(), 80, height);
-            assert!(p.len() <= height.max(16), "{height}: {}", p.len());
+            assert!(p.len() <= height.max(26), "{height}: {}", p.len());
             assert!(p.join("\n").contains("END IT"));
         }
-        assert!(page(&c, &now(), 80, 30).join("\n").contains("more lines"));
+        assert_eq!((thousands(7), thousands(1234), bytes(5), bytes(2_500_000), bytes(43_800_000_000)), ("7".into(), "1,234".into(), "1 KB".into(), "2 MB".into(), "43.8 GB".into()));
+        assert!(place("/home/me/abcdefghij", 8) == "...fghij" && place("/x", 8) == "/x");
+        assert!(page(&c, &now(), 80, 34).join("\n").contains("more lines"));
         assert!(page(&c, &now(), 80, 200).join("\n").contains("USB DEVICES"));
     }
 

@@ -10,6 +10,12 @@ pub struct Paths {
     pub alive: PathBuf,
     /// SHA-256 sums of files the user allowed (false alarms).
     pub allowed: PathBuf,
+    /// Fingerprints of files that were found clean (memory.rs): big ones, and all
+    /// the others.
+    pub clean_big: PathBuf,
+    pub clean: PathBuf,
+    /// Files nobody can look into, which the user opened anyway.
+    pub accepted: PathBuf,
     /// SHA-256 sums of the decoys that were seen intact.
     pub decoys: PathBuf,
     /// Records of the quarantine; the files themselves are below files/.
@@ -46,6 +52,9 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            clean_big: dir.join("clean-big"),
+            clean: dir.join("clean"),
+            accepted: dir.join("accepted"),
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
             mode: dir.join("mode"),
@@ -76,6 +85,9 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            clean_big: dir.join("clean-big"),
+            clean: dir.join("clean"),
+            accepted: dir.join("accepted"),
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
             mode: dir.join("mode"),

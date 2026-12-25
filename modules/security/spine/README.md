@@ -1,4 +1,4 @@
-# SPINE-0.6.1 — Security Spine
+# SPINE-0.6.2 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -18,7 +18,8 @@ sudo SPINE HOLD        # malware cannot be opened (the default)
 sudo SPINE FIX         # and what is surely malware goes into quarantine
 SPINE PANIC TEST       # what would PANIC stop? Changes nothing
 sudo SPINE PANIC       # something is wrong: hold everything (only HOLD ends it)
-SPINE PANIC LIVE       # watch what is held and what happens
+SPINE PANIC LIVE       # watch what is open, what is held and what happens
+sudo SPINE PANIC OPEN x    # open program x, although nobody can judge some of its files
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
 SPINE QUARANTINE       # what is locked away
@@ -51,11 +52,13 @@ States in the report: `HELD` cannot be opened right now · `SUSPECT` only suspic
 
 When a program opens a file in a guarded place, the kernel asks SPINE first (fanotify). SPINE shows the file to its witnesses; if one of them calls it malware, it is not opened. The answer is remembered until the file changes, so every file is examined **once**. New files are examined in the background before anybody opens them, and whoever opens a file during its scan waits for that same scan.
 
+**No file is too big.** Above 25 MB (`programs.spine.maxFileSizeMB`) a file is read in the background as soon as nobody has written to it for a minute, in pieces (see [Big files](#big-files)). Who opens it earlier: a program waits, for two minutes at the most; any other file opens at once and is shut again if something turns up. Found clean, it is not read again for 30 days unless it changes.
+
 - **Guarded places:** `programs.spine.folders` (Downloads and Desktop, with everything below them) and every drive mounted below `/run/media`. A file found to be malware stays blocked when it is moved somewhere else, until the gate restarts.
 - **Why not ClamAV's own blocking?** It scans the file from the start at every read: a clean 20 MB file went from 0.005 s to 4 s (23 Dec 2026).
 - **It does not freeze the computer.** If the scanner is off, files open at once. A scan that takes longer than 8 s stops holding the program; after three such files in a row nobody waits for a minute. If the gate hangs, systemd kills it after 20 s and the kernel lets everybody continue.
 
-**What it cannot stop:** files above 25 MB (`programs.spine.maxFileSizeMB`), other folders, malware no witness knows. Root can read a blocked file (the scanners run as root) but not run it.
+**What it cannot stop:** other folders, malware no witness knows. Root can read a blocked file (the scanners run as root) but not run it.
 
 ## Witnesses
 
@@ -64,9 +67,25 @@ SPINE decides, scanners are only witnesses (`witness.rs`). They are asked at the
 | Witness | Knows | Note |
 | --- | --- | --- |
 | ClamAV | Viruses, by signature | Looks into archives |
-| URLhaus (`urls.rs`) | Addresses that spread malware, inside any file: a script that would download a virus | Does not look into archives (their files are checked once unpacked); the weekly scan of the home folder does not use it |
+| URLhaus (`urls.rs`) | Addresses that spread malware, inside any file: a script that would download a virus | Does not look into archives (their files are checked once unpacked) |
 | YARA (`yara.rs`, `engine.rs`) | Families of malware: a rule describes what they have in common, so it also finds relatives ClamAV has not seen | A sure rule (score 75 and more) blocks, one grade milder than ClamAV; a weaker one or one named `SUSP` only reports |
 | SPINE itself (`look.rs`) | Names that lie (`bill.pdf.exe`), scripts that run what they download, that unpack hidden code or that open a shell for somebody outside | Only reports |
+
+### Big files
+
+ClamAV calls every file above 2 GB clean without looking at it, and says so nowhere but in its own manual. On 25 Dec 2026 that were 38 files with 290 GB on THORNS. It also stops looking for a program hidden in another file at 40 MB. So SPINE (`scan.rs`) hands big files over in pieces of 64 MB:
+
+- The pieces overlap by 8 MB, so nothing can hide on the border.
+- Programs and archives that lie inside are cut out and shown again on their own, because a signature for a program only fits where the program begins.
+- Programs and archives below 2 GB are shown whole as well, so that ClamAV can unpack them.
+
+Tried with files of 3 GB and a harmless mark at the end, across a border, and in a hidden program: ClamAV alone found none of the three, in pieces all three were found.
+
+**Not everything that is read can be judged.** Encrypted files, and packed ones of a kind nobody here can open (game data, installers, disk images), look like noise. From 16 MB on SPINE says so instead of calling them clean. On normal days they open; PANIC keeps them shut and asks. What a program inside them does shows only when it is unpacked, and those files are read again. A signature that needs the whole of a file above 2 GB does not fit either.
+
+### The weekly scan
+
+`spine-scan-all` reads every file of the computer on Sunday, by all witnesses, also games, Steam, Flatpaks, the trash and caches. It only reports. Left out are the Nix store (checked monthly against its own fingerprints), SPINE's quarantine and the lists of malware. Small files are read every week, files above 64 MB that have not changed every 30 days.
 
 ClamAV used to search the URLhaus list as well. All of its 288,000 entries begin with `http`, and that alone was nine tenths of the scan time; SPINE needs about 0.02 s for 20 MB. The published entries also end with a line break, so ClamAV only noticed an address at the very end of a line and missed `curl http://... | sh` and every link in a web page. SPINE finds it anywhere. Only a 64-bit fingerprint of each address is kept in memory (2.8 MB instead of 28). The list is only downloaded by hand: `rebuild.sh` asks in its update step, or `sudo systemctl start thorns-urlhaus`. SPINE loads a new list within half a minute. `SPINE STATUS` shows its size and age.
 
@@ -117,19 +136,41 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 ## PANIC
 
-`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Nothing is deleted, moved or ended.
+`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Then every file of the computer is read, and what is clean opens again, bit by bit. Nothing is deleted, moved or ended.
 
 | What | During PANIC |
 | --- | --- |
 | Who talks to the internet | Written down first, before it is cut |
-| Internet | Cut in both directions, also for the system. `localhost` goes on |
-| Programs | Stand still (`SIGSTOP`), new ones as well. They keep their memory |
+| Internet | Cut in both directions, also for the system. `localhost` goes on. It comes back with the first program that opens, and only for those |
+| Programs | Stand still (`SIGSTOP`), new ones as well. They keep their memory. Each goes on when all of it was read |
 | Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS |
 | USB | New devices are refused. Connected ones are switched off, except the system disk, keyboard, mouse, sound, Bluetooth and hubs. A stick is unmounted first; if it is in use, it stays |
 | Bluetooth | Paired headphones stay connected, nobody new can pair |
 | Windows of stopped programs | Minimised in KDE, and back afterwards |
 
 **Only you end it: `sudo SPINE HOLD`** (or `WATCH`, `FIX`). Programs, internet, USB and windows come back as they were.
+
+### How it opens again
+
+Safety comes first here, comfort does not count. **Nothing is left out** for its size, kind or place. Two rows are read at the same time (`sweep.rs`):
+
+1. **Programs that stand still.** Firefox first (`programs.spine.panic.first`), then whoever has the least to read. A program opens when **every** file that belongs to it was read: what it runs and has open, its folders (`~/.config/x`, `~/Games/x` ...), its Flatpak, and its packages in the Nix store, which are compared with their own fingerprints.
+2. **Everything else.** What runs right now and what starts by itself, then all other files, the newest first. "New" goes by a time that a program cannot choose.
+
+| What came out | What happens |
+| --- | --- |
+| Clean | The program goes on, its windows come back, and it may use the internet |
+| Something was found, or only looks odd | It stays shut. `SPINE SHOW 12`, then `sudo SPINE ALLOW 12` or `sudo SPINE QUARANTINE 12` |
+| A file that is no program mentions the address of a malware site (a block list, the history of a browser) | Reported, but the program opens |
+| Nobody can judge a file (encrypted, packed, a scanner gives up), or a program borrows the name of a part of the desktop | It stays shut. `sudo SPINE PANIC OPEN <program>` lists these files and asks. That counts for them as they are now, also next time |
+| Its own file was deleted while it ran | It stays shut until PANIC ends |
+
+- **Only what was read goes on.** Another program or script that an open program starts stands still until it was read as well, usually for one or two seconds.
+- **All visible folders of the home are guarded** meanwhile, not just Downloads and Desktop: a file that was not read yet does not open. Touching it puts it first in line. Try again after a moment.
+- **How long?** About 42 MB a second were measured on THORNS: Firefox a minute or two, a game of 130 GB about an hour. What was clean and has not changed is not read again (small files for 7 days, big ones for 30), except small files that run or are open right now, that start by themselves, or that are newer than a week.
+- **PANIC does not end when everything was read.** You end it.
+- If the service that reads is ended or hangs, nothing opens; it starts again and knows what it has read.
+- **Clean means: no witness knows it as malware.** A new virus nobody has seen can still open. Do you have a program in mind? Then do not rely on this: end it, or quarantine it, before you leave PANIC. Everything that still stands still goes on when PANIC ends.
 
 **What you see:** the command tells step by step what it did, who was talking to the internet, what is frozen and where it comes from, what goes on, and every USB device. The last lines are the short version. `SPINE PANIC LIVE` keeps that on the screen and shows what happens meanwhile, `SPINE PANIC SHOW` lists every single process. The last 20 reports are in `/var/lib/spine/panic`.
 
@@ -145,11 +186,12 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 - **What goes on, and why:** a name is not enough. A program has to come from a generation of THORNS, be part of the desktop, and not have been started with foreign code (`LD_PRELOAD`). `sudo SPINE PANIC TEST` lists both sides and changes nothing.
 - **Side effects:** downloads and online games lose their connection. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
-- **SKIN waits:** during PANIC it does not report the missing WARP and does not try to repair it. The kill switch stays closed, so nothing leaves outside the tunnel afterwards either.
+- **SKIN waits:** while the internet is cut it does not report the missing WARP and does not try to repair it. The moment the first program may talk again it reconnects WARP. The kill switch stays closed all the time, so nothing leaves outside the tunnel.
 - **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
 - **Hyprland:** windows are not minimised there. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
 - **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code after its start. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
-- It holds, it does not search yet. Off: `programs.spine.panic.enable = false`.
+- Hidden folders of the home are read, but not guarded: the desktop needs them and must not wait.
+- Off: `programs.spine.panic.enable = false`.
 
 ## Decoys
 
@@ -225,11 +267,12 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 
 | File | What |
 | --- | --- |
-| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-notify`) and options |
+| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-scan`, `spine-scan-all`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
 | `decoys.nix`, `decoys/make.py` | The decoy files |
 | `source/src/gate.rs` | The gate |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
+| `source/src/scan.rs`, `memory.rs`, `sweep.rs` | Big files in pieces, what was clean before, reading the whole computer |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
@@ -239,4 +282,4 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (140 tests).
+Tests: `cd source && cargo test` (154 tests).

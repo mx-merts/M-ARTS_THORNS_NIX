@@ -187,6 +187,14 @@ impl Witness for Arc<Yara> {
         }
         opinion
     }
+
+    fn strictly(&self, file: &File, timeout: Duration) -> Opinion {
+        if self.lock().info.is_none() {
+            return Opinion::Clean; // there are no rules: then it is no witness
+        }
+        let said = ask(&self.socket, b"", Some(file), timeout).map_err(|e| e.to_string());
+        said.and_then(|r| read_reply(&r)).unwrap_or_else(Opinion::NoAnswer)
+    }
 }
 
 #[cfg(test)]

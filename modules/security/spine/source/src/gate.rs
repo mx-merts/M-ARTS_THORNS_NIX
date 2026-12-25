@@ -14,6 +14,11 @@
 //! answer is remembered until the file changes. Whoever opens it during that
 //! scan waits for the same one.
 //!
+//! Size is no excuse. A big file (above --max-mb) is read in the background as soon
+//! as nobody writes to it any more, and the answer is kept on the disk. Whoever
+//! opens it before that: a program has to wait, any other file opens at once and is
+//! shut again if something turns up.
+//!
 //! The gate must never freeze the computer. In every doubt the file OPENS:
 //!   - scanner starting, stopped or broken: answer at once, look later
 //!   - scan slower than DEADLINE: open, finish the scan in the background
@@ -21,8 +26,12 @@
 //!   - this process hangs: systemd's watchdog kills it, and the kernel lets
 //!     every waiting program continue as soon as the gate is gone
 //!
+//! In PANIC it is the other way round: in every doubt the file stays SHUT, and all
+//! visible folders of the home are guarded, not just the risky ones. Whoever touches
+//! a file has it looked at next.
+//!
 //! Not stopped: root opening a file (the scanners run as root), except when
-//! root would EXECUTE it; files above the size limit; a file somewhere else.
+//! root would EXECUTE it; a file somewhere else.
 
 use crate::allow;
 use crate::decoy::{self, Alarm, Decoy};
@@ -30,8 +39,10 @@ use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
 use crate::fix;
 use crate::freeze::{self, Outcome, Record, Stopped};
 use crate::look::Look;
+use crate::memory::{Memory, Print};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
+use crate::scan::{self, Slots};
 use crate::urls::Urls;
 use crate::util;
 use crate::witness::{judge, path_of, ClamAv, Key, Opinion, Verdict, Witness};
@@ -54,6 +65,12 @@ use std::time::{Duration, Instant};
 
 /// The longest a program waits for one file.
 const DEADLINE: Duration = Duration::from_secs(8);
+/// The same for a big program.
+const BIG_DEADLINE: Duration = Duration::from_secs(120);
+/// A big file is read when nobody has written to it for this long.
+const QUIET: Duration = Duration::from_secs(60);
+/// So many days a big file stays clean without another look.
+pub const KEEP_BIG: u32 = 30;
 /// After three files in a row that missed it nobody waits for this long.
 const REST: Duration = Duration::from_secs(60);
 /// Clean answers are forgotten after this, even if the signatures look the same.
@@ -71,6 +88,7 @@ pub struct Config {
     pub folders: Vec<PathBuf>,
     /// Every file system mounted below this folder is covered (USB drives).
     pub mounts: Option<PathBuf>,
+    /// Above that a file is "big".
     pub max_bytes: u64,
     pub scanner_user: String,
     /// List of malware addresses (URLhaus); it may be missing.
@@ -132,6 +150,8 @@ struct BadFile {
 #[derive(Clone)]
 enum Known {
     Clean,
+    /// Nobody can look into it: only PANIC cares.
+    Closed(Print),
     Bad(Arc<BadFile>),
 }
 
@@ -141,6 +161,7 @@ struct Job {
     file: File,
     key: Key,
     pid: i32,
+    big: bool,
 }
 
 /// Programs that wait first, background files after them.
@@ -193,6 +214,14 @@ struct Gate {
     fan: OwnedFd,
     paths: Paths,
     max_bytes: u64,
+    /// PANIC is on: what has not been looked at stays shut.
+    strict: bool,
+    /// Big files: what was found clean, how many pieces at a time, and those that
+    /// wait until nobody writes to them any more, by disk and number.
+    big: Memory,
+    slots: Slots,
+    large: Mutex<HashMap<(u64, u64), (File, Instant)>>,
+    accepted: Memory,
     scanner_uid: Option<u32>,
     witnesses: Vec<Box<dyn Witness>>,
     urls: Option<Arc<Urls>>,
@@ -259,7 +288,59 @@ impl Gate {
         if !self.hold.load(Relaxed) || self.is_allowed(bad) {
             return false;
         }
-        exec || !(uid == 0 || Some(uid) == self.scanner_uid)
+        exec || !self.exempt(uid)
+    }
+
+    fn exempt(&self, uid: u32) -> bool {
+        uid == 0 || Some(uid) == self.scanner_uid
+    }
+
+    /// The answer for a waiting program. `None` = nobody knows.
+    fn shut(&self, known: &Option<Known>, uid: u32, exec: bool) -> bool {
+        match known {
+            Some(Known::Bad(b)) => self.refuses(b, uid, exec),
+            Some(Known::Closed(p)) => self.strict && !self.exempt(uid) && !self.accepted.has(p, u32::MAX),
+            Some(Known::Clean) => false,
+            None => self.strict && !self.exempt(uid),
+        }
+    }
+
+    /// Big files: does the memory on the disk know it?
+    fn remembered(&self, file: &File, m: &fs::Metadata) -> bool {
+        self.big.has(&Print::of(file, m), KEEP_BIG)
+    }
+
+    fn look_later(&self, file: File) {
+        if let Ok(m) = file.metadata() {
+            held(&self.large).insert((m.dev(), m.ino()), (file, Instant::now()));
+        }
+    }
+
+    /// Reads big files, one after the other, once they are complete.
+    fn read_large(&self) -> ! {
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            self.accepted.refresh();
+            if !self.scanner_up.load(Relaxed) {
+                continue;
+            }
+            let quiet = |(f, since): &(File, Instant)| {
+                let old = f.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_none_or(|t| t >= QUIET);
+                since.elapsed() >= if self.strict { Duration::ZERO } else { QUIET } && old
+            };
+            let next = {
+                let mut all = held(&self.large);
+                let id = all.iter().find(|(_, x)| quiet(x)).map(|(id, _)| *id);
+                id.and_then(|id| all.remove(&id))
+            };
+            let Some((file, _)) = next else { continue };
+            let Ok(m) = file.metadata() else { continue };
+            // Deleted meanwhile, or read by the big scan.
+            self.big.refresh();
+            if m.nlink() > 0 && !self.remembered(&file, &m) {
+                self.process(Job { wait: None, file, key: Key::of(&m), pid: 0, big: true });
+            }
+        }
     }
 
     fn enqueue(&self, job: Job) {
@@ -286,7 +367,7 @@ impl Gate {
         let asks = m.mask & PERM != 0;
         let exec = m.mask & libc::FAN_OPEN_EXEC_PERM != 0;
         let ours = m.pid == std::process::id() as i32;
-        let meta = file.metadata().ok().filter(|x| x.is_file() && x.size() > 0 && x.size() <= self.max_bytes);
+        let meta = file.metadata().ok().filter(|x| x.is_file() && x.size() > 0);
         let (Some(meta), false) = (meta, ours) else {
             if asks {
                 self.answer(m.fd, true);
@@ -294,8 +375,19 @@ impl Gate {
             return;
         };
         let key = Key::of(&meta);
-        let known = held(&self.known).get(&key).cloned();
+        let big = meta.size() > self.max_bytes;
+        let mut known = held(&self.known).get(&key).cloned();
+        if known.is_none() && big && self.remembered(&file, &meta) {
+            held(&self.known).insert(key, Known::Clean);
+            known = Some(Known::Clean);
+        }
         match known {
+            Some(k @ Known::Closed(_)) => {
+                if asks {
+                    let shut = self.shut(&Some(k), uid_of(m.pid), exec);
+                    self.answer(m.fd, !shut);
+                }
+            }
             Some(Known::Clean) => {
                 if asks {
                     self.answer(m.fd, true);
@@ -314,13 +406,23 @@ impl Gate {
             }
             None => {
                 let uid = if asks { uid_of(m.pid) } else { 0 };
-                let exempt = !exec && asks && (uid == 0 || Some(uid) == self.scanner_uid);
+                let exempt = !exec && asks && self.exempt(uid);
                 if exempt {
                     self.answer(m.fd, true);
                     return;
                 }
-                let until = held(&self.busy).get(&key).map_or_else(Instant::now, |b| b.since) + DEADLINE;
-                let wait = asks && self.hold.load(Relaxed) && self.ready() && Instant::now() < until;
+                if !asks && big {
+                    self.look_later(file);
+                    return;
+                }
+                let since = held(&self.busy).get(&key).map_or_else(Instant::now, |b| b.since);
+                // In PANIC everybody waits, but never long: a "no" is safe.
+                let until = match (self.strict, big) {
+                    (true, _) => Instant::now() + DEADLINE,
+                    (_, true) => since + BIG_DEADLINE,
+                    _ => since + DEADLINE,
+                };
+                let wait = asks && (self.strict || (self.hold.load(Relaxed) && self.ready() && Instant::now() < until));
                 if asks && !wait {
                     self.answer(m.fd, true);
                 }
@@ -336,7 +438,7 @@ impl Gate {
                     held(&self.waiting).insert(id, w);
                     id
                 });
-                self.enqueue(Job { wait: id, file: copy, key, pid: m.pid });
+                self.enqueue(Job { wait: id, file: copy, key, pid: m.pid, big });
             }
         }
     }
@@ -344,7 +446,7 @@ impl Gate {
     /// Answers a waiting program, unless the deadline already did.
     fn settle(&self, id: u64, known: &Option<Known>) -> bool {
         let Some(w) = held(&self.waiting).remove(&id) else { return false };
-        let refuse = matches!(known, Some(Known::Bad(b)) if self.refuses(b, w.uid, w.exec));
+        let refuse = self.shut(known, w.uid, w.exec);
         let program = if refuse { program_of(w.pid) } else { String::new() };
         self.answer(w.fd.as_raw_fd(), !refuse);
         if let (true, Some(Known::Bad(bad))) = (refuse, known) {
@@ -361,8 +463,11 @@ impl Gate {
         let mut files = HashSet::new();
         for id in late {
             let Some(w) = held(&self.waiting).remove(&id) else { continue };
-            self.answer(w.fd.as_raw_fd(), true);
+            self.answer(w.fd.as_raw_fd(), !self.shut(&None, w.uid, w.exec));
             files.insert(w.key);
+        }
+        if self.strict {
+            return; // it is still being looked at; the next try will know
         }
         for _ in files {
             self.slow.fetch_add(1, Relaxed);
@@ -398,34 +503,54 @@ impl Gate {
     fn work(&self, urgent_only: bool) -> ! {
         loop {
             let job = self.next_job(urgent_only);
-            let mut waiters: Vec<u64> = job.wait.into_iter().collect();
-            let mut busy = held(&self.busy);
-            // Asked while holding `busy`: a scan that just ended is not repeated.
-            let mut known = held(&self.known).get(&job.key).cloned();
-            if known.is_none() {
-                if let Some(b) = busy.get_mut(&job.key) {
-                    b.waiters.append(&mut waiters);
-                    continue;
+            // A big file that is no program opens at once.
+            if job.big && !self.strict && !scan::is_program(&job.file) {
+                if let Some(id) = job.wait {
+                    self.settle(id, &None);
                 }
-                busy.insert(job.key, Busy { since: Instant::now(), waiters });
-                drop(busy);
-                known = self.examine(&job);
-                waiters = held(&self.busy).remove(&job.key).map_or_else(Vec::new, |b| b.waiters);
-            } else {
-                drop(busy);
+                self.look_later(job.file);
+                continue;
             }
-            for id in waiters {
-                if self.settle(id, &known) {
-                    self.slow_in_a_row.store(0, Relaxed);
-                }
+            self.process(job);
+        }
+    }
+
+    fn process(&self, job: Job) {
+        let mut waiters: Vec<u64> = job.wait.into_iter().collect();
+        let mut busy = held(&self.busy);
+        // Asked while holding `busy`: a scan that just ended is not repeated.
+        let mut known = held(&self.known).get(&job.key).cloned();
+        if known.is_none() {
+            if let Some(b) = busy.get_mut(&job.key) {
+                b.waiters.append(&mut waiters);
+                return;
+            }
+            busy.insert(job.key, Busy { since: Instant::now(), waiters });
+            drop(busy);
+            known = self.examine(&job);
+            waiters = held(&self.busy).remove(&job.key).map_or_else(Vec::new, |b| b.waiters);
+        } else {
+            drop(busy);
+        }
+        for id in waiters {
+            if self.settle(id, &known) {
+                self.slow_in_a_row.store(0, Relaxed);
             }
         }
     }
 
-    fn examine(&self, job: &Job) -> Option<Known> {
+    /// Is it still the file it was when somebody opened it?
+    fn same(&self, job: &Job) -> bool {
+        job.file.metadata().map(|m| Key::of(&m)).ok() == Some(job.key)
+    }
+
+    fn verdict(&self, job: &Job) -> Verdict {
+        if job.big || self.strict {
+            return scan::examine(&job.file, &self.witnesses, &self.slots, &|_| self.same(job));
+        }
         // Longer than DEADLINE on purpose: a late answer is still worth knowing.
         let limit = Duration::from_secs(120);
-        let opinions = thread::scope(|s| {
+        judge(thread::scope(|s| {
             let asked: Vec<_> = self
                 .witnesses
                 .iter()
@@ -438,19 +563,27 @@ impl Gate {
                 a.unwrap_or_else(|t| t.join().unwrap_or_else(|_| Opinion::NoAnswer("it crashed".into())))
             });
             self.witnesses.iter().map(|w| w.name()).zip(heard).collect()
-        });
+        }))
+    }
+
+    fn examine(&self, job: &Job) -> Option<Known> {
+        let verdict = self.verdict(job);
         self.scanned.fetch_add(1, Relaxed);
         let about = |says, grade, kind, odd| {
             let sha256 = allow::sha256(&job.file).ok();
             Arc::new(BadFile { sha256, path: path_of(&job.file), says, grade, kind, odd })
         };
         let mut odd = None;
-        let known = match judge(opinions) {
+        let known = match verdict {
             Verdict::Unknown(why) => {
                 eprintln!("spine gate: no verdict (pid {}): {why}", job.pid);
                 return None;
             }
             Verdict::Clean => Known::Clean,
+            Verdict::Closed(_) => match job.file.metadata() {
+                Ok(m) if m.size() >= scan::CLOSED_FROM => Known::Closed(Print::of(&job.file, &m)),
+                _ => Known::Clean,
+            },
             Verdict::Bad { says, grade, kind } => Known::Bad(about(says, grade, kind, false)),
             Verdict::Odd { says, grade, kind } => {
                 odd = Some(about(says, grade, kind, true));
@@ -458,9 +591,10 @@ impl Gate {
             }
         };
         // Changed while it was being read: the answer is about something else.
-        if job.file.metadata().map(|m| Key::of(&m)).ok() != Some(job.key) {
+        if !self.same(job) {
             return matches!(known, Known::Bad(_)).then_some(known);
         }
+        let odd_free = odd.is_none();
         if let Some(o) = odd.filter(|o| !self.is_allowed(o)) {
             self.report(Report::Threat(o, false));
         }
@@ -472,6 +606,12 @@ impl Gate {
             }
             if !self.is_allowed(bad) {
                 self.report(Report::Threat(Arc::clone(bad), self.hold.load(Relaxed)));
+            }
+        }
+        if let (true, Known::Clean, Ok(m)) = (job.big && odd_free, &known, job.file.metadata()) {
+            self.big.add(Print::of(&job.file, &m));
+            if let Err(e) = self.big.save() {
+                eprintln!("spine gate: {}: {e}", self.paths.clean_big.display());
             }
         }
         let mut k = held(&self.known);
@@ -492,8 +632,10 @@ impl Gate {
             return;
         };
         let Ok(m) = file.metadata() else { return };
-        if m.is_file() && m.size() > 0 && m.size() <= self.max_bytes {
-            self.enqueue(Job { wait: None, file, key: Key::of(&m), pid: 0 });
+        if m.is_file() && m.size() > self.max_bytes {
+            self.look_later(file);
+        } else if m.is_file() && m.size() > 0 {
+            self.enqueue(Job { wait: None, file, key: Key::of(&m), pid: 0, big: false });
         }
     }
 }
@@ -513,6 +655,9 @@ pub fn program_of(pid: i32) -> String {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
     let comm = freeze::proc_file(pid, "comm").map(|s| s.trim().to_string());
+    // Started by its whole path, the name is cut: "/run/current-sy".
+    let first = || freeze::proc_file(pid, "cmdline").and_then(|c| c.split('\0').next()?.rsplit('/').next().map(str::to_string));
+    let comm = if comm.as_ref().is_some_and(|c| c.starts_with('/')) { first() } else { comm };
     program_name(exe, comm).unwrap_or_else(|| "?".into())
 }
 
@@ -586,6 +731,8 @@ struct Cover {
     ino: OwnedFd,
     dirs: HashMap<i32, PathBuf>,
     folders: Vec<PathBuf>,
+    /// Only while PANIC is on.
+    more: BTreeSet<PathBuf>,
     present: BTreeSet<PathBuf>,
     mount_root: Option<PathBuf>,
     /// mount point -> device ("8:17")
@@ -599,12 +746,15 @@ impl Cover {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        let more = if gate.strict { visible(Path::new("/home")) } else { BTreeSet::new() };
+        let more: BTreeSet<PathBuf> = more.into_iter().filter(|f| !cfg.folders.contains(f)).collect();
         Ok(Cover {
             gate,
             // SAFETY: just created, owned by nobody else.
             ino: unsafe { OwnedFd::from_raw_fd(fd) },
             dirs: HashMap::new(),
-            folders: cfg.folders.clone(),
+            folders: cfg.folders.iter().chain(&more).cloned().collect(),
+            more,
             present: BTreeSet::new(),
             mount_root: cfg.mounts.clone(),
             mounts: BTreeMap::new(),
@@ -737,10 +887,31 @@ impl Cover {
         }
     }
 
-    fn status(&self) -> (Vec<String>, Vec<String>) {
+    fn status(&self) -> Places {
         let s = |p: &PathBuf| p.to_string_lossy().into_owned();
-        (self.present.iter().map(s).collect(), self.mounts.keys().map(s).collect())
+        let (more, folders): (Vec<&PathBuf>, Vec<&PathBuf>) = self.present.iter().partition(|p| self.more.contains(*p));
+        Places {
+            folders: folders.into_iter().map(s).collect(),
+            more: more.into_iter().map(s).collect(),
+            mounts: self.mounts.keys().map(s).collect(),
+        }
     }
+}
+
+/// What is guarded at the moment.
+#[derive(Default, Clone)]
+struct Places {
+    folders: Vec<String>,
+    more: Vec<String>,
+    mounts: Vec<String>,
+}
+
+/// Every folder of every home that is not hidden. Hidden ones belong to programs,
+/// also to the desktop, which must not wait.
+fn visible(homes: &Path) -> BTreeSet<PathBuf> {
+    let list = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect::<Vec<_>>();
+    let shown = |p: &PathBuf| p.file_name().is_some_and(|n| !n.as_bytes().starts_with(b"."));
+    list(homes).iter().flat_map(|h| list(h)).filter(shown).collect()
 }
 
 /// Mount points below `root`, without the file system THORNS itself runs from.
@@ -923,10 +1094,14 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
     }
 }
 
-fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
+fn tick(g: &Gate, status: &Mutex<Places>) -> ! {
     let mut seen = (0, Instant::now());
     let mut last: Option<Instant> = None;
     loop {
+        // Another set of rules and folders: systemd starts it again with them.
+        if g.paths.panic_on.exists() != g.strict {
+            std::process::exit(0);
+        }
         g.hold.store(mode::read(&g.paths.mode).blocks(), Relaxed);
         g.overdue();
         let loops = g.loops.load(Relaxed);
@@ -939,7 +1114,7 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
             if seen.1.elapsed() < Duration::from_secs(10) {
                 tell_systemd("WATCHDOG=1");
             }
-            let (folders, mounts) = held(status).clone();
+            let at = held(status).clone();
             let urls = g.urls.as_ref().map(|u| u.list());
             let yara = g.yara.as_ref().and_then(|y| {
                 let i = y.info()?;
@@ -948,12 +1123,15 @@ fn tick(g: &Gate, status: &Mutex<(Vec<String>, Vec<String>)>) -> ! {
             let st = json!({
                 "heartbeat": util::now(),
                 "ready": g.ready(),
-                "folders": folders,
-                "mounts": mounts,
+                "folders": at.folders,
+                "more": at.more,
+                "mounts": at.mounts,
+                "strict": g.strict,
                 "scanned": g.scanned.load(Relaxed),
                 "blocked": g.blocked.load(Relaxed),
                 "slow": g.slow.load(Relaxed),
                 "max_mb": g.max_bytes >> 20,
+                "large": held(&g.large).len(),
                 "urls": urls.as_ref().map_or(0, |l| l.len()),
                 "urls_skipped": urls.as_ref().map_or(0, |l| l.skipped),
                 "urls_from": urls.as_ref().map_or(0, |l| l.from),
@@ -988,6 +1166,26 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+/// Everybody who is asked about a file; the address list and YARA also on their own,
+/// because their lists can change.
+pub type Team = (Option<Arc<Urls>>, Option<Arc<Yara>>, Vec<Box<dyn Witness>>);
+
+pub fn team(cfg: &Config) -> Team {
+    let urls = cfg.urls.clone().map(|p| Arc::new(Urls::new(p)));
+    let mut witnesses: Vec<Box<dyn Witness>> = Vec::new();
+    if let Some(u) = &urls {
+        witnesses.push(Box::new(Arc::clone(u)));
+    }
+    witnesses.push(Box::new(Look));
+    let yara = cfg.yara.clone().zip(cfg.yara_info.clone()).map(|(socket, info)| Arc::new(Yara::new(socket, info)));
+    if let Some(y) = &yara {
+        y.refresh();
+        witnesses.push(Box::new(Arc::clone(y)));
+    }
+    witnesses.push(Box::new(ClamAv { socket: cfg.socket.clone() }));
+    (urls, yara, witnesses)
+}
+
 fn serve(cfg: Config) -> io::Result<()> {
     util::return_big_buffers();
     let paths = Paths::system();
@@ -1002,22 +1200,16 @@ fn serve(cfg: Config) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let (tx, rx) = mpsc::channel();
-    let urls = cfg.urls.clone().map(|p| Arc::new(Urls::new(p)));
-    let mut witnesses: Vec<Box<dyn Witness>> = Vec::new();
-    if let Some(u) = &urls {
-        witnesses.push(Box::new(Arc::clone(u)));
-    }
-    witnesses.push(Box::new(Look));
-    let yara = cfg.yara.clone().zip(cfg.yara_info.clone()).map(|(socket, info)| Arc::new(Yara::new(socket, info)));
-    if let Some(y) = &yara {
-        y.refresh();
-        witnesses.push(Box::new(Arc::clone(y)));
-    }
-    witnesses.push(Box::new(ClamAv { socket: cfg.socket.clone() }));
+    let (urls, yara, witnesses) = team(&cfg);
     let gate = Arc::new(Gate {
         // SAFETY: just created, owned by nobody else.
         fan: unsafe { OwnedFd::from_raw_fd(fd) },
         max_bytes: cfg.max_bytes,
+        strict: paths.panic_on.exists(),
+        big: Memory::new(&paths.clean_big),
+        slots: Slots::new(3),
+        large: Mutex::default(),
+        accepted: Memory::new(&paths.accepted),
         scanner_uid: util::uid_of_user(&cfg.scanner_user),
         witnesses,
         urls,
@@ -1056,7 +1248,7 @@ fn serve(cfg: Config) -> io::Result<()> {
             Hub::new(paths.clone()).emit("medium", "spine", mode::WATCHING, "This boot goes on with WATCH, like the last one. Stop malware again: sudo SPINE HOLD", Some(("watch", 60)));
         }
     }
-    let status = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let status = Arc::new(Mutex::new(Places::default()));
 
     let (hub, folders) = (Hub::new(paths.clone()), cfg.folders.clone());
     thread::spawn(move || write_reports(&hub, &paths, &folders, rx));
@@ -1073,6 +1265,10 @@ fn serve(cfg: Config) -> io::Result<()> {
     {
         let (g, s) = (Arc::clone(&gate), Arc::clone(&status));
         thread::spawn(move || tick(&g, &s));
+    }
+    {
+        let g = Arc::clone(&gate);
+        thread::spawn(move || g.read_large());
     }
     if !cfg.decoys.is_empty() {
         let (g, all) = (Arc::clone(&gate), cfg.decoys.clone());
@@ -1160,6 +1356,17 @@ mod tests {
         let m = mounts_below(info, Path::new("/run/media"));
         assert_eq!(m.len(), 1);
         assert_eq!(m[Path::new("/run/media/m-arts/MY USB")], "8:17");
+    }
+
+    #[test]
+    fn panic_guards_what_can_be_seen() {
+        let p = Paths::temp("visible");
+        let home = p.quarantine.join("me");
+        for d in ["Games/x", ".config", "Documents"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::write(home.join("file"), "x").unwrap();
+        assert_eq!(visible(&p.quarantine), BTreeSet::from([home.join("Documents"), home.join("Games")]));
     }
 
     #[test]

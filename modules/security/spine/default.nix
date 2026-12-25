@@ -4,6 +4,31 @@ let
   cfg = config.programs.spine;
   spine = pkgs.callPackage ./package.nix { };
   clam = config.services.clamav.daemon;
+  # Who is asked about a file: the same for everything that reads files.
+  team = [ "--clamd" clam.settings.LocalSocket "--mounts" cfg.mounts "--max-mb" cfg.maxFileSizeMB "--urls" cfg.urlList ]
+    ++ lib.optionals cfg.yara.enable [ "--yara" cfg.yara.socket "--yara-info" cfg.yara.info ];
+  # Reads everything, changes nothing. It gets no other rights than that, because
+  # the files it reads can be hostile.
+  reader = {
+    IOSchedulingClass = "best-effort";
+    IOSchedulingPriority = 7;
+    LimitNOFILE = 65536;
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ReadWritePaths = [ "/var/lib/spine" ];
+    ProtectHome = "read-only";
+    ProtectKernelModules = true;
+    ProtectKernelLogs = true;
+    ProtectClock = true;
+    RestrictSUIDSGID = true;
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    # DAC_READ_SEARCH: every file. SYS_PTRACE: which files a program uses. FOWNER:
+    # read without touching atime. CHOWN: the log stays readable by wheel.
+    CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN" ];
+  };
 in
 {
   imports = [ ./yara.nix ./decoys.nix ./panic.nix ./paste.nix ];
@@ -28,8 +53,10 @@ in
       type = lib.types.ints.positive;
       default = 25;
       description = ''
-        Larger files are opened without a check. A higher limit makes the first
-        opening of large files slower.
+        Above this a file counts as big. It is read in the background as soon as it
+        is complete, however big it is. Whoever opens it earlier: a program waits up
+        to two minutes, any other file opens at once and is shut again if something
+        turns up. (PANIC: everything waits.)
       '';
     };
 
@@ -100,14 +127,7 @@ in
         NotifyAccess = "main";
         ExecStart = utils.escapeSystemdExecArgs ([
           "${spine}/bin/spine" "gate"
-          "--clamd" clam.settings.LocalSocket
-          "--mounts" cfg.mounts
-          "--max-mb" cfg.maxFileSizeMB
-          "--urls" cfg.urlList
-        ] ++ lib.optionals cfg.yara.enable [
-          "--yara" cfg.yara.socket
-          "--yara-info" cfg.yara.info
-        ] ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders
+        ] ++ team ++ lib.concatMap (f: [ "--folder" f ]) cfg.folders
           ++ lib.concatMap (p: [ "--decoys" p ]) cfg.decoys.places);
         Restart = "always";
         RestartSec = 2;
@@ -137,6 +157,50 @@ in
         CapabilityBoundingSet = [
           "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_KILL" "CAP_FOWNER" "CAP_CHOWN"
         ];
+      };
+    };
+
+    # PANIC: reads every file and says what may open (sweep.rs). It opens nothing
+    # itself, that is up to spine-panic. When PANIC is over it ends by itself.
+    systemd.services.spine-panic-scan = lib.mkIf (clam.enable && cfg.panic.enable) {
+      description = "SPINE PANIC reads everything";
+      wantedBy = [ "spine-panic.service" ];
+      after = [ "spine-panic.service" "clamav-daemon.socket" "spine-yara.socket" ];
+      unitConfig.ConditionPathExists = "/var/lib/spine/panic-on";
+      restartIfChanged = false;
+      startLimitIntervalSec = 0;
+      path = [ config.nix.package.out ];
+      environment.NIX_REMOTE = "daemon";
+      serviceConfig = reader // {
+        ExecStart = utils.escapeSystemdExecArgs (
+          [ "${spine}/bin/spine" "panic-scan" ] ++ team ++ lib.concatMap (p: [ "--first" p ]) cfg.panic.first
+        );
+        ReadWritePaths = [ "/var/lib/spine" "/run/spine" ];
+        # Not "always": systemd does not look at the condition above again.
+        Restart = "on-failure";
+        RestartSec = 2;
+        TimeoutStopSec = 30;
+        Nice = 5;
+        # The desktop stays smooth; the pieces of big files are in memory.
+        MemoryHigh = "3G";
+      };
+    };
+
+    # Once a week the same for the whole computer, in the background. What it finds
+    # is reported; what it finds clean, PANIC does not have to read again.
+    systemd.services.spine-scan-all = lib.mkIf clam.enable {
+      description = "SPINE reads every file (weekly, reports only)";
+      after = [ "clamav-daemon.service" ];
+      path = [ config.nix.package.out ];
+      environment.NIX_REMOTE = "daemon";
+      # A rebuild must not cut off hours of work.
+      restartIfChanged = false;
+      serviceConfig = reader // {
+        Type = "oneshot";
+        ExecStart = utils.escapeSystemdExecArgs ([ "${spine}/bin/spine" "scan-all" ] ++ team);
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        MemoryHigh = "2G";
       };
     };
 

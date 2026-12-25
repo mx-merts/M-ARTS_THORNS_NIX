@@ -28,8 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const WORKERS: usize = 2;
-const SCAN_SECONDS: u64 = 60;
-/// Far above the gate's own limit; only a guard against nonsense.
+const SCAN_SECONDS: u64 = 240;
+/// Big files come in pieces (scan.rs); two of this size fit into MemoryMax.
 const LARGEST: u64 = 256 << 20;
 /// A rule set with fewer rules than this is a broken download.
 const FEWEST_RULES: usize = 1000;

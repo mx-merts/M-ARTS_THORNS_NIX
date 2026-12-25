@@ -48,6 +48,8 @@ pub enum Opinion {
     Bad { name: String, grade: &'static str, kind: &'static str },
     /// Only suspicious: worth telling, never a reason to refuse the file.
     Odd { name: String, grade: &'static str, kind: &'static str },
+    /// Read, but nobody can see what is in it: encrypted, or packed.
+    Closed(String),
     /// Could not look at it (scanner starting, too slow, unreadable).
     NoAnswer(String),
 }
@@ -61,6 +63,14 @@ pub trait Witness: Send + Sync {
         false
     }
     fn examine(&self, file: &File, timeout: Duration) -> Opinion;
+    /// The same without any help from before, and silence is not "clean" (PANIC).
+    fn strictly(&self, file: &File, timeout: Duration) -> Opinion {
+        self.examine(file, timeout)
+    }
+    /// Does it see more in a big program or archive if it gets all of it?
+    fn whole(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -69,6 +79,8 @@ pub enum Verdict {
     Bad { says: Vec<(String, String)>, grade: &'static str, kind: String },
     /// Nobody called it bad, but somebody finds it odd.
     Odd { says: Vec<(String, String)>, grade: &'static str, kind: String },
+    /// Nobody found anything, but there is something nobody can look into.
+    Closed(String),
     /// Nobody called it bad, but somebody did not answer: never remembered.
     Unknown(String),
 }
@@ -77,10 +89,11 @@ pub enum Verdict {
 /// one step worse. What is only odd is mentioned, but decides nothing.
 pub fn judge(opinions: Vec<(&'static str, Opinion)>) -> Verdict {
     let (mut bad, mut odd) = (Group::default(), Group::default());
-    let mut silent = None;
+    let (mut silent, mut closed) = (None, None);
     for (who, o) in opinions {
         match o {
             Opinion::Clean => {}
+            Opinion::Closed(why) => closed = Some(format!("{who}: {why}")),
             Opinion::NoAnswer(why) => silent = Some(format!("{who}: {why}")),
             Opinion::Bad { name, grade, kind } => bad.add(who, name, grade, kind),
             Opinion::Odd { name, grade, kind } => odd.add(who, name, grade, kind),
@@ -94,7 +107,7 @@ pub fn judge(opinions: Vec<(&'static str, Opinion)>) -> Verdict {
     match silent {
         Some(why) => Verdict::Unknown(why),
         None if !odd.says.is_empty() => Verdict::Odd { says: odd.says, grade: odd.grade, kind: odd.kind.into() },
-        None => Verdict::Clean,
+        None => closed.map_or(Verdict::Clean, Verdict::Closed),
     }
 }
 
@@ -185,10 +198,25 @@ pub fn send_fd(s: &UnixStream, file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// ClamAV reports these like a virus, but they only say that it could not look
+/// inside (AlertEncrypted, AlertExceedsMax in scanning.nix).
+pub fn cannot_see(signature: &str) -> Option<&'static str> {
+    if signature.starts_with("Heuristics.Encrypted.") {
+        Some("encrypted")
+    } else if signature.starts_with("Heuristics.Limits.Exceeded") {
+        Some("more in it than can be unpacked")
+    } else {
+        None
+    }
+}
+
 /// "fd[10]: OK", "/path: Win.Trojan.X-1 FOUND", "...: message ERROR"
 pub fn read_reply(r: &str) -> Opinion {
     if let Some(head) = r.strip_suffix(" FOUND") {
         let name = head.rsplit_once(": ").map_or(head, |(_, n)| n).to_string();
+        if let Some(why) = cannot_see(&name) {
+            return Opinion::Closed(why.into());
+        }
         let (grade, kind) = grade::of_signature(&name);
         return Opinion::Bad { name, grade, kind };
     }
@@ -208,6 +236,10 @@ impl Witness for ClamAv {
     }
 
     fn slow(&self) -> bool {
+        true
+    }
+
+    fn whole(&self) -> bool {
         true
     }
 
@@ -236,6 +268,8 @@ mod tests {
         }
         assert!(matches!(read_reply("fd[10]: Can't read file ERROR"), Opinion::NoAnswer(_)));
         assert!(matches!(read_reply(""), Opinion::NoAnswer(_)));
+        assert_eq!(read_reply("fd[9]: Heuristics.Encrypted.Zip FOUND"), Opinion::Closed("encrypted".into()));
+        assert!(matches!(read_reply("fd[9]: Heuristics.Limits.Exceeded.MaxFiles FOUND"), Opinion::Closed(_)));
         // A file named "x: OK" cannot talk itself clean.
         assert!(matches!(read_reply("/d/x: OK: Win.Trojan.A FOUND"), Opinion::Bad { .. }));
     }
@@ -257,6 +291,11 @@ mod tests {
             Verdict::Bad { grade: "low", says, kind } => assert_eq!((says.len(), says[0].0.as_str(), kind.as_str()), (2, "A", "k")),
             v => panic!("{v:?}"),
         }
+        // What nobody can look into is not clean, but the least of all worries.
+        let closed = || Opinion::Closed("encrypted".into());
+        assert_eq!(judge(vec![("A", closed()), ("B", Opinion::Clean)]), Verdict::Closed("A: encrypted".into()));
+        assert!(matches!(judge(vec![("A", closed()), ("B", odd())]), Verdict::Odd { .. }));
+        assert!(matches!(judge(vec![("A", closed()), ("B", Opinion::NoAnswer("slow".into()))]), Verdict::Unknown(_)));
         // Silence of one witness does not excuse what another one saw.
         assert!(matches!(judge(vec![("A", Opinion::NoAnswer("slow".into())), ("B", bad("high"))]),
             Verdict::Bad { grade: "high", .. }));
