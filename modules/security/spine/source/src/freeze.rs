@@ -106,7 +106,7 @@ impl Proc {
         (self.pid, self.start) == (s.pid, s.start)
     }
 
-    fn args(&self) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         let line = proc_file(self.pid, "cmdline").unwrap_or_default();
         line.split('\0').skip(1).map(str::to_string).collect()
     }

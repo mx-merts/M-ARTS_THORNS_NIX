@@ -1048,6 +1048,14 @@ fn serve(cfg: Config) -> io::Result<()> {
     if !paths.mode.exists() {
         mode::write(&paths.mode, Mode::Hold)?;
     }
+    // The mode outlives a restart. Nobody should forget for weeks that nothing is
+    // stopped, so every boot says it once.
+    if !paths.greeted.exists() {
+        let _ = std::fs::write(&paths.greeted, "");
+        if mode::read(&paths.mode) == Mode::Watch {
+            Hub::new(paths.clone()).emit("medium", "spine", mode::WATCHING, "This boot goes on with WATCH, like the last one. Stop malware again: sudo SPINE HOLD", Some(("watch", 60)));
+        }
+    }
     let status = Arc::new(Mutex::new((Vec::new(), Vec::new())));
 
     let (hub, folders) = (Hub::new(paths.clone()), cfg.folders.clone());

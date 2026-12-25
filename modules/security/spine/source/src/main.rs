@@ -44,6 +44,7 @@ mod panic;
 mod paste;
 mod paths;
 mod quarantine;
+mod screen;
 mod state;
 mod urls;
 mod util;
@@ -68,7 +69,7 @@ usage: SPINE [command]        (upper or lower case)
   ASK <number>    what do 70 other scanners say? (VirusTotal; also ASK <file>)
                   only the SHA-256 is sent, never the file
 
-  modes           (sudo; every boot starts with HOLD)
+  modes           (sudo; a restart goes on with the same one)
   WATCH           report everything, stop nothing
   HOLD            also refuse to open malware
   FIX             also move what is surely malware into quarantine, and freeze a
@@ -76,7 +77,9 @@ usage: SPINE [command]        (upper or lower case)
 
   something is wrong (sudo)
   PANIC           hold everything where it is: no internet, all programs stand
-                  still, no new devices. Nothing gets lost. HOLD ends it.
+                  still, no new devices. Nothing gets lost. Only HOLD ends it,
+                  a restart does not
+  PANIC LIVE      watch it: what is held, what happens
   PANIC TEST      what would be stopped? Changes nothing
   PANIC SHOW      the last one in detail
 

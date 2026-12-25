@@ -1,4 +1,4 @@
-# SPINE-0.6.0 — Security Spine
+# SPINE-0.6.1 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -14,10 +14,11 @@ SPINE SHOW 12          # one entry
 SPINE ASK 12           # what do 70 other scanners say? (also: ASK <file>)
 SPINE STATUS           # is every part running?
 sudo SPINE WATCH       # report everything, stop nothing
-sudo SPINE HOLD        # malware cannot be opened (every boot starts here)
+sudo SPINE HOLD        # malware cannot be opened (the default)
 sudo SPINE FIX         # and what is surely malware goes into quarantine
 SPINE PANIC TEST       # what would PANIC stop? Changes nothing
-sudo SPINE PANIC       # something is wrong: hold everything (HOLD ends it)
+sudo SPINE PANIC       # something is wrong: hold everything (only HOLD ends it)
+SPINE PANIC LIVE       # watch what is held and what happens
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
 SPINE QUARANTINE       # what is locked away
@@ -29,6 +30,8 @@ sudo SPINE END 12          # a frozen program: end it, asks first
 ```
 
 Upper or lower case makes no difference. Reading needs no `sudo`, changing does.
+
+A restart goes on with the mode that was on before. If that is `WATCH`, every boot reminds you that nothing is stopped.
 
 ## Grades
 
@@ -98,7 +101,7 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 ## FIX
 
-`sudo SPINE FIX` does everything `HOLD` does. What is **surely** malware also goes into quarantine by itself, by the same rules as above, and you are told. What was found and blocked before is moved too. Every boot starts with `HOLD` again.
+`sudo SPINE FIX` does everything `HOLD` does. What is **surely** malware also goes into quarantine by itself, by the same rules as above, and you are told. What was found and blocked before is moved too.
 
 | Found | FIX |
 | --- | --- |
@@ -114,11 +117,11 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 ## PANIC
 
-`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Nothing is deleted, moved or ended, and it lasts as long as you want.
+`FIX` is for malware that is about to come in. `PANIC` is for the feeling that something already lives here and nobody knows where. `sudo SPINE PANIC` holds everything where it is, within about a second. Nothing is deleted, moved or ended.
 
 | What | During PANIC |
 | --- | --- |
-| Who talks to the internet | Written down first, before it is cut: `SPINE PANIC SHOW` |
+| Who talks to the internet | Written down first, before it is cut |
 | Internet | Cut in both directions, also for the system. `localhost` goes on |
 | Programs | Stand still (`SIGSTOP`), new ones as well. They keep their memory |
 | Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS |
@@ -126,16 +129,27 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 | Bluetooth | Paired headphones stay connected, nobody new can pair |
 | Windows of stopped programs | Minimised in KDE, and back afterwards |
 
-**`sudo SPINE HOLD` ends it** (`WATCH` and `FIX` too): programs, internet, USB and windows come back as they were.
+**Only you end it: `sudo SPINE HOLD`** (or `WATCH`, `FIX`). Programs, internet, USB and windows come back as they were.
 
-**You cannot be locked in.** The holding is done by the service `spine-panic`, the opening by a small script that needs nothing of SPINE. systemd runs the script whenever the service ends: after a crash, when it is killed, and when it gives no sign of life for a minute. By hand: `sudo spine-panic-open`. A restart ends it as well.
+**What you see:** the command tells step by step what it did, who was talking to the internet, what is frozen and where it comes from, what goes on, and every USB device. The last lines are the short version. `SPINE PANIC LIVE` keeps that on the screen and shows what happens meanwhile, `SPINE PANIC SHOW` lists every single process. The last 20 reports are in `/var/lib/spine/panic`.
 
-- **What goes on, and why:** a name is not enough. A program has to come from a generation of THORNS and be part of the desktop. `SPINE PANIC TEST` lists both sides.
-- **Side effects:** downloads and online games lose their connection, and SKIN reports that WARP is gone. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
-- **A mouse or keyboard you plug in now is refused.** Leave PANIC first, or restart.
+**After a restart it is still on.** It is held before the network comes up, and after the login a terminal with the live view opens by itself. While you log in, scripts of THORNS that start the desktop may run, until the panel has been there for 5 seconds.
+
+**If somebody ends SPINE on purpose**, or makes it crash, nothing opens. What is held is held by the kernel, not by a running program. systemd starts SPINE again after a second, as often as it takes, and a hang ends after 20 seconds. The screen says how often it was ended. If somebody opens the internet, it is cut again within 5 seconds and reported. A program that copies itself all the time to get away is frozen with its whole group.
+
+**No way in any more?**
+
+1. `Ctrl+Alt+F3`, log in, `sudo SPINE HOLD`.
+2. If that fails: `sudo spine-panic-open`. This small script needs nothing of SPINE.
+3. If nobody can log in: restart, press `e` in GRUB, add `spine.hold` to the end of the line that starts with `linux`, and press `F10`. This boot starts with `HOLD`.
+
+- **What goes on, and why:** a name is not enough. A program has to come from a generation of THORNS, be part of the desktop, and not have been started with foreign code (`LD_PRELOAD`). `sudo SPINE PANIC TEST` lists both sides and changes nothing.
+- **Side effects:** downloads and online games lose their connection. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
+- **SKIN waits:** during PANIC it does not report the missing WARP and does not try to repair it. The kill switch stays closed, so nothing leaves outside the tunnel afterwards either.
+- **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
 - **Hyprland:** windows are not minimised there. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
-- **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on.
-- It holds, it does not search yet. The reports are in `/var/lib/spine/panic`, the last 20. Off: `programs.spine.panic.enable = false`.
+- **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code after its start. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
+- It holds, it does not search yet. Off: `programs.spine.panic.enable = false`.
 
 ## Decoys
 
@@ -220,9 +234,9 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/paste.rs`, `paste.nix` | Pastes |
-| `source/src/panic.rs`, `panic.nix` | PANIC; the script that opens everything again |
+| `source/src/panic.rs`, `screen.rs`, `panic.nix` | PANIC, what it shows, the script that opens everything again |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (128 tests).
+Tests: `cd source && cargo test` (140 tests).

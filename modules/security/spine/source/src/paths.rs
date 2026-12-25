@@ -14,7 +14,12 @@ pub struct Paths {
     pub decoys: PathBuf,
     /// Records of the quarantine; the files themselves are below files/.
     pub quarantine: PathBuf,
+    /// On the disk: the next boot goes on with the same mode.
     pub mode: PathBuf,
+    /// Exists while PANIC is wanted, also after a restart. Holds when it began.
+    pub panic_on: PathBuf,
+    /// Exists once this boot has said which mode it goes on with.
+    pub greeted: PathBuf,
     /// Requests of the gate: move this threat into quarantine (FIX).
     pub fix: PathBuf,
     /// Exists after FIX has stopped itself.
@@ -43,9 +48,11 @@ impl Paths {
             allowed: dir.join("allowed"),
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
-            mode: run.join("mode"),
+            mode: dir.join("mode"),
+            panic_on: dir.join("panic-on"),
+            greeted: run.join("greeted"),
             fix: run.join("fix"),
-            fix_stopped: run.join("fix-stopped"),
+            fix_stopped: dir.join("fix-stopped"),
             frozen: run.join("frozen"),
             panic: run.join("panic"),
             reports: dir.join("panic"),
@@ -72,6 +79,8 @@ impl Paths {
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
             mode: dir.join("mode"),
+            panic_on: dir.join("panic-on"),
+            greeted: dir.join("greeted"),
             fix: dir.join("fix"),
             fix_stopped: dir.join("fix-stopped"),
             frozen: dir.join("frozen"),

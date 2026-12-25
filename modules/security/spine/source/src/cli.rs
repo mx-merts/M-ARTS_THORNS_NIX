@@ -11,6 +11,7 @@ use crate::mode::{self, Mode};
 use crate::panic;
 use crate::paths::Paths;
 use crate::quarantine::{self, Entry, Places, Quarantine};
+use crate::screen;
 use crate::util::{local_time, now, printable, span};
 use crate::VERSION;
 use serde_json::Value;
@@ -38,18 +39,23 @@ fn load_json(p: &Path) -> Value {
 }
 
 /// Colours only on a terminal, and never when NO_COLOR is set.
-struct Paint(bool);
+pub struct Paint(bool);
 
 impl Paint {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
     }
 
-    fn with(&self, code: &str, s: &str) -> String {
+    /// Without colours, for files.
+    pub fn plain() -> Self {
+        Paint(false)
+    }
+
+    pub fn with(&self, code: &str, s: &str) -> String {
         if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
     }
 
-    fn bold(&self, s: &str) -> String {
+    pub fn bold(&self, s: &str) -> String {
         self.with("1", s)
     }
 
@@ -199,6 +205,16 @@ fn together<'a>(all: &'a [(ThreatView, &'a str)]) -> Vec<(&'a ThreatView, &'a st
     list
 }
 
+/// The coloured line that says which mode it is.
+fn mode_bar(c: &Paint, mode: Mode, right: &str) -> String {
+    let (code, text) = match mode {
+        Mode::Watch => ("1;30;43", "everything is reported, nothing is stopped"),
+        Mode::Hold => ("1;30;42", "malware cannot be opened"),
+        Mode::Fix => ("1;97;44", "malware cannot be opened, and goes into quarantine"),
+    };
+    screen::bar(c, code, mode.name(), text, right, screen::size().0)
+}
+
 pub fn report() -> i32 {
     let paths = Paths::system();
     let c = Paint::new();
@@ -206,32 +222,31 @@ pub fn report() -> i32 {
     let (mode, gate) = (mode::read(&paths.mode), GateView::read(&paths));
     let t0 = now();
 
-    println!("{}   {}", c.bold(&format!("SPINE {VERSION}")), c.bold(mode.name()));
-    if let Some(p) = panic::state(&paths) {
-        println!("  {}", c.with("1;31", &format!("PANIC since {}: everything is held.   sudo SPINE HOLD ends it", local_time(u64_of(&p, "since")))));
+    match panic::state(&paths) {
+        Some(p) => println!("{}", screen::bar(&c, "1;97;41", "PANIC", "everything is held   sudo SPINE HOLD ends it", &screen::clock(t0.saturating_sub(u64_of(&p, "since"))), screen::size().0)),
+        None => println!("{}", mode_bar(&c, mode, &format!("SPINE {VERSION}"))),
     }
+    println!();
+    let (good, odd, bad) = ("1;32", "1;33", "1;31");
+    let row = |label: &str, code: &str, state: &str, text: &str| println!("{}", screen::row(&c, label, code, state, text));
     match (mode, gate.alive, gate.ready) {
-        (Mode::Watch, _, _) => println!("  Everything is reported, nothing is stopped.   sudo SPINE HOLD"),
-        (_, true, true) => println!("  Malware cannot be opened in the guarded places."),
-        (_, true, false) => {
-            println!("  {}", c.with("1;33", "NOT BLOCKING YET: the virus scanner is not answering (normal in the first minute)."))
-        }
-        (_, false, _) => {
-            println!("  {}", c.with("1;31", "NOT BLOCKING: the gate is not running. Check: systemctl status spine-gate"))
-        }
+        (Mode::Watch, _, _) => row("BLOCKING", odd, "OFF", "everything is reported, nothing is stopped   sudo SPINE HOLD"),
+        (_, true, true) => row("BLOCKING", good, "ON", "malware cannot be opened in the guarded places"),
+        (_, true, false) => row("BLOCKING", odd, "NOT YET", "the virus scanner is not answering (normal in the first minute)"),
+        (_, false, _) => row("BLOCKING", bad, "NO", "the gate is not running. Check: systemctl status spine-gate"),
     }
     if mode == Mode::Fix && paths.fix_stopped.exists() {
-        println!("  {}", c.with("1;33", "FIX STOPPED ITSELF: too many files in an hour. Look at SPINE QUARANTINE, then: sudo SPINE FIX"));
+        row("QUARANTINE", odd, "STOPPED", "FIX stopped itself: too many files in an hour. Look at SPINE QUARANTINE, then: sudo SPINE FIX");
     } else if mode == Mode::Fix {
-        println!("  What is surely malware goes into quarantine by itself.");
+        row("QUARANTINE", good, "ON", "what is surely malware goes there by itself");
     }
     let places: Vec<String> = gate.folders.iter().map(|f| short(f)).collect();
-    println!("  guards   {}", if places.is_empty() { "nothing".into() } else { places.join("  ") });
+    row("GUARDED", if places.is_empty() { odd } else { good }, &places.len().to_string(), &if places.is_empty() { "nothing".into() } else { places.join("  ") });
     let drives: Vec<String> = gate.mounts.iter().map(|f| short(f)).collect();
-    println!("  drives   {}", if drives.is_empty() { "none connected".into() } else { drives.join("  ") });
+    row("USB DRIVES", if drives.is_empty() { "90" } else { good }, &drives.len().to_string(), &if drives.is_empty() { "none connected".into() } else { drives.join("  ") });
     match t0.saturating_sub(u64_of(&st, "heartbeat")) {
-        age if age < 180 => println!("  watching for {}", span(t0.saturating_sub(u64_of(&st, "started")))),
-        _ => println!("  {}", c.with("1;31", "The collector is NOT RUNNING. Check: systemctl status spined")),
+        age if age < 180 => row("WATCHING", good, "ON", &format!("for {}", span(t0.saturating_sub(u64_of(&st, "started"))))),
+        _ => row("WATCHING", bad, "NO", "the collector is not running. Check: systemctl status spined"),
     }
 
     let all: Vec<(ThreatView, &str)> = threats_now(&paths, &events)
@@ -478,7 +493,9 @@ pub fn set_mode(m: Mode) -> i32 {
         return 1;
     }
     let paths = Paths::system();
-    panic::leave(&paths);
+    if !panic::leave(&paths) {
+        return 1;
+    }
     let old = mode::read(&paths.mode);
     if let Err(e) = mode::write(&paths.mode, m) {
         eprintln!("spine: cannot change the mode: {e} (is spine-gate running?)");
@@ -495,14 +512,20 @@ pub fn set_mode(m: Mode) -> i32 {
     // The gate looks at the mode once a second: when this command is done, the
     // new mode is in force.
     thread::sleep(Duration::from_millis(1200));
+    if m != Mode::Watch {
+        hub.solve(|e| str_of(e, "title") == mode::WATCHING);
+    }
+    let c = Paint::new();
+    println!("{}\n", mode_bar(&c, m, ""));
     match m {
-        Mode::Watch => println!("WATCH: everything is reported, nothing is stopped. The next boot starts with HOLD."),
-        Mode::Hold => println!("HOLD: malware cannot be opened in Downloads, Desktop and on USB drives."),
+        Mode::Watch => println!("  Everything is reported, nothing is stopped. Stop malware again: sudo SPINE HOLD"),
+        Mode::Hold => println!("  Malware cannot be opened in Downloads, Desktop and on USB drives."),
         Mode::Fix => println!(
-            "FIX: like HOLD, and what is surely malware in Downloads and Desktop goes into quarantine by itself.\n\
-             Nothing is deleted. On USB drives it is only blocked and reported. The next boot starts with HOLD."
+            "  Like HOLD, and what is surely malware in Downloads and Desktop goes into quarantine by itself.\n  \
+             Nothing is deleted. On USB drives it is only blocked and reported."
         ),
     }
+    println!("  A restart goes on with {}.", m.name());
     let gate = GateView::read(&paths);
     if m == Mode::Fix {
         // What was found before is dealt with too.
@@ -518,11 +541,11 @@ pub fn set_mode(m: Mode) -> i32 {
             }
         }
         if !old.is_empty() {
-            println!("{} found earlier will be moved now: {}", old.len(), old.iter().map(|t| format!("#{}", t.id)).collect::<Vec<_>>().join(" "));
+            println!("  {} found earlier will be moved now: {}", old.len(), old.iter().map(|t| format!("#{}", t.id)).collect::<Vec<_>>().join(" "));
         }
     }
     if m.blocks() && !gate.ready {
-        println!("WARNING: not blocking right now ({}).", if gate.alive { "the virus scanner is not answering" } else { "the gate is not running" });
+        println!("  {}", c.with("1;31", &format!("NOT BLOCKING right now: {}.", if gate.alive { "the virus scanner is not answering" } else { "the gate is not running" })));
         return 1;
     }
     0

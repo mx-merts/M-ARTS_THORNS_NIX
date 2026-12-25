@@ -112,8 +112,8 @@ in
         Restart = "always";
         RestartSec = 2;
         WatchdogSec = 20;
-        # /run/spine: the mode. tmpfs = every boot starts with HOLD; a rebuild
-        # restarts the gate but keeps the mode (Preserve).
+        # /run/spine: what is true for this boot. A rebuild restarts the gate but
+        # keeps it (Preserve). The mode is in /var/lib/spine and outlives a restart.
         RuntimeDirectory = "spine";
         RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";

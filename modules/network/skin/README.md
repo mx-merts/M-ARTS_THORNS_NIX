@@ -1,4 +1,4 @@
-# SKIN-0.2.2 — Network Membrane
+# SKIN-0.2.3 — Network Membrane
 
 > THORNS'un derisi: dış dünyayla aradaki zar. Ağ güvenliğinin bütün katmanlarını tek komutla sıkar ya da gevşetir. SPINE güvenliği izler, NERV donanımı; SKIN ağı.
 
@@ -91,6 +91,7 @@ Kendi kanalı var (SPINE ve NERV'den bağımsız). Gönderdikleri:
 - `KILLSWITCH ROTTED`, `DNS TUNNEL SEVERED` — tek katman değişince
 - `TUNNEL KICKED` — WARP 30 sn'dir yok, bekçi onu bir kez kesip yeniden bağladı (açılışta takılan WARP'ı böyle kurtarır)
 - `TUNNEL SEVERED` — WARP 15 sn'dir yok (ekranda kalır); `TUNNEL ROTTING` — 5 dk'dır yok; `TUNNEL SEALED` — geri geldi. Bildirimde warp-cli'nin ne dediği de yazar; bekçinin WARP hakkında son gördüğü: `SKIN TUN` → WATCHER
+- `HELD BY SPINE PANIC` / `SPINE PANIC IS OVER` — SPINE interneti bilerek kesti. Bu sürede WARP ve DNS alarmı yok, `TUNNEL KICKED` hakkı da harcanmaz; kill switch kapalı tutmaya devam eder. Bitince her şey baştan sayılır (0.2.3)
 - `DNS SEVERED` / `DNS SEALED` — şifreli DNS cevap vermiyor / yine veriyor
 - `KILLSWITCH SEVERED` / `KILLSWITCH SEALED` — kurallar yüklenemedi / yine yüklendi
 - `SEVER EXPIRED ── SEALED` — zamanlayıcı doldu, deri kendiliğinden kapandı

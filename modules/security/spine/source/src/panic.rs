@@ -13,29 +13,40 @@
 //! A name is not enough for that: the program has to come from a generation of
 //! THORNS. The system disk is never touched; if it cannot be found, no USB is.
 //!
-//! The way out must never depend on this program. Everything that has to be
+//! Only the user ends it (SPINE HOLD). The file /var/lib/spine/panic-on says that it
+//! is wanted, so it goes on after a restart of the computer as well: held before the
+//! network comes up.
+//!
+//! And if somebody ends SPINE on purpose, or makes it crash? What it holds is held by
+//! the kernel, not by this program: stopped programs stay stopped, the firewall and
+//! USB stay closed. systemd starts it again after a second, as often as it takes, and
+//! it goes on where it was. It never opens by itself: "crash it a few times" must
+//! not be the key.
+//!
+//! The way out must not depend on this program either. Everything that has to be
 //! undone is written to /run/spine/panic BEFORE it is done, and a small script
-//! (panic.nix) undoes it. systemd runs that script whenever this service ends:
-//! after SPINE HOLD, after a crash, and when it hangs for a minute (watchdog).
-//! A restart of the computer ends it too.
+//! (panic.nix) undoes it.
 
+use crate::cli::Paint;
 use crate::event::Hub;
 use crate::freeze::{self, package, proc_file, Proc, KEEP};
 use crate::gate::{program_of, tell_systemd};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
+use crate::screen::{self, Now};
 use crate::util::{self, printable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Needed by the desktop, next to `KEEP`.
 const HELPERS: [&str; 27] = [
@@ -57,10 +68,11 @@ const ROUND: Duration = Duration::from_secs(1);
 const FIREWALL: &str = "table inet spine_panic
 delete table inet spine_panic
 table inet spine_panic {
+  counter tried { }
   chain out {
     type filter hook output priority filter; policy drop;
     oifname \"lo\" accept
-    reject with icmpx admin-prohibited
+    counter name tried reject with icmpx admin-prohibited
   }
   chain in {
     type filter hook input priority filter; policy drop;
@@ -84,6 +96,8 @@ struct Program {
     old: bool,
     slice: String,
     unit: String,
+    /// Its group, as a folder below /sys/fs/cgroup.
+    group: String,
     /// See `Proc::script`: None = no interpreter, Some(false) = somebody types.
     script: Option<bool>,
     /// The command that started PANIC, and what that was started from.
@@ -135,12 +149,16 @@ fn place(cgroup: &str) -> (String, String) {
 struct Known(HashSet<PathBuf>);
 
 impl Known {
+    /// Nothing known yet: everything from the Nix store counts.
+    fn nothing() -> Known {
+        Known(HashSet::new())
+    }
+
     fn read() -> Known {
         let old = fs::read_dir("/nix/var/nix/profiles").into_iter().flatten().flatten().map(|e| e.path());
         let old = old.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("system-")));
         let all = ["/run/current-system", "/run/booted-system"].iter().map(PathBuf::from).chain(old).filter(|p| p.exists());
-        let out = Command::new("nix-store").arg("-qR").args(all).stderr(Stdio::null()).output();
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let text = tool(Command::new("nix-store").arg("-qR").args(all), 15).unwrap_or_default();
         Known(text.lines().map(PathBuf::from).collect())
     }
 
@@ -160,6 +178,25 @@ fn genuine(pid: i32, exe: &Path) -> bool {
     (own_view.is_some() && own_view == link("1")) || id(exe).is_some_and(|i| Some(i) == id(Path::new(&format!("/proc/{pid}/exe"))))
 }
 
+/// These make a good program run foreign code from its first moment on.
+const LOADERS: [&str; 3] = ["LD_PRELOAD=", "LD_AUDIT=", "BASH_ENV="];
+
+/// `environ`: what it was started with, as in /proc/<pid>/environ.
+fn clean(environ: &str) -> bool {
+    let ours = |p: &str| p.is_empty() || p.starts_with("/nix/store/") || p.starts_with("/run/current-system/");
+    let value = |v: &str| LOADERS.iter().find_map(|l| v.strip_prefix(l).map(str::to_string));
+    environ.split('\0').filter_map(value).all(|v| v.split([':', ' ']).all(ours))
+}
+
+/// A desktop that is just starting needs scripts of THORNS that are stopped later:
+/// without them it would never come up. So only while somebody logs in during
+/// PANIC, until the panel has been there for 5 seconds, and for 90 at the most.
+/// `oldest`, `panel`: when their first program and the panel started.
+fn arriving(began: u64, oldest: Option<u64>, panel: Option<u64>, now: u64, second: u64) -> bool {
+    let young = |t: u64, seconds: u64| now.saturating_sub(t) < seconds * second;
+    began > 0 && oldest.is_some_and(|o| o >= began && young(o, 90)) && panel.is_none_or(|p| young(p, 5))
+}
+
 /// Does it belong to somebody who logs in? Containers use numbers of their own,
 /// but they run in the user's part of the tree.
 fn of_a_user(uids: &[u32], cgroup: &str) -> bool {
@@ -167,6 +204,8 @@ fn of_a_user(uids: &[u32], cgroup: &str) -> bool {
     let slice = cgroup.split("/user-").nth(1).and_then(|r| r.split('.').next()?.parse::<u32>().ok());
     !uids.is_empty() && !uids.contains(&0) && (uids.iter().all(|u| person.contains(u)) || slice.is_some_and(|u| person.contains(&u)))
 }
+
+const USB: &str = "/sys/bus/usb/devices";
 
 /// Every process of the users of this computer, with the reason why it stays.
 struct Look {
@@ -181,19 +220,89 @@ fn ancestors(of: i32, all: &HashMap<i32, i32>) -> Vec<i32> {
     list
 }
 
-/// Seconds since the boot, in the unit of /proc/<pid>/stat.
-fn ticks() -> u64 {
+/// The unit of /proc/<pid>/stat: how many of them make a second.
+fn hz() -> u64 {
     // SAFETY: sysconf has no preconditions.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64
+}
+
+/// Time since the boot in that unit.
+fn ticks() -> u64 {
     let up = fs::read_to_string("/proc/uptime").unwrap_or_default();
-    (up.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) * hz) as u64
+    (up.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) * hz() as f64) as u64
+}
+
+/// The command that asked for PANIC. A number alone could be another program later
+/// (PANIC can last for days), so the time it was started belongs to it.
+#[derive(Default, Debug, PartialEq)]
+struct Caller {
+    /// It and everything it was started from, up to the desktop: all of it stays.
+    chain: BTreeMap<i32, u64>,
+    /// Only up to the shell somebody types into. What starts from here is typed;
+    /// what starts from the desktop above it (systemd, the menu) is not.
+    hand: BTreeSet<i32>,
+}
+
+/// `chain`: (pid, name, `Proc::script`) from the command upwards.
+fn hand(chain: &[(i32, String, Option<bool>)]) -> BTreeSet<i32> {
+    let desktop = |(_, name, _): &&(i32, String, Option<bool>)| !KEEP.contains(&name.as_str()) && !HELPERS.contains(&name.as_str());
+    // The command itself is called "spine" as well.
+    let own = chain.iter().take(1).chain(chain.iter().skip(1).take_while(desktop));
+    let shell = chain.iter().position(|(_, _, script)| *script == Some(false)).unwrap_or(chain.len());
+    own.take(shell + 1).map(|(pid, ..)| *pid).collect()
+}
+
+/// 0 = it is gone.
+fn group(pid: i32) -> i32 {
+    // SAFETY: plain system call without pointers.
+    unsafe { libc::getpgid(pid) }.max(0)
+}
+
+impl Caller {
+    fn of(pid: i32) -> Caller {
+        if pid <= 1 {
+            return Caller::default();
+        }
+        let procs = freeze::everybody();
+        let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.parent)).collect();
+        let find = |pid: i32| procs.iter().find(|p| p.pid == pid);
+        let one = |pid: i32| (pid, program_of(pid), find(pid).and_then(Proc::script));
+        let chain: Vec<_> = ancestors(pid, &parents).into_iter().map(one).collect();
+        Caller { hand: hand(&chain), chain: chain.iter().filter_map(|(pid, ..)| Some((*pid, find(*pid)?.start))).collect() }
+    }
+
+    fn has(&self, p: &Proc) -> bool {
+        self.chain.get(&p.pid) == Some(&p.start)
+    }
+
+    /// Kept in a file: SPINE may be ended and has to know its terminal again.
+    fn to_text(&self) -> String {
+        self.chain.iter().map(|(pid, start)| format!("{pid} {start} {}\n", if self.hand.contains(pid) { "hand" } else { "desktop" })).collect()
+    }
+
+    fn from_text(text: &str) -> Caller {
+        let mut c = Caller::default();
+        for l in text.lines() {
+            let f: Vec<&str> = l.split(' ').collect();
+            if let [Ok(pid), Ok(start)] = [f[0].parse::<u64>(), f.get(1).unwrap_or(&"").parse::<u64>()] {
+                c.chain.insert(pid as i32, start);
+                if f.get(2) == Some(&"hand") {
+                    c.hand.insert(pid as i32);
+                }
+            }
+        }
+        c
+    }
 }
 
 impl Look {
-    /// `caller`: the command that asked for it; `began`: in ticks, 0 = not yet.
-    fn now(known: &Known, caller: &BTreeSet<i32>, began: u64) -> Look {
+    /// `began`: when PANIC began, in ticks; 0 = not yet.
+    fn now(known: &Known, caller: &Caller, began: u64) -> Look {
         let procs: Vec<Proc> = freeze::everybody().into_iter().filter(|p| p.pid > 1 && !p.dead()).collect();
         let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.parent)).collect();
+        // `SPINE PANIC | tee x`: tee starts a moment BEFORE it, but in the same group.
+        let hands: Vec<i32> = procs.iter().filter(|p| caller.hand.contains(&p.pid) && caller.has(p)).map(|p| p.pid).collect();
+        let groups: HashSet<i32> = hands.iter().map(|p| group(*p)).filter(|g| *g > 1).collect();
         let me = std::process::id() as i32;
         let mut all: Vec<(Proc, Program, Option<&'static str>)> = Vec::new();
         for p in procs.into_iter().filter(|p| p.pid != me) {
@@ -203,16 +312,17 @@ impl Look {
             }
             let Some(exe) = p.exe() else { continue };
             let (slice, unit) = place(&cgroup);
-            let real = package(&exe).is_some() && genuine(p.pid, &exe);
+            let real = package(&exe).is_some() && genuine(p.pid, &exe) && clean(&proc_file(p.pid, "environ").unwrap_or_default());
             let what = Program {
                 name: program_of(p.pid),
                 known: real && known.has(&exe),
                 old: real,
                 script: p.script(),
-                caller: caller.contains(&p.pid),
+                caller: caller.has(&p),
                 typed: false,
                 slice,
                 unit,
+                group: cgroup.lines().find_map(|l| l.strip_prefix("0::")).unwrap_or("").to_string(),
             };
             all.push((p, what, None));
         }
@@ -224,32 +334,113 @@ impl Look {
         }
         // What is typed now has to work: `SPINE`, `ls`, an editor.
         if began > 0 {
-            let shells: HashSet<i32> =
-                all.iter().filter(|(_, _, why)| matches!(why, Some("shell" | "this terminal"))).map(|(p, ..)| p.pid).collect();
-            for (p, what, why) in all.iter_mut().filter(|(p, _, why)| why.is_none() && p.start >= began) {
-                what.typed = ancestors(p.pid, &parents)[1..].iter().any(|a| shells.contains(a));
+            let shells = all.iter().filter(|(_, _, why)| *why == Some("shell")).map(|(p, ..)| p.pid);
+            let shells: HashSet<i32> = shells.chain(hands).collect();
+            for (p, what, why) in all.iter_mut().filter(|(_, _, why)| why.is_none()) {
+                let new = p.start >= began && ancestors(p.pid, &parents)[1..].iter().any(|a| shells.contains(a));
+                what.typed = new || groups.contains(&group(p.pid));
                 *why = stays(what);
+            }
+            let panel = |(_, w, _): &&(Proc, Program, Option<&'static str>)| w.known && matches!(w.name.as_str(), "plasmashell" | "quickshell");
+            let (oldest, panel) = (all.iter().map(|(p, ..)| p.start).min(), all.iter().find(panel).map(|(p, ..)| p.start));
+            if arriving(began, oldest, panel, ticks(), hz()) {
+                for (_, what, why) in all.iter_mut().filter(|(_, w, why)| why.is_none() && w.known && !w.unit.starts_with("app-")) {
+                    *why = Some("desktop is starting");
+                    what.typed = false;
+                }
             }
         }
         Look { all }
     }
 
-    /// "firefox (3), kitty": most first.
-    fn names(&self, stopped: bool) -> Vec<String> {
-        let mut n: BTreeMap<&str, usize> = BTreeMap::new();
-        for (_, p, why) in &self.all {
-            if why.is_none() == stopped {
-                *n.entry(&p.name).or_default() += 1;
-            }
-        }
-        let mut n: Vec<(&str, usize)> = n.into_iter().collect();
-        n.sort_by_key(|(name, n)| (std::cmp::Reverse(*n), *name));
-        n.iter().map(|(name, n)| if *n > 1 { format!("{name} ({n})") } else { name.to_string() }).collect()
+    /// The same look, now that the packages of THORNS are known: who is not from
+    /// there was let through too easily.
+    fn again(look: Look, known: &Known) -> Look {
+        let all = look.all.into_iter().map(|(p, mut w, why)| {
+            w.known &= p.exe().is_some_and(|e| known.has(&e));
+            let why = if why.is_none() { None } else { stays(&w) };
+            (p, w, why)
+        });
+        Look { all: all.collect() }
     }
 
     fn count(&self, stopped: bool) -> usize {
         self.all.iter().filter(|(_, _, why)| why.is_none() == stopped).count()
     }
+
+    /// [name, processes, where it comes from] of what is stopped, biggest first.
+    fn frozen(&self) -> Vec<Value> {
+        let mut n: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for (p, w, _) in self.all.iter().filter(|(_, _, why)| why.is_none()) {
+            *n.entry((title(w), origin(p, w))).or_default() += 1;
+        }
+        let mut n: Vec<_> = n.into_iter().collect();
+        n.sort_by_key(|((name, _), n)| (std::cmp::Reverse(*n), name.to_lowercase()));
+        n.into_iter().map(|((name, from), n)| json!([name, n, from])).collect()
+    }
+
+    /// [why, [names]] of what goes on.
+    fn goes(&self) -> Vec<Value> {
+        let mut by: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+        for (_, w, why) in &self.all {
+            if let Some(why) = why {
+                *by.entry(why).or_default().entry(&w.name).or_default() += 1;
+            }
+        }
+        let name = |(name, n): (&&str, &usize)| if *n > 1 { format!("{name} ({n})") } else { name.to_string() };
+        by.iter().map(|(why, names)| json!([why, names.iter().map(name).collect::<Vec<_>>()])).collect()
+    }
+}
+
+/// The program a process belongs to, as systemd knows it:
+/// "app-flatpak-net.lutris.Lutris-12.scope" -> "net.lutris.Lutris".
+fn title(w: &Program) -> String {
+    let unit = w.unit.replace("\\x2d", "-");
+    let Some((stem, kind)) = unit.rsplit_once('.') else { return w.name.clone() };
+    let stem = if let Some(app) = stem.strip_prefix("app-") {
+        let app = app.strip_prefix("flatpak-").unwrap_or(app).split('@').next().unwrap_or(app);
+        match (kind, app.rsplit_once('-')) {
+            ("scope", Some((name, number))) if number.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => app,
+        }
+    } else if kind == "service" {
+        let stem = stem.split('@').next().unwrap_or(stem);
+        // "dbus-:1.2-org.kde.kwalletd6": asked for over D-Bus.
+        stem.strip_prefix("dbus-:").and_then(|s| s.split_once('-')).map_or(stem, |(_, s)| s)
+    } else {
+        "" // a terminal, a login: many programs in one
+    };
+    if stem.is_empty() || matches!(stem, "user" | "init") { w.name.clone() } else { stem.to_string() }
+}
+
+/// Where a program comes from.
+fn origin(p: &Proc, w: &Program) -> String {
+    if w.unit.starts_with("app-flatpak-") {
+        return "Flatpak".into();
+    }
+    if w.known {
+        return "THORNS".into();
+    }
+    let exe = p.exe().unwrap_or_default();
+    if package(&exe).is_some() {
+        return "Nix, but not THORNS".into();
+    }
+    let dir = exe.parent().unwrap_or(&exe).to_string_lossy().into_owned();
+    match dir.strip_prefix("/home/").and_then(|r| r.split_once('/')) {
+        Some((_, rest)) => format!("~/{rest}"),
+        None => dir,
+    }
+}
+
+/// One program in one line: "bash  /home/me/x.sh  (started by systemd)".
+fn describe(p: &Proc, w: &Program) -> String {
+    let own = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    // Of an interpreter the script matters. Only the first word: more could be
+    // private.
+    let first = p.args().into_iter().find(|a| !a.is_empty() && !a.starts_with('-'));
+    let what = if w.script.is_some() { first.map(|a| a.chars().take(100).collect()) } else { None }.unwrap_or(own);
+    let parent = if p.parent > 1 { program_of(p.parent) } else { "systemd".into() };
+    printable(&format!("{}  {what}  (started by {parent})", w.name)).replace('\n', " ")
 }
 
 // ---- who talks to whom
@@ -318,18 +509,20 @@ fn talks() -> Vec<Talk> {
     list.into_iter().collect()
 }
 
-/// One line for every program: "firefox   tcp 1.2.3.4:443, ... and 5 more"
-fn talk_lines(all: &[Talk], waits: bool, most: usize) -> Vec<String> {
+/// [program, [with whom]], for the screen and the report.
+fn talk_list(all: &[Talk], waits: bool, most: usize) -> Vec<Value> {
     let mut by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for t in all.iter().filter(|t| t.waits == waits) {
         by.entry(&t.program).or_default().insert(&t.with);
     }
-    let line = |(who, with): (&&str, &BTreeSet<&str>)| {
-        let shown: Vec<&str> = with.iter().take(most).copied().collect();
-        let more = with.len() - shown.len();
-        format!("{:<16} {}{}", printable(who), shown.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+    let one = |(who, with): (&&str, &BTreeSet<&str>)| {
+        let mut shown: Vec<String> = with.iter().take(most).map(|w| w.to_string()).collect();
+        if with.len() > most {
+            shown.push(format!("and {} more", with.len() - most));
+        }
+        json!([who, shown])
     };
-    by.iter().map(line).collect()
+    by.iter().map(one).collect()
 }
 
 // ---- USB
@@ -353,6 +546,36 @@ impl Device {
     fn is_needed(&self) -> bool {
         !self.classes.is_empty() && self.classes.iter().all(|c| matches!(c.as_str(), "01" | "03" | "09" | "bluetooth"))
     }
+}
+
+/// "08" -> "disk"
+fn kind(d: &Device) -> String {
+    let word = |c: &String| match c.as_str() {
+        "01" => "sound",
+        "02" | "0a" => "modem, network",
+        "03" => "mouse, keyboard",
+        "06" => "camera, phone",
+        "07" => "printer",
+        "08" => "disk",
+        "09" => "hub",
+        "0b" => "card reader",
+        "0e" => "webcam",
+        "bluetooth" => "Bluetooth",
+        "e0" => "radio, network",
+        "ff" => "says nothing about itself",
+        _ => "other",
+    };
+    d.classes.iter().map(word).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" + ")
+}
+
+/// Devices the kernel has refused: they are there, but switched off.
+fn refused(bus: &Path) -> Vec<(String, String)> {
+    let ids = fs::read_dir(bus).into_iter().flatten().flatten().filter(|e| read(e.path().join("authorized")) == "0");
+    let one = |e: fs::DirEntry| {
+        let name = [read(e.path().join("manufacturer")), read(e.path().join("product"))].join(" ");
+        (e.file_name().to_string_lossy().into_owned(), if name.trim().is_empty() { "without a name".into() } else { printable(name.trim()) })
+    };
+    ids.map(one).collect()
 }
 
 /// All devices that are connected and allowed, without the computer's own ports.
@@ -443,7 +666,7 @@ fn usb_plan(all: Vec<Device>, held: &[(PathBuf, String)]) -> Option<Usb> {
 fn usb_now() -> Option<Usb> {
     let held: Vec<(PathBuf, String)> =
         mounts().into_iter().flat_map(|(source, at)| disks(&source).into_iter().map(move |d| (d, at.clone()))).collect();
-    usb_plan(devices(Path::new("/sys/bus/usb/devices")), &held)
+    usb_plan(devices(Path::new(USB)), &held)
 }
 
 // ---- the service
@@ -452,15 +675,25 @@ fn usb_now() -> Option<Usb> {
 fn tool(cmd: &mut Command, secs: u64) -> io::Result<String> {
     // busctl would report to systemd as if it were this service.
     let mut c = cmd.env_remove("NOTIFY_SOCKET").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    for _ in 0..secs * 50 {
-        if c.try_wait()?.is_some() {
-            let out = c.wait_with_output()?;
-            return match out.status.success() {
-                true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()),
-                false => Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())),
-            };
+    // Read on the side: a pipe that is full would stop the tool.
+    let collect = |from: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = from.map(|mut f| f.read_to_end(&mut b));
+            let _ = tx.send(String::from_utf8_lossy(&b).trim().to_string());
+        });
+        rx
+    };
+    let out = collect(c.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>));
+    let err = collect(c.stderr.take().map(|o| Box::new(o) as Box<dyn Read + Send>));
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        if let Some(status) = c.try_wait()? {
+            let text = |rx: mpsc::Receiver<String>| rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+            return if status.success() { Ok(text(out)) } else { Err(io::Error::other(text(err))) };
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
     let _ = (c.kill(), c.wait());
     Err(io::Error::other("takes too long"))
@@ -481,6 +714,12 @@ fn cut_the_net() -> Result<(), String> {
     // "reject" only makes commands give up at once; without it, it is cut as well.
     let plain: String = FIREWALL.lines().filter(|l| !l.contains("reject")).map(|l| format!("{l}\n")).collect();
     load(FIREWALL).or_else(|_| load(&plain)).map_err(|e| e.to_string())
+}
+
+/// How many packets wanted to go out? None = the table is gone.
+fn attempts() -> Option<u64> {
+    let text = tool(Command::new("nft").args(["list", "counter", "inet", "spine_panic", "tried"]), 5).ok()?;
+    text.split_whitespace().skip_while(|w| *w != "packets").nth(1)?.parse().ok()
 }
 
 /// No new pairing, on every Bluetooth adapter that allows it now.
@@ -539,15 +778,85 @@ fn hide_windows(paths: &Paths, user: (u32, u32), keep: &[i32]) -> Result<(), Str
     Ok(())
 }
 
-/// Stops everything that may not go on, until a look finds nobody new. Gives how
-/// many were stopped now.
-fn stop_programs(paths: &Paths, known: &Known, caller: &BTreeSet<i32>, began: u64, done: &mut HashSet<(i32, u64)>) -> usize {
-    let mut n = 0;
+/// A program that copies itself and ends, a thousand times a second, is always
+/// gone before anybody can look at it. But its copies stay in its group: the kernel
+/// says "somebody is in there", and nobody was seen. And it can freeze a whole
+/// group at once. Only a group of a user's program in which nothing lives that has
+/// to go on.
+fn may_freeze_group(group: &str, staying: &[&str]) -> bool {
+    let unit = group.rsplit('/').next().unwrap_or("");
+    let below = |s: &&&str| **s == group || s.starts_with(&format!("{group}/"));
+    group.starts_with("/user.slice/user-")
+        && !group.contains("/..")
+        && (unit.ends_with(".scope") || unit.ends_with(".service"))
+        && !unit.starts_with("user@")
+        && !staying.iter().any(|s| below(&s))
+}
+
+/// Groups below `root`/`at` in which somebody is, without any of `seen`.
+fn hiding(root: &Path, at: &str, seen: &HashSet<&str>, out: &mut Vec<String>) {
+    let dir = root.join(at.trim_start_matches('/'));
+    let inside = read(dir.join("cgroup.procs"));
+    // Listed, and not one of them can be found any more. Somebody from root (0) in
+    // there is no trick, that is simply not looked at.
+    if !seen.contains(at) && read(dir.join("cgroup.events")).lines().any(|l| l == "populated 1") {
+        let children = fs::read_dir(&dir).into_iter().flatten().flatten().any(|e| e.path().is_dir());
+        if !children && !inside.lines().any(|p| p.parse().is_ok_and(|p| Proc::read(p).is_some_and(|p| p.uids.contains(&0) && !p.dead()))) {
+            out.push(at.to_string());
+        }
+    }
+    for e in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+        hiding(root, &format!("{at}/{}", e.file_name().to_string_lossy()), seen, out);
+    }
+}
+
+const GROUPS: &str = "/sys/fs/cgroup";
+
+/// The file belongs to the user, and this service has no right to write to files of
+/// others (no CAP_DAC_OVERRIDE). So it is opened as its owner, by this thread only.
+fn freeze_group(group: &str) -> io::Result<()> {
+    let file = format!("{GROUPS}{group}/cgroup.freeze");
+    let owner = fs::metadata(&file)?.uid();
+    // SAFETY: plain system calls without pointers; undone right after the opening.
+    unsafe { libc::setfsuid(owner) };
+    let opened = OpenOptions::new().write(true).open(&file);
+    unsafe { libc::setfsuid(0) };
+    opened?.write_all(b"1")
+}
+
+fn frozen_groups(paths: &Paths) -> HashSet<String> {
+    read(paths.panic.join("groups")).lines().map(str::to_string).collect()
+}
+
+/// Stops everything that may not go on, until a look finds nobody new. Gives what
+/// was stopped now, in words.
+fn stop_programs(paths: &Paths, known: &Known, caller: &Caller, began: u64, done: &mut HashSet<(i32, u64)>) -> Vec<String> {
+    let mut stopped = Vec::new();
+    let mut groups = frozen_groups(paths);
+    let mut hidden: HashMap<String, usize> = HashMap::new();
     for _ in 0..20 {
-        let before = n;
-        for (p, what, why) in Look::now(known, caller, began).all {
+        let before = stopped.len();
+        let look = Look::now(known, caller, began);
+        let staying: Vec<&str> = look.all.iter().filter(|(_, _, why)| why.is_some()).map(|(_, w, _)| w.group.as_str()).collect();
+        let mut tricks = Vec::new();
+        hiding(Path::new(GROUPS), "/user.slice", &look.all.iter().map(|(_, w, _)| w.group.as_str()).collect(), &mut tricks);
+        tricks.retain(|g| !groups.contains(g) && may_freeze_group(g, &staying));
+        for g in &tricks {
+            // Once can be a program that just starts or ends.
+            let times = hidden.entry(g.clone()).or_default();
+            *times += 1;
+            if *times >= 3 && note(paths, "groups", g).is_ok() {
+                groups.insert(g.clone());
+                let w = Program { unit: g.rsplit('/').next().unwrap_or("").into(), ..Program::default() };
+                match freeze_group(g) {
+                    Ok(()) => stopped.push(format!("all of {}, it copied itself again and again to get away  ({})", printable(&title(&w)), printable(&w.unit))),
+                    Err(e) => eprintln!("spine panic: cannot freeze {g}: {e}"),
+                }
+            }
+        }
+        for (p, what, why) in look.all {
             // Stopped by somebody else (Ctrl+Z, a decoy): that is not ours to undo.
-            if why.is_some() || matches!(p.state, 'T' | 't') {
+            if why.is_some() || matches!(p.state, 'T' | 't') || groups.contains(&what.group) {
                 continue;
             }
             let Ok(fd) = freeze::hold(p.pid) else { continue };
@@ -559,52 +868,45 @@ fn stop_programs(paths: &Paths, known: &Known, caller: &BTreeSet<i32>, began: u6
                 done.remove(&(p.pid, p.start));
                 continue;
             }
-            n += usize::from(freeze::signal(&fd, libc::SIGSTOP).is_ok());
+            if freeze::signal(&fd, libc::SIGSTOP).is_ok() {
+                stopped.push(describe(&p, &what));
+            }
         }
-        if n == before {
+        if stopped.len() == before && tricks.is_empty() {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    n
+    stopped
 }
 
-/// The file the user can read later, and what the command shows.
-fn report(began: u64, talk: &[Talk], look: &Look, usb: Option<&Usb>, notes: &[String]) -> String {
-    let mut t = format!("PANIC {}\n", util::local_time(began));
-    let mut part = |title: &str, lines: Vec<String>| {
-        t += &format!("\n{title}\n");
-        for l in if lines.is_empty() { vec!["nobody".into()] } else { lines } {
-            t += &format!("  {l}\n");
-        }
-    };
-    part("TALKED TO THE INTERNET WHEN IT BEGAN", talk_lines(talk, false, 200));
-    part("WAITED FOR CALLS", talk_lines(talk, true, 50));
-    let each = |stopped: bool| {
-        let mut l: Vec<String> = look
-            .all
-            .iter()
-            .filter(|(_, _, why)| why.is_none() == stopped)
-            .map(|(p, w, why)| {
-                let from = if w.known { "THORNS" } else { "from elsewhere" };
-                let exe = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                format!("{:<20} {:<7} {:<14} {:<15} {}  {}", printable(&w.name), p.pid, from, why.unwrap_or("stopped"), printable(&w.unit), printable(&exe))
-            })
-            .collect();
-        l.sort();
-        l
-    };
-    part("STOPPED PROGRAMS", each(true));
-    part("GOES ON", each(false));
-    if let Some(u) = usb {
-        let line = |d: &Device| format!("{:<8} {}  [{}]", d.id, d.name, d.classes.join(" "));
-        part("USB DISCONNECTED", u.cut.iter().chain(u.drives.iter().map(|(d, _)| d)).map(line).collect());
-        part("USB KEPT", u.keep.iter().map(line).collect());
-    }
-    if !notes.is_empty() {
-        part("DID NOT WORK", notes.to_vec());
-    }
-    t
+/// Every single process, for the report: name, number, from, why, unit, program.
+fn processes(look: &Look, stopped: bool) -> String {
+    let mut l: Vec<String> = look
+        .all
+        .iter()
+        .filter(|(_, _, why)| why.is_none() == stopped)
+        .map(|(p, w, why)| {
+            let exe = p.exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let from = origin(p, w);
+            format!("    {:<20} {:<7} {from:<20} {:<15} {}  {}\n", printable(&w.name), p.pid, why.unwrap_or("frozen"), printable(&w.unit), printable(&exe))
+        })
+        .collect();
+    l.sort();
+    l.concat()
+}
+
+/// The file the user can read later: what the screen shows, and every process.
+fn report(on: &Value, look: &Look) -> String {
+    let now = Now { on: on.clone(), ..Now::default() };
+    let since = on["since"].as_u64().unwrap_or(0);
+    format!(
+        "PANIC {}\n\n{}\n\n  EVERY FROZEN PROCESS\n{}\n  EVERY PROCESS THAT GOES ON\n{}\n  SINCE THEN\n",
+        util::local_time(since),
+        screen::details(&Paint::plain(), &now, 160, false).join("\n"),
+        processes(look, true),
+        processes(look, false)
+    )
 }
 
 fn write_report(paths: &Paths, began: u64, text: &str) -> io::Result<PathBuf> {
@@ -640,91 +942,251 @@ pub fn run() -> i32 {
 
 enum Never {}
 
+/// At most so many lines about what happened later: nobody may fill the memory
+/// by starting programs again and again.
+const LINES_MAX: usize = 500;
+
+/// What happens after the first moment: for the screen and for the report.
+struct Diary {
+    file: PathBuf,
+    report: PathBuf,
+    lines: usize,
+}
+
+impl Diary {
+    fn write(&mut self, what: &str) {
+        self.lines += 1;
+        let what = match self.lines.cmp(&LINES_MAX) {
+            std::cmp::Ordering::Less => what,
+            std::cmp::Ordering::Equal => "too much happens, from here on it is not written down any more",
+            std::cmp::Ordering::Greater => return,
+        };
+        let now = util::now();
+        let add = |file: &Path, line: String| OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes()));
+        let _ = add(&self.file, format!("{now}\t{what}\n"));
+        let _ = add(&self.report, format!("    {}  {what}\n", util::local_time(now)));
+    }
+}
+
 fn hold_everything(paths: &Paths) -> io::Result<Never> {
-    let (since, began) = (util::now(), ticks().max(1));
-    let caller: i32 = read(paths.panic.with_extension("caller")).parse().unwrap_or(0);
-    let _ = fs::remove_file(paths.panic.with_extension("caller"));
+    let start = Instant::now();
+    if !paths.panic_on.exists() {
+        return Err(io::Error::other("nobody has asked for PANIC"));
+    }
+    let hub = Hub::new(paths.clone());
+    // Was it on already? Then somebody has ended SPINE, or it crashed.
+    let before = state(paths);
+    let since = read(paths.panic_on.clone()).parse().unwrap_or_else(|_| util::now());
+    let began = before.as_ref().and_then(|v| v["began"].as_u64()).unwrap_or_else(|| ticks().max(1));
     // What was left from before is undone by the script, not forgotten here.
     fs::create_dir_all(&paths.panic)?;
-    let mut notes: Vec<String> = Vec::new();
+    let caller = if before.is_some() {
+        Caller::from_text(&read(paths.panic.join("caller")))
+    } else {
+        Caller::of(read(paths.panic.with_extension("caller")).parse().unwrap_or(0))
+    };
+    let _ = fs::remove_file(paths.panic.with_extension("caller"));
+    fs::write(paths.panic.join("caller"), caller.to_text())?;
+    let (mut notes, mut steps): (Vec<String>, Vec<Value>) = (Vec::new(), Vec::new());
+    let mut step = |what: String| steps.push(json!([format!("+{:.2} s", start.elapsed().as_secs_f64()), what]));
 
     // 1. Who talks to whom? In a moment nobody does.
-    let talk = talks();
+    let talk = if before.is_none() { talks() } else { Vec::new() };
+    step(format!("wrote down {} connections", talk.iter().filter(|t| !t.waits).count()));
     // 2. The net first: what is out cannot be taken back.
-    let net = cut_the_net();
-    if let Err(e) = &net {
-        notes.push(format!("the internet is NOT cut: {e}"));
+    let net = if before.is_some() && attempts().is_some() { Ok(()) } else { cut_the_net() };
+    match &net {
+        Ok(()) => step("cut the internet, in both directions".into()),
+        Err(e) => notes.push(format!("the internet is NOT cut: {e}")),
     }
-    // 3. Programs.
-    let known = Known::read();
-    let parents: HashMap<i32, i32> = freeze::everybody().iter().map(|p| (p.pid, p.parent)).collect();
-    let caller: BTreeSet<i32> = if caller > 1 { ancestors(caller, &parents).into_iter().collect() } else { BTreeSet::new() };
-    let look = Look::now(&known, &caller, began);
-    let mut done = HashSet::new();
-    stop_programs(paths, &known, &caller, began, &mut done);
+    // 3. Programs. First what is foreign for sure, without waiting for anybody; then
+    // with the list of THORNS packages.
+    let look = Look::now(&Known::nothing(), &caller, began);
+    let mut done = stopped_before(paths);
+    let mut late = stop_programs(paths, &Known::nothing(), &caller, began, &mut done);
+    let first = done.len();
+    if first > 0 {
+        step(format!("froze {first} processes"));
+    }
+    let mut known = Known::read();
+    let look = if known.0.is_empty() { look } else { Look::again(look, &known) };
+    late.extend(stop_programs(paths, &known, &caller, began, &mut done));
+    if done.len() > first {
+        step(format!("froze {} more that do not come from THORNS", done.len() - first));
+    }
+    if known.0.is_empty() {
+        notes.push("the list of THORNS packages could not be read yet: everything from the Nix store counts as THORNS".into());
+    }
     // 4. USB: nobody new, and away with what is not needed.
     let usb = usb_now();
     match &usb {
         None => notes.push("USB was not touched: the system disk was not found".into()),
         Some(plan) => {
-            for bus in fs::read_dir("/sys/bus/usb/devices")?.flatten().map(|e| e.path().join("authorized_default")).filter(|p| p.exists()) {
+            for bus in fs::read_dir(USB)?.flatten().map(|e| e.path().join("authorized_default")).filter(|p| p.exists()) {
                 note(paths, "usb", &format!("{} {}", bus.display(), read(bus.clone())))?;
                 if let Err(e) = fs::write(&bus, "0") {
                     notes.push(format!("new USB devices are not refused: {e}"));
                 }
             }
+            step("told the kernel to refuse new USB devices".into());
             for d in &plan.cut {
-                if let Err(e) = disconnect(paths, d) {
-                    notes.push(format!("USB {} is still connected: {e}", d.name));
+                match disconnect(paths, d) {
+                    Ok(()) => step(format!("switched off {} (USB port {})", d.name, d.id)),
+                    Err(e) => notes.push(format!("USB {} is still connected: {e}", d.name)),
                 }
             }
         }
     }
     // 5. Bluetooth and windows: nice to have, never a reason to fail.
     let pairing = no_pairing(paths);
-    if let Err(e) = &pairing {
-        notes.push(format!("Bluetooth can still be paired: {e}"));
+    match &pairing {
+        Ok(true) => step("closed Bluetooth for new devices".into()),
+        Ok(false) => {}
+        Err(e) => notes.push(format!("Bluetooth can still be paired: {e}")),
     }
     let keep: Vec<i32> = Look::now(&known, &caller, began).all.iter().filter(|(_, _, why)| why.is_some()).map(|(p, ..)| p.pid).collect();
     let hidden = users().into_iter().map(|u| hide_windows(paths, u, &keep)).filter(|r| r.is_ok()).count() > 0;
-
-    let text = report(since, &talk, &look, usb.as_ref(), &notes);
-    let file = write_report(paths, since, &text);
-    if let Err(e) = &file {
-        notes.push(format!("the report was not saved: {e}"));
+    if hidden {
+        step("minimised the windows of frozen programs".into());
     }
-    let names = |d: &Device| d.name.clone();
-    let state = json!({
-        "since": since,
-        "net": net.is_ok(),
-        "stopped": done.len(),
-        "running": look.count(false),
-        "names": look.names(true),
-        "usb": usb.is_some(),
-        "cut": usb.iter().flat_map(|u| u.cut.iter().map(names)).collect::<Vec<_>>(),
-        "drives": usb.iter().flat_map(|u| u.drives.iter().map(|(d, _)| names(d))).collect::<Vec<_>>(),
-        "pairing": pairing.unwrap_or(false),
-        "hidden": hidden,
-        "talk": talk_lines(&talk, false, 3),
-        "notes": notes,
-        "report": file.map(|f| f.display().to_string()).unwrap_or_default(),
-    });
-    let tmp = paths.panic.join("tmp");
-    fs::write(&tmp, state.to_string())?;
-    fs::rename(tmp, paths.panic.join("on"))?;
+
+    let mut on = match before {
+        // The first moment is over; only what is true now is new.
+        Some(mut v) => {
+            v["net"] = json!(net.is_ok());
+            v["notes"] = json!(notes);
+            v["ended"] = json!(v["ended"].as_u64().unwrap_or(0) + 1);
+            v
+        }
+        None => {
+            let mut v = facts(&talk, &look, usb.as_ref());
+            for (k, x) in [
+                ("since", json!(since)),
+                ("began", json!(began)),
+                ("net", json!(net.is_ok())),
+                ("stopped", json!(done.len())),
+                ("pairing", json!(matches!(pairing, Ok(true)))),
+                ("hidden", json!(hidden)),
+                ("steps", json!(steps)),
+                ("notes", json!(notes)),
+                ("ended", json!(0)),
+            ] {
+                v[k] = x;
+            }
+            match write_report(paths, util::now(), &report(&v, &look)) {
+                Ok(f) => v["report"] = json!(f.display().to_string()),
+                Err(e) => v["notes"].as_array_mut().into_iter().for_each(|n| n.push(json!(format!("the report was not saved: {e}")))),
+            }
+            v
+        }
+    };
+    let ended = on["ended"].as_u64().unwrap_or(0);
+    let mut diary = Diary { file: paths.panic.join("since"), report: PathBuf::from(on["report"].as_str().unwrap_or("/dev/null")), lines: 0 };
+    diary.lines = screen::read_since(&diary.file).len();
+    save(paths, &on)?;
     tell_systemd("READY=1");
-    Hub::new(paths.clone()).emit("info", "action", &format!("PANIC began: {} programs stopped", done.len()), "", None);
+    if ended > 0 {
+        let how = read(paths.panic.join("ended"));
+        let how = how.lines().last().unwrap_or("unknown").to_string();
+        diary.write(&format!("SPINE was ended ({how}) and came back, everything was still held"));
+        // The 1st, 2nd, 4th, 8th ... time: not a flood of notifications.
+        if ended.is_power_of_two() {
+            hub.emit("high", "spine", &format!("SPINE was ended {ended}x during PANIC and came back"), &format!("How: {how}\nEverything was still held. Was it you? If not, somebody works against it."), None);
+        }
+        late.iter().for_each(|w| diary.write(&format!("froze {w}")));
+    } else {
+        hub.emit("info", "action", &format!("PANIC began: {} processes frozen", done.len()), "", None);
+    }
 
     // Drives take as long as it takes to write what is still on its way.
+    let mut off: BTreeSet<(String, String)> = refused(Path::new(USB)).into_iter().collect();
+    let (tx, removed) = mpsc::channel();
     if let Some(plan) = usb.filter(|p| !p.drives.is_empty()) {
         let paths = paths.clone();
-        thread::spawn(move || plan.drives.iter().for_each(|(d, at)| drop(remove_drive(&paths, d, at))));
+        thread::spawn(move || {
+            for (d, at) in &plan.drives {
+                let done = remove_drive(&paths, d, at);
+                let _ = tx.send(((d.id.clone(), d.name.clone()), done.map_err(|e| e.to_string())));
+            }
+        });
     }
+    let mut round = 0u64;
     loop {
         tell_systemd("WATCHDOG=1");
         thread::sleep(ROUND);
-        stop_programs(paths, &known, &caller, began, &mut done);
+        round += 1;
+        let new = stop_programs(paths, &known, &caller, began, &mut done);
+        new.iter().for_each(|w| diary.write(&format!("froze {w}")));
+        // The lists on the screen: after a login everything is different.
+        if !new.is_empty() || round % 10 == 0 {
+            let look = Look::now(&known, &caller, began);
+            let (stopped, frozen, goes) = (json!(look.count(true)), json!(look.frozen()), json!(look.goes()));
+            if (&on["stopped"], &on["frozen"], &on["goes"]) != (&stopped, &frozen, &goes) {
+                (on["stopped"], on["frozen"], on["goes"]) = (stopped, frozen, goes);
+                if let Err(e) = save(paths, &on) {
+                    eprintln!("spine panic: {e}");
+                }
+            }
+        }
+        for (d, result) in removed.try_iter() {
+            match result {
+                Ok(()) => diary.write(&format!("unmounted and switched off {} (USB port {})", d.1, d.0)),
+                Err(_) => diary.write(&format!("left {} connected, it is in use (USB port {})", d.1, d.0)),
+            }
+            off.insert(d);
+        }
+        for d in refused(Path::new(USB)) {
+            if on["usb"] == true && off.insert(d.clone()) {
+                diary.write(&format!("refused {} (USB port {})", d.1, d.0));
+            }
+        }
+        if round % 5 == 0 {
+            match attempts() {
+                Some(n) => drop(fs::write(paths.panic.join("attempts"), n.to_string())),
+                // Only root can do that.
+                None => {
+                    let again = cut_the_net();
+                    diary.write(if again.is_ok() { "somebody opened the internet, cut it again" } else { "the internet is OPEN and cannot be cut" });
+                    hub.emit("high", "spine", "Somebody opened the internet during PANIC", if again.is_ok() { "It is cut again." } else { "It could NOT be cut again." }, Some(("panic-net", 60)));
+                }
+            }
+        }
+        // At boot the Nix service may come later than this one.
+        if known.0.is_empty() && round % 5 == 0 {
+            known = Known::read();
+        }
     }
+}
+
+/// What this PANIC has stopped before SPINE was ended.
+fn stopped_before(paths: &Paths) -> HashSet<(i32, u64)> {
+    let one = |l: &str| l.split_once(' ').and_then(|(pid, r)| Some((pid.parse().ok()?, r.split(' ').next()?.parse().ok()?)));
+    read(paths.panic.join("stopped")).lines().filter_map(one).collect()
+}
+
+fn save(paths: &Paths, on: &Value) -> io::Result<()> {
+    let tmp = paths.panic.join("tmp");
+    fs::write(&tmp, on.to_string())?;
+    fs::rename(tmp, paths.panic.join("on"))
+}
+
+/// What a PANIC finds, for the screen. `SPINE PANIC TEST` shows the same.
+fn facts(talk: &[Talk], look: &Look, usb: Option<&Usb>) -> Value {
+    let line = |d: &Device| json!([d.id, d.name, kind(d)]);
+    let system = |d: &Device| json!([d.id, d.name, if d.classes.iter().any(|c| c == "08") { "disk in use by the system".into() } else { kind(d) }]);
+    let empty = Usb::default();
+    let u = usb.unwrap_or(&empty);
+    json!({
+        "talk": talk_list(talk, false, 40),
+        "waits": talk_list(talk, true, 40),
+        "stopped": look.count(true),
+        "frozen": look.frozen(),
+        "goes": look.goes(),
+        "usb": usb.is_some(),
+        "usb_off": u.cut.iter().map(line).chain(u.drives.iter().map(|(d, _)| json!([d.id, d.name, "disk, is unmounted first"]))).collect::<Vec<_>>(),
+        "usb_on": u.keep.iter().map(system).collect::<Vec<_>>(),
+        "notes": [],
+    })
 }
 
 fn disconnect(paths: &Paths, d: &Device) -> io::Result<()> {
@@ -751,66 +1213,52 @@ pub fn state(paths: &Paths) -> Option<Value> {
     serde_json::from_slice(&fs::read(paths.panic.join("on")).ok()?).ok()
 }
 
-fn texts(v: &Value, key: &str) -> Vec<String> {
-    v[key].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(printable)).collect()
+/// Everything about it, for the screen.
+fn current(paths: &Paths) -> Option<Now> {
+    let attempts = read(paths.panic.join("attempts")).parse().unwrap_or(0);
+    Some(Now { on: state(paths)?, since: screen::read_since(&paths.panic.join("since")), attempts, now: util::now() })
 }
 
-fn show_state(v: &Value) {
-    let list = |mut l: Vec<String>, most: usize| {
-        let more = l.len().saturating_sub(most);
-        l.truncate(most);
-        l.join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() }
-    };
-    println!("PANIC since {}: everything is held where it is.", util::local_time(v["since"].as_u64().unwrap_or(0)));
-    println!("  internet    {}", if v["net"] == true { "cut" } else { "NOT CUT" });
-    println!("  programs    {} stopped, {} go on (desktop, terminal, sound)", v["stopped"], v["running"]);
-    println!("              {}", list(texts(v, "names"), 12));
-    println!("              New ones stop as well, except what you type into a terminal.");
-    if v["usb"] == true {
-        let cut = texts(v, "cut");
-        println!("  USB         new devices are refused{}", if cut.is_empty() { String::new() } else { format!(", disconnected: {}", list(cut, 6)) });
-        let drives = texts(v, "drives");
-        if !drives.is_empty() {
-            println!("              being unmounted (stays if it is in use): {}", list(drives, 6));
-        }
+/// The details first, the summary last: the end is what stays in view.
+fn show_state(n: &Now) {
+    let (c, (width, _)) = (Paint::new(), screen::size());
+    for l in screen::details(&c, n, width, false).into_iter().chain([String::new()]).chain(screen::summary(&c, n, width)) {
+        println!("{l}");
     }
-    println!("  Bluetooth   {}", if v["pairing"] == true { "what is paired stays, nobody new can pair" } else { "is off, or was not changed" });
-    println!(
-        "  windows     {}",
-        if v["hidden"] == true { "of stopped programs are minimised" } else { "stay. Keep the mouse off stopped ones, they can close" }
-    );
-    for n in texts(v, "notes") {
-        println!("  PROBLEM     {n}");
-    }
-    println!("\nTALKED TO THE INTERNET WHEN IT BEGAN");
-    let talk = texts(v, "talk");
-    if talk.is_empty() {
-        println!("  nobody");
-    }
-    talk.iter().take(12).for_each(|l| println!("  {l}"));
-    println!("\nLeave it:  sudo SPINE HOLD\nEverything in detail:  SPINE PANIC SHOW");
+    println!("  LIVE        SPINE PANIC LIVE\n  EVERYTHING  SPINE PANIC SHOW");
 }
 
-/// SPINE PANIC [TEST | SHOW]
+/// SPINE PANIC [LIVE | TEST | SHOW]
 pub fn command(args: &[String]) -> i32 {
     let paths = Paths::system();
     match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
         None => start(&paths),
         Some("test") => test(),
         Some("show") => show(&paths),
+        Some("live") => live(&paths, args.get(1).is_some_and(|a| a == "--stay")),
         Some(_) => {
-            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC TEST | SHOW");
+            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC LIVE | TEST | SHOW");
             2
         }
     }
 }
 
 fn start(paths: &Paths) -> i32 {
-    if let Some(v) = state(paths) {
-        show_state(&v);
+    if let Some(n) = current(paths) {
+        show_state(&n);
         return 0;
     }
     if !crate::cli::need_root("PANIC") {
+        return 1;
+    }
+    // From here on it is wanted, whatever happens to this command or to SPINE.
+    let wanted = || -> io::Result<()> {
+        let mut f = fs::File::create(&paths.panic_on)?;
+        write!(f, "{}", util::now())?;
+        f.sync_all()
+    };
+    if let Err(e) = wanted() {
+        eprintln!("spine: PANIC did not start, {} cannot be written: {e}", paths.panic_on.display());
         return 1;
     }
     let caller = paths.panic.with_extension("caller");
@@ -821,25 +1269,53 @@ fn start(paths: &Paths) -> i32 {
     if mode::read(&paths.mode) == Mode::Watch {
         let _ = mode::write(&paths.mode, Mode::Hold);
     }
-    let ok = Command::new("systemctl").args(["start", "spine-panic.service"]).status().is_ok_and(|s| s.success());
-    match state(paths).filter(|_| ok) {
-        Some(v) => {
-            show_state(&v);
-            i32::from(v["net"] != true)
+    let _ = Command::new("systemctl").args(["start", "spine-panic.service"]).status();
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if let Some(n) = current(paths) {
+            show_state(&n);
+            return i32::from(n.on["net"] != true);
         }
-        None => {
-            eprintln!("spine: PANIC did not start, everything goes on as before. Why: journalctl -u spine-panic -n 20");
-            1
-        }
+        thread::sleep(Duration::from_millis(200));
     }
+    eprintln!(
+        "spine: PANIC IS NOT COMPLETE. It is tried again every second, and what is held already stays held.\n\
+         Why:     journalctl -u spine-panic -n 20\n\
+         End it:  sudo SPINE HOLD"
+    );
+    1
 }
 
-/// Ends it, if it is on. Called by SPINE HOLD, WATCH and FIX.
-pub fn leave(paths: &Paths) {
-    if !paths.panic.exists() {
-        return;
+fn live(paths: &Paths, stay: bool) -> i32 {
+    if current(paths).is_none() {
+        println!("PANIC is not on.");
+    } else if let Err(e) = screen::live(|| current(paths)) {
+        eprintln!("spine: {e}");
+        return 1;
     }
-    let n = state(paths).map_or(Value::Null, |v| v["stopped"].clone());
+    if stay {
+        // The window that opened by itself after the login: it becomes a terminal.
+        println!("End PANIC:  sudo SPINE HOLD      This view again:  SPINE PANIC LIVE\n");
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/run/current-system/sw/bin/bash".into());
+        eprintln!("spine: {}", Command::new(shell).exec());
+        return 1;
+    }
+    0
+}
+
+/// Ends it, if it is on. Called by SPINE HOLD, WATCH and FIX. False = it is
+/// still on.
+pub fn leave(paths: &Paths) -> bool {
+    if !paths.panic.exists() && !paths.panic_on.exists() {
+        return true;
+    }
+    let was = current(paths);
+    // First of all it is not wanted any more: only then the script opens.
+    if let Err(e) = fs::remove_file(&paths.panic_on) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!("spine: {} cannot be removed: {e}\nPANIC would come back with the next start.", paths.panic_on.display());
+        }
+    }
     println!("Leaving PANIC ...");
     let _ = Command::new("systemctl").args(["stop", "spine-panic.service"]).status();
     if paths.panic.exists() {
@@ -847,43 +1323,47 @@ pub fn leave(paths: &Paths) {
         let _ = Command::new("spine-panic-open").status();
     }
     if paths.panic.exists() {
-        eprintln!("spine: something is still held. Try: sudo spine-panic-open   or restart the computer.");
-    } else {
-        println!("Internet, USB and all programs are back.");
-        Hub::new(paths.clone()).emit("info", "action", &format!("PANIC ended: {n} programs go on"), "", None);
+        eprintln!("spine: something is still held. Try: sudo spine-panic-open");
+        return false;
     }
+    if let Some(n) = was {
+        let (c, (width, _)) = (Paint::new(), screen::size());
+        screen::left(&c, &n, width).iter().for_each(|l| println!("{l}"));
+        println!("  REPORT      SPINE PANIC SHOW\n");
+        let report = OpenOptions::new().append(true).open(n.on["report"].as_str().unwrap_or(""));
+        let _ = report.and_then(|mut f| writeln!(f, "    {}  ended by the user", util::local_time(util::now())));
+        Hub::new(paths.clone()).emit("info", "action", &format!("PANIC ended after {}: {} processes go on", util::span(n.now.saturating_sub(n.on["since"].as_u64().unwrap_or(0))), n.on["stopped"]), "", None);
+    }
+    true
 }
 
 /// What would happen. Changes nothing, needs no root.
 fn test() -> i32 {
-    let me = std::process::id() as i32;
-    let parents: HashMap<i32, i32> = freeze::everybody().iter().map(|p| (p.pid, p.parent)).collect();
-    let caller = ancestors(me, &parents).into_iter().collect();
+    let caller = Caller::of(std::process::id() as i32);
     let known = Known::read();
     let look = Look::now(&known, &caller, 0);
-    println!("Only a test, nothing is changed. PANIC would");
+    let usb = usb_now();
+    let n = Now { on: facts(&talks(), &look, usb.as_ref()), now: util::now(), ..Now::default() };
+    let (c, (width, _)) = (Paint::new(), screen::size());
+    screen::details(&c, &n, width, true).iter().for_each(|l| println!("{l}"));
+    println!();
+    println!("{}", screen::bar(&c, "1;30;43", "ONLY A TEST", "nothing was changed", "", width));
+    println!();
+    println!("{}", screen::row(&c, "FREEZE", "1;31", &look.count(true).to_string(), "processes, and every new one"));
+    println!("{}", screen::row(&c, "LET GO ON", "1;32", &look.count(false).to_string(), "processes: the desktop, terminals, sound"));
+    match &usb {
+        None => println!("{}", screen::row(&c, "USB", "1;33", "NOT TOUCHED", "the system disk was not found")),
+        Some(u) => println!("{}", screen::row(&c, "USB", "1;31", &format!("{} OFF", u.cut.len() + u.drives.len()), "and new devices refused")),
+    }
+    println!("{}", screen::row(&c, "CUT", "1;31", "INTERNET", "and Bluetooth for new devices"));
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
-        println!("(without sudo some programs cannot be seen, also parts of the desktop)");
+        println!("{}", screen::row(&c, "NOTE", "1;33", "NO SUDO", "some programs cannot be seen, also parts of the desktop"));
     }
-    println!("\nSTOP {} programs", look.count(true));
-    println!("  {}", printable(&look.names(true).join(", ")));
-    println!("\nNOT STOP {}", look.count(false));
-    println!("  {}", printable(&look.names(false).join(", ")));
-    match usb_now() {
-        None => println!("\nUSB: the system disk was not found, so nothing would be touched"),
-        Some(u) => {
-            let line = |d: &Device| format!("{} ({})", d.name, d.id);
-            let list = |l: Vec<String>| if l.is_empty() { "nothing".to_string() } else { l.join(", ") };
-            println!("\nDISCONNECT  {}", list(u.cut.iter().map(line).collect()));
-            println!("UNMOUNT     {}", list(u.drives.iter().map(|(d, _)| line(d)).collect()));
-            println!("KEEP        {}", list(u.keep.iter().map(line).collect()));
-        }
-    }
-    println!("\nCUT the internet, refuse new USB and Bluetooth devices, minimise windows (KDE)");
     if known.0.is_empty() {
-        println!("NOTE: the list of THORNS packages could not be read; every program from /nix/store would count as THORNS");
+        println!("{}", screen::row(&c, "NOTE", "1;33", "NO LIST", "of THORNS packages: everything from the Nix store counts as THORNS"));
     }
+    println!("\n  START IT    sudo SPINE PANIC");
     0
 }
 
@@ -1028,8 +1508,8 @@ mod tests {
         assert!(talks().iter().any(|t| t.pid == me && t.waits && t.with == format!("tcp port {port}")));
         let many: Vec<Talk> =
             (0..5).map(|i| Talk { program: "a".into(), pid: i, with: format!("tcp 1.1.1.{i}:1"), waits: false }).collect();
-        assert_eq!(talk_lines(&many, false, 2), [format!("{:<16} tcp 1.1.1.0:1, tcp 1.1.1.1:1 and 3 more", "a")]);
-        assert!(talk_lines(&many, true, 2).is_empty());
+        assert_eq!(talk_list(&many, false, 2), [json!(["a", ["tcp 1.1.1.0:1", "tcp 1.1.1.1:1", "and 3 more"]])]);
+        assert!(talk_list(&many, true, 2).is_empty());
     }
 
     fn device(id: &str, classes: &[&str]) -> Device {
@@ -1087,7 +1567,8 @@ mod tests {
         let list = devices(&bus);
         let short: Vec<(&str, &str, bool)> = list.iter().map(|d| (d.id.as_str(), d.name.as_str(), d.is_needed())).collect();
         assert_eq!(short, [("1-1", "USB webcam", false), ("1-10", "without a name", true), ("1-3", "without a name", false)]);
-        assert_eq!(list[0].classes, ["0e"]);
+        assert_eq!((list[0].classes.join(" "), kind(&list[0]), kind(&list[1])), ("0e".into(), "webcam".into(), "Bluetooth".into()));
+        assert_eq!(refused(&bus), [("1-2".to_string(), "without a name".to_string())]);
     }
 
     #[test]
@@ -1111,17 +1592,136 @@ mod tests {
     }
 
     #[test]
+    fn only_the_terminal_is_a_hand_not_the_desktop_above_it() {
+        let one = |pid: i32, name: &str, script: Option<bool>| (pid, name.to_string(), script);
+        let shell = one(4, "zsh", Some(false));
+        let above = [one(3, "kitty", None), one(2, "systemd", None)];
+        // Typed: spine <- sudo <- sudo <- zsh <- kitty <- systemd --user
+        let typed = [&[one(9, "spine", None), one(8, "sudo", None), one(7, "sudo", None), shell.clone()][..], &above].concat();
+        assert_eq!(hand(&typed), BTreeSet::from([9, 8, 7, 4]));
+        // Pasted as a box: one more shell, which runs a script.
+        let boxed = [&[one(9, "spine", None), one(8, "sudo", None), one(6, "bash", Some(true)), shell][..], &above].concat();
+        assert_eq!(hand(&boxed), BTreeSet::from([9, 8, 6, 4]));
+        // Without a shell (a menu entry): not the desktop it came from.
+        assert_eq!(hand(&[&[one(9, "spine", None), one(8, "sudo", None)][..], &above].concat()), BTreeSet::from([9, 8]));
+        assert!(hand(&[]).is_empty());
+        let me = std::process::id() as i32;
+        let c = Caller::of(me);
+        assert!(c.chain.contains_key(&me) && c.hand.contains(&me) && c.has(&Proc::read(me).unwrap()));
+        assert!(Caller::of(0).chain.is_empty() && group(i32::MAX) == 0);
+        // SPINE was ended and reads it again; the same number later is somebody else.
+        assert_eq!(Caller::from_text(&c.to_text()), c);
+        let other = Caller { chain: BTreeMap::from([(me, 1)]), hand: BTreeSet::from([me]) };
+        assert!(!other.has(&Proc::read(me).unwrap()));
+        assert_eq!(Caller::from_text("x y\n\n5\n"), Caller::default());
+    }
+
+    #[test]
+    fn foreign_code_from_the_first_moment_is_seen() {
+        assert!(clean("") && clean("PATH=/x\0HOME=/home/me") && clean("LD_PRELOAD=\0A=b"));
+        assert!(clean("LD_PRELOAD=/nix/store/x-a/lib/a.so:/run/current-system/sw/lib/b.so"));
+        assert!(!clean("A=b\0LD_PRELOAD=/home/me/x.so") && !clean("BASH_ENV=/tmp/x"));
+        assert!(!clean("LD_PRELOAD=/nix/store/x-a/lib/a.so /tmp/x.so") && !clean("LD_AUDIT=x.so"));
+    }
+
+    #[test]
+    fn a_desktop_may_start_during_panic_but_not_for_long() {
+        // PANIC began at 1000 (100 = one second); the login at 5000.
+        let at = |oldest, panel, now| arriving(1000, oldest, panel, now, 100);
+        assert!(at(Some(5000), None, 5100) && at(Some(5000), Some(5500), 5900));
+        assert!(!at(Some(5000), Some(5500), 6100), "the panel is there");
+        assert!(!at(Some(5000), None, 14_100), "too slow, or no desktop at all");
+        assert!(!at(Some(900), None, 1100), "logged in before PANIC: nothing has to start");
+        assert!(!at(None, None, 1100) && !arriving(0, Some(5000), None, 5100, 100));
+    }
+
+    #[test]
+    fn names_programs_like_the_user_does() {
+        let t = |unit: &str, name: &str| title(&Program { name: name.into(), unit: unit.into(), ..Program::default() });
+        assert_eq!(t("app-flatpak-net.lutris.Lutris-412.scope", "bwrap"), "net.lutris.Lutris");
+        assert_eq!(t("app-firefox@a1b2.service", "Web Content"), "firefox");
+        assert_eq!(t("app-org.kde.discover.notifier@autostart.service", "x"), "org.kde.discover.notifier");
+        assert_eq!(t("app-kitty\\x2dopen-12.scope", "x"), "kitty-open");
+        assert_eq!(t("akonadi_control.service", "mariadbd"), "akonadi_control");
+        assert_eq!(t("dbus-:1.2-org.kde.kwalletd6@0.service", "x"), "org.kde.kwalletd6");
+        assert_eq!(t("kitty-1-0.scope", "nano"), "nano");
+        assert_eq!((t("init.scope", "a"), t("", "b"), t("user@1000.service", "c")), ("a".into(), "b".into(), "c".into()));
+        let me = Proc::read(std::process::id() as i32).unwrap();
+        let app = Program { unit: "app-flatpak-x-1.scope".into(), ..Program::default() };
+        assert_eq!(origin(&me, &app), "Flatpak");
+        assert_eq!(origin(&me, &p("x", true, "", "")), "THORNS");
+        assert!(describe(&me, &app).contains("(started by "));
+    }
+
+    #[test]
+    fn only_the_group_of_a_program_is_frozen_as_a_whole() {
+        let u = "/user.slice/user-1000.slice/user@1000.service";
+        let (app, term) = (format!("{u}/app.slice/app-x-1.scope"), format!("{u}/app.slice/kitty-1-0.scope"));
+        let staying = [term.as_str(), "/user.slice/user-1000.slice/session-2.scope"];
+        assert!(may_freeze_group(&app, &staying));
+        assert!(!may_freeze_group(&term, &staying), "the shell of the user lives there");
+        for bad in ["", "/", u, "/system.slice/x.service", "/user.slice", "/user.slice/user-1000.slice", "/user.slice/user-1000.slice/session-2.scope", "/user.slice/user-1000.slice/../../x.scope"] {
+            assert!(!may_freeze_group(bad, &staying), "{bad}");
+        }
+        assert!(!may_freeze_group(&app, &[&format!("{app}/inner.scope")]));
+        assert!(may_freeze_group(&app, &[&format!("{app}2")]));
+    }
+
+    #[test]
+    fn somebody_is_in_there_and_nobody_was_seen() {
+        let root = Paths::temp("groups").panic;
+        let put = |g: &str, events: &str, procs: &str| {
+            let d = root.join(g);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("cgroup.events"), format!("{events}\nfrozen 0\n")).unwrap();
+            fs::write(d.join("cgroup.procs"), procs).unwrap();
+        };
+        put("user.slice", "populated 1", "");
+        put("user.slice/seen.scope", "populated 1", "5\n");
+        put("user.slice/empty.scope", "populated 0", "");
+        put("user.slice/trick.scope", "populated 1", &format!("{}\n", i32::MAX));
+        put("user.slice/root.scope", "populated 1", "1\n");
+        let mut out = Vec::new();
+        hiding(&root, "/user.slice", &HashSet::from(["/user.slice/seen.scope"]), &mut out);
+        assert_eq!(out, ["/user.slice/trick.scope"]);
+    }
+
+    #[test]
+    fn a_flood_does_not_fill_the_diary() {
+        let paths = Paths::temp("diary");
+        let mut d = Diary { file: paths.panic.clone(), report: paths.reports.clone(), lines: 0 };
+        (0..2000).for_each(|i| d.write(&format!("froze {i}")));
+        let lines = screen::read_since(&paths.panic);
+        assert_eq!(lines.len(), LINES_MAX);
+        assert!(lines[LINES_MAX - 1].1.contains("too much") && lines[0].1 == "froze 0");
+        fs::write(&paths.panic, "").unwrap();
+    }
+
+    #[test]
+    fn knows_what_it_had_stopped_before_it_was_ended() {
+        let paths = Paths::temp("again");
+        fs::create_dir_all(&paths.panic).unwrap();
+        fs::write(paths.panic.join("stopped"), "12 345 bash x\nbroken\n7 8 y\n").unwrap();
+        assert_eq!(stopped_before(&paths), HashSet::from([(12, 345), (7, 8)]));
+        assert!(current(&paths).is_none());
+        save(&paths, &json!({"since": 5})).unwrap();
+        assert_eq!(current(&paths).unwrap().on["since"], 5);
+    }
+
+    #[test]
     fn a_tool_that_hangs_is_given_up() {
         assert_eq!(tool(Command::new("echo").arg("hi"), 5).unwrap(), "hi");
         assert!(tool(&mut Command::new("false"), 5).is_err() && tool(&mut Command::new("/no/such"), 5).is_err());
         assert!(tool(Command::new("sleep").arg("60"), 1).unwrap_err().to_string().contains("too long"));
+        // More than fits into a pipe.
+        assert_eq!(tool(Command::new("sh").args(["-c", "yes | head -c 300000"]), 10).unwrap().len(), 299_999);
     }
 
     #[test]
     fn the_report_is_kept_and_old_ones_go() {
         let paths = Paths::temp("panic-report");
-        let text = report(0, &[], &Look { all: Vec::new() }, None, &["x".into()]);
-        assert!(text.contains("TALKED TO THE INTERNET WHEN IT BEGAN\n  nobody") && text.contains("DID NOT WORK\n  x"));
+        let text = report(&json!({"notes": ["x"]}), &Look { all: Vec::new() });
+        assert!(text.contains("WAS TALKING TO THE INTERNET\n    nobody") && text.contains("PROBLEMS\n    x"));
         for day in 0..25 {
             write_report(&paths, 86_400 * (day + 1), &text).unwrap();
         }

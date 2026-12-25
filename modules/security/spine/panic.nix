@@ -1,10 +1,17 @@
 # PANIC (panic.rs): holds the whole computer where it is, until SPINE HOLD.
 #
-# The service does the holding, this script the opening, and nothing else does.
-# systemd (PID 1) runs it whenever the service ends, no matter why: SPINE HOLD, a
-# crash, kill -9, or no sign of life for a minute (watchdog). It needs nothing of
-# SPINE: only the lists in /run/spine/panic. By hand: sudo spine-panic-open
-{ config, lib, pkgs, ... }:
+# The service does the holding, this script the opening, and nothing else does. It
+# needs nothing of SPINE, only the lists in /run/spine/panic. By hand:
+# sudo spine-panic-open
+#
+# /var/lib/spine/panic-on says that PANIC is wanted; only SPINE HOLD (or this script
+# by hand) removes it. While it is there nothing opens: not after a crash, kill -9
+# or a hang (the kernel goes on holding, systemd starts the service again), and not
+# after a restart of the computer (the service is there before the network).
+#
+# No way in any more? Ctrl+Alt+F3, log in, sudo SPINE HOLD. If even that fails: in
+# GRUB press e, add spine.hold to the end of the line that starts with "linux", F10.
+{ config, lib, pkgs, utils, ... }:
 
 let
   cfg = config.programs.spine;
@@ -24,10 +31,17 @@ let
   open = pkgs.writeShellScriptBin "spine-panic-open" ''
     PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.util-linux config.systemd.package ]}
     dir=/run/spine/panic
+    wanted=/var/lib/spine/panic-on
 
-    # By hand while it is still on: end the service first, or it goes on holding.
-    # (systemd sets SERVICE_RESULT, and then the service has ended already.)
-    if [ -z "$SERVICE_RESULT" ] && systemctl --quiet is-active spine-panic.service; then
+    # systemd sets SERVICE_RESULT: the service has just ended. Still wanted? Then
+    # it was a crash or somebody who wants out: everything stays as it is.
+    if [ -n "$SERVICE_RESULT" ] && [ -e "$wanted" ]; then
+      [ -d "$dir" ] && echo "$SERVICE_RESULT, $EXIT_CODE $EXIT_STATUS" >> "$dir/ended"
+      exit 0
+    fi
+    # By hand: the service has to go first, or it goes on holding.
+    if [ -z "$SERVICE_RESULT" ]; then
+      rm -f "$wanted"
       systemctl stop spine-panic.service || systemctl kill --signal=KILL spine-panic.service
     fi
 
@@ -41,6 +55,20 @@ let
         read -r -a field <<< "''${stat##*) }"
         [ "''${field[19]}" = "$start" ] && kill -CONT "$pid"
       done < "$dir/stopped" 2> /dev/null
+    fi
+
+    # Whole groups (cgroups) that were frozen at once.
+    if [ -r "$dir/groups" ]; then
+      while read -r group; do
+        case "$group" in
+          /user.slice/*)
+            # As its owner: the service may not write to files of others.
+            file="/sys/fs/cgroup$group/cgroup.freeze"
+            owner="$(stat -c %u "$file")"
+            echo 0 | setpriv --reuid "$owner" --regid "$owner" --clear-groups tee "$file" > /dev/null
+            ;;
+        esac
+      done < "$dir/groups"
     fi
 
     # 2. The internet.
@@ -80,28 +108,52 @@ let
   '';
 in
 {
-  options.programs.spine.panic.enable =
-    lib.mkEnableOption "PANIC, which holds the whole computer until SPINE HOLD" // { default = true; };
+  options.programs.spine.panic = {
+    enable = lib.mkEnableOption "PANIC, which holds the whole computer until SPINE HOLD" // { default = true; };
+
+    terminal = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "${pkgs.kitty}/bin/kitty" "--title" "SPINE PANIC" ];
+      defaultText = lib.literalExpression ''[ "''${pkgs.kitty}/bin/kitty" "--title" "SPINE PANIC" ]'';
+      description = ''
+        Opens by itself after the login while PANIC is on, and shows what is
+        going on. The command to run is put behind it.
+      '';
+    };
+  };
 
   config = lib.mkIf (cfg.enable && cfg.panic.enable) {
     environment.systemPackages = [ open ];
 
     systemd.services.spine-panic = {
       description = "SPINE PANIC: everything is held where it is";
-      # Only `sudo SPINE PANIC` starts it. A rebuild leaves it alone.
+      # `sudo SPINE PANIC` starts it, or the boot if PANIC was on before. A rebuild
+      # leaves it alone.
       restartIfChanged = false;
+      wantedBy = [ "multi-user.target" ];
+      # The network waits until everything is held.
+      before = [ "network-pre.target" ];
+      wants = [ "network-pre.target" ];
+      after = [ "systemd-udev-trigger.service" ];
+      unitConfig.ConditionPathExists = "/var/lib/spine/panic-on";
+      # Never give up: whoever crashes it ten times must not be rid of it.
+      startLimitIntervalSec = 0;
       path = [ pkgs.nftables config.nix.package.out config.systemd.package ];
       environment.NIX_REMOTE = "daemon";
       serviceConfig = {
         Type = "notify";
         NotifyAccess = "main";
+        # At boot: mouse, keyboard and Bluetooth have to be there before new
+        # devices are refused.
+        ExecStartPre = "-${config.systemd.package}/bin/udevadm settle --timeout=10";
         ExecStart = "${spine}/bin/spine panic-worker";
         ExecStopPost = "${open}/bin/spine-panic-open";
         TimeoutStartSec = 60;
         TimeoutStopSec = 60;
-        WatchdogSec = 60;
+        WatchdogSec = 20;
         WatchdogSignal = "SIGKILL";
-        Restart = "no";
+        Restart = "always";
+        RestartSec = 1;
         OOMScoreAdjust = -900;
         # Shared with spine-gate; the files have to survive the end of the service.
         RuntimeDirectory = "spine";
@@ -114,7 +166,8 @@ in
         ProtectHome = "read-only";
         PrivateTmp = true;
         ProtectKernelModules = true;
-        ProtectControlGroups = true;
+        # NOT ProtectControlGroups: it freezes the group of a program that copies
+        # itself all the time to get away (panic.rs, may_freeze_group).
         RestrictSUIDSGID = true;
         RestrictNamespaces = true;
         LockPersonality = true;
@@ -128,6 +181,31 @@ in
           "CAP_KILL" "CAP_NET_ADMIN" "CAP_SYS_PTRACE" "CAP_DAC_READ_SEARCH" "CAP_SETUID" "CAP_SETGID" "CAP_CHOWN" "CAP_FOWNER"
         ];
       };
+    };
+
+    # The way out when nothing else works: spine.hold on the kernel's command line.
+    systemd.services.spine-panic-rescue = {
+      description = "SPINE starts with HOLD (spine.hold)";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "spine-panic.service" "spine-gate.service" ];
+      unitConfig.ConditionKernelCommandLine = "spine.hold";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.coreutils}/bin/rm -f /var/lib/spine/panic-on /var/lib/spine/mode";
+      };
+    };
+
+    # PANIC was on when the computer went down: the first thing on the screen after
+    # the login is a terminal that shows it.
+    systemd.user.services.spine-panic-screen = {
+      description = "SPINE shows that PANIC is still on";
+      wantedBy = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      unitConfig.ConditionPathExists = "/run/spine/panic/on";
+      restartIfChanged = false;
+      # The shell in this window needs the PATH of the login, not that of a service.
+      enableDefaultPath = false;
+      serviceConfig.ExecStart = utils.escapeSystemdExecArgs (cfg.panic.terminal ++ [ "${spine}/bin/spine" "panic" "live" "--stay" ]);
     };
   };
 }

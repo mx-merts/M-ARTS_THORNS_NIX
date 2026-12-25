@@ -1,11 +1,14 @@
 //! WATCH reports and lets everything pass. HOLD also refuses to open a file a
 //! witness calls malware. FIX does what HOLD does and also moves what is surely
-//! malware into quarantine (fix.rs). The mode lives in /run (tmpfs): every boot starts
-//! with the default, and an unreadable or odd file means HOLD.
+//! malware into quarantine (fix.rs). The mode is on the disk: a restart goes on with
+//! the same one. A missing, unreadable or odd file means HOLD.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+
+/// Title of the entry that a boot with WATCH writes.
+pub const WATCHING: &str = "WATCH is on: malware is reported, but not stopped";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -46,6 +49,8 @@ pub fn write(path: &Path, mode: Mode) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = fs::File::create(&tmp)?;
     writeln!(f, "{}", mode.name())?;
+    // Or a power cut could leave an empty file behind.
+    f.sync_all()?;
     drop(f);
     fs::rename(&tmp, path)
 }

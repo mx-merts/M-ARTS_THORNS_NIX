@@ -4,6 +4,7 @@
 //!   - seals the membrane when a SEVER / ROT timer runs out
 //!   - watches the tunnel and DNS, reports a new network
 //!   - reminds while the kill switch is off by hand (it has no timer)
+//!   - waits while SPINE PANIC has cut the internet on purpose
 //!
 //! Every finding becomes an event for the user's notifier.
 
@@ -19,6 +20,8 @@ const TICK_MS: u64 = 3000;
 /// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
 const KS_FIRST_S: u64 = 30 * 60;
 const KS_EVERY_S: u64 = 60 * 60;
+/// Exists while SPINE PANIC holds the computer (modules/security/spine/panic.rs).
+const PANIC: &str = "/run/spine/panic";
 
 #[derive(Default)]
 struct Watch {
@@ -35,6 +38,33 @@ struct Watch {
     last_dns_check: Option<Instant>,
     ks_off_seen: Option<Instant>,
     ks_reminded: Option<Instant>,
+    panic: bool,
+}
+
+impl Watch {
+    /// No tunnel and no DNS is what PANIC wants: that is no outage. Reporting it
+    /// would even advise to turn the kill switch off, and the one reconnect per
+    /// outage would be wasted while nothing can get out. So all of that waits, and
+    /// afterwards it counts from zero. The firewall rules stay all the time.
+    /// Gives what to tell when it begins or ends.
+    fn hold(&mut self, panic: bool) -> Option<(&'static str, &'static str)> {
+        if panic {
+            self.tun_down_since = None;
+            self.tun_severed = false;
+            self.tun_rotting = false;
+            self.tun_kicked = false;
+            self.dns_fails = 0;
+            self.dns_severed = false;
+            self.last_dns_check = None;
+        }
+        let told = match (self.panic, panic) {
+            (false, true) => Some(("HELD BY SPINE PANIC", "internet cut on purpose · kill switch stays · ends with: sudo SPINE HOLD")),
+            (true, false) => Some(("SPINE PANIC IS OVER", "WARP reconnects · kill switch holds the traffic until then")),
+            _ => None,
+        };
+        self.panic = panic;
+        told
+    }
 }
 
 pub fn run() -> i32 {
@@ -135,6 +165,14 @@ fn tick(w: &mut Watch) {
         w.tun_down_since = None;
     }
     w.first = false;
+
+    // 3b. SPINE PANIC.
+    if let Some((title, body)) = w.hold(p(PANIC).exists()) {
+        state::event(title, body, false);
+    }
+    if w.panic {
+        return;
+    }
 
     // 4. Tunnel. What warp-cli said is kept in /run/skin/watch (SKIN TUN).
     if st.mode(Layer::Tun) == Mode::Seal && n.iface.is_some() {
@@ -257,6 +295,19 @@ mod tests {
         // a whole SEVER / ROT seals itself when its timer runs out
         assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, Some((Mode::Sever, 1600)))), None);
         assert_eq!(ks_off_by_hand(&ks(Mode::Rot, 1000, Some((Mode::Rot, 2800)))), None);
+    }
+
+    #[test]
+    fn panic_is_no_outage_and_afterwards_it_counts_from_zero() {
+        let mut w = Watch { tun_kicked: true, tun_severed: true, tun_down_since: Some(Instant::now()), dns_fails: 3, ..Watch::default() };
+        assert_eq!(w.hold(true).unwrap().0, "HELD BY SPINE PANIC");
+        assert!(!w.tun_kicked && !w.tun_severed && w.tun_down_since.is_none() && w.dns_fails == 0);
+        assert!(w.hold(true).is_none(), "said once");
+        assert_eq!(w.hold(false).unwrap().0, "SPINE PANIC IS OVER");
+        assert!(w.hold(false).is_none());
+        // Without PANIC nothing is touched.
+        w.tun_kicked = true;
+        assert!(w.hold(false).is_none() && w.tun_kicked);
     }
 
     #[test]
