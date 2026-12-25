@@ -43,6 +43,7 @@ mod look;
 mod memory;
 mod mode;
 mod notify;
+mod pace;
 mod panic;
 mod paste;
 mod paths;
@@ -50,6 +51,7 @@ mod quarantine;
 mod scan;
 mod screen;
 mod state;
+mod store;
 mod sweep;
 mod urls;
 mod util;
@@ -87,6 +89,7 @@ usage: SPINE [command]        (upper or lower case)
                   lost. Only HOLD ends it, a restart does not
   PANIC LIVE      watch it: what is open, what is held, what happens
   PANIC OPEN <program>   open it although nobody can look into some of its files
+  PANIC BOOST OFF        read gently even when nobody uses the computer; ON undoes it
   PANIC TEST      what would be stopped? Changes nothing
   PANIC SHOW      the last one in detail
 

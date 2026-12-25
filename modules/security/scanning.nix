@@ -27,9 +27,10 @@ in
     updater.interval = "daily";
     daemon.enable = true;
     daemon.settings = {
-      # i5-13420H: 12 threads (4P+HT, 4E). Half of them: the system stays
-      # smooth during a scan. (An older comment said 16, the value was 8 = 2/3.)
-      MaxThreads = 6;
+      # Only an upper limit, also for bigger computers. How many are really used is up
+      # to whoever asks: CSCAN 6, SPINE between a sixth and two thirds of the processor
+      # (spine/source/src/pace.rs). Until SPINE 0.6.2 it was 6.
+      MaxThreads = 16;
       MaxQueue = 200;
 
       # ClamAV cannot do more than 2 GB (minus one byte) in one file. SPINE hands

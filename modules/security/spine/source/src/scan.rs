@@ -16,13 +16,14 @@
 //! packed ones of a kind nobody here can open. "Clean" would be a lie, so they get
 //! an answer of their own (`Verdict::Closed`).
 
+use crate::pace::{Slots, Turn};
 use crate::witness::{judge, Opinion, Verdict, Witness};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -36,37 +37,6 @@ const LARGEST_CUT: u64 = 256 << 20;
 pub const CLOSED_FROM: u64 = 16 << 20;
 /// Below that nothing is searched for hidden programs: ClamAV does it.
 const SEARCH_FROM: u64 = 64 << 10;
-
-/// How many pieces are looked at at the same time, over all files.
-pub struct Slots {
-    all: usize,
-    free: Mutex<usize>,
-    bell: Condvar,
-}
-
-struct Slot<'a>(&'a Slots);
-
-impl Slots {
-    pub fn new(n: usize) -> Slots {
-        Slots { all: n, free: Mutex::new(n), bell: Condvar::new() }
-    }
-
-    fn take(&self) -> Slot<'_> {
-        let mut free = self.free.lock().unwrap_or_else(|p| p.into_inner());
-        while *free == 0 {
-            free = self.bell.wait(free).unwrap_or_else(|p| p.into_inner());
-        }
-        *free -= 1;
-        Slot(self)
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-        self.0.bell.notify_one();
-    }
-}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Form {
@@ -315,6 +285,8 @@ struct Reader<'a> {
     size: u64,
     witnesses: &'a [Box<dyn Witness>],
     slots: &'a Slots,
+    /// Whose turn is it? See `Slots::take`.
+    turn: &'a (dyn Fn() -> Turn + Sync),
     /// Told how many bytes are done; false = stop.
     on: &'a (dyn Fn(u64) -> bool + Sync),
 }
@@ -359,7 +331,7 @@ impl Reader<'_> {
         let said: Mutex<Said> = Mutex::default();
         let one = || {
             while let Some((from, len)) = all.get(next.fetch_add(1, Relaxed)) {
-                let _slot = self.slots.take();
+                let _slot = self.slots.take(self.turn);
                 let mut now = match Piece::of(self.file, *from, *len) {
                     Ok(p) => {
                         let mut s = ask_all(&p.file, self.witnesses, Duration::from_secs(600));
@@ -368,6 +340,9 @@ impl Reader<'_> {
                     }
                     Err(e) => vec![("SPINE", Opinion::NoAnswer(e.to_string()))],
                 };
+                // Read once is enough: hundreds of gigabytes must not push everything else
+                // out of the memory. SAFETY: only advice about a file that is open.
+                unsafe { libc::posix_fadvise(self.file.as_raw_fd(), *from as libc::off_t, *len as libc::off_t, libc::POSIX_FADV_DONTNEED) };
                 let step = if from + len >= self.size { *len } else { PIECE - OVERLAP };
                 let stop = !(self.on)(step);
                 if stop {
@@ -381,7 +356,7 @@ impl Reader<'_> {
                 }
             }
         };
-        thread::scope(|s| (0..self.slots.all.min(all.len())).for_each(|_| drop(s.spawn(one))));
+        thread::scope(|s| (0..self.slots.most.min(all.len())).for_each(|_| drop(s.spawn(one))));
         once_each(said.into_inner().unwrap_or_else(|p| p.into_inner()))
     }
 }
@@ -399,7 +374,7 @@ fn once_each(said: Said) -> Said {
 }
 
 /// Every witness, every byte. `on` is told about the progress and can stop it.
-pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, on: &(dyn Fn(u64) -> bool + Sync)) -> Verdict {
+pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, turn: &(dyn Fn() -> Turn + Sync), on: &(dyn Fn(u64) -> bool + Sync)) -> Verdict {
     let size = match file.metadata() {
         Ok(m) => m.len(),
         Err(e) => return Verdict::Unknown(e.to_string()),
@@ -409,11 +384,11 @@ pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, on: &
     let form = form(&head[..n]);
     let quick = Duration::from_secs(120);
     let mut said: Said = witnesses.iter().filter(|w| !w.slow()).map(|w| (w.name(), w.examine(file, quick))).collect();
-    let reader = Reader { file, size, witnesses, slots, on };
+    let reader = Reader { file, size, witnesses, slots, turn, on };
     let packed = matches!(form, Form::Program | Form::Archive);
 
     if size <= PIECE {
-        let _slot = slots.take();
+        let _slot = slots.take(turn);
         said.extend(ask_all(file, witnesses, Duration::from_secs(600)));
         if !packed && size >= SEARCH_FROM {
             match Piece::of(file, 0, size) {
@@ -426,7 +401,7 @@ pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, on: &
         }
     } else {
         if packed && size <= WHOLE {
-            let _slot = slots.take();
+            let _slot = slots.take(turn);
             // At least 1 MB a second, or something is wrong.
             let limit = Duration::from_secs(600 + (size >> 20));
             said.extend(witnesses.iter().filter(|w| w.whole()).map(|w| (w.name(), w.examine(file, limit))));
@@ -500,7 +475,7 @@ mod tests {
         f.set_len(size).unwrap();
         puts.iter().for_each(|(at, what)| f.write_all_at(what, *at).unwrap());
         let w: Vec<Box<dyn Witness>> = vec![Box::new(Fake)];
-        examine(&File::open(&p.state).unwrap(), &w, &Slots::new(2), &|_| true)
+        examine(&File::open(&p.state).unwrap(), &w, &Slots::new(2), &|| Turn::Program, &|_| true)
     }
 
     #[test]
@@ -537,7 +512,7 @@ mod tests {
         assert!(matches!(look(&p, CLOSED_FROM, &[(0, b"ArC\x01")]), Verdict::Closed(_)));
         let mut f = File::create(&p.state).unwrap();
         f.write_all(b"x").unwrap();
-        let stopped = examine(&File::open(&p.state).unwrap(), &[], &Slots::new(1), &|_| false);
+        let stopped = examine(&File::open(&p.state).unwrap(), &[], &Slots::new(1), &|| Turn::Program, &|_| false);
         assert!(matches!(stopped, Verdict::Unknown(_)));
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "spine"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 authors = ["M-ARTS"]
 description = "SPINE - local security event hub for NixOS (reports everything, can refuse to open malware)"
@@ -21,3 +21,7 @@ opt-level = "z"
 lto = true
 strip = true
 panic = "abort"
+
+# Whole packages and huge files go through it (2.3 s -> 0.9 s for 500 MB).
+[profile.release.package.sha2]
+opt-level = 3

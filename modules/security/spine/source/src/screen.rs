@@ -237,6 +237,10 @@ fn progress(c: &Paint, v: &Value, width: usize) -> Vec<String> {
         };
         out.push(row(c, "READING", YELLOW, &format!("{:.0}%", part * 100.0), &format!("[{}{}] {} of {} files{time}", "#".repeat(full), "-".repeat(20 - full), thousands(files), thousands(all))));
     }
+    if v["up"] == true && v["done"] != true {
+        let pace = format!("{} at a time, {} a second: {}", n("jobs"), bytes(n("speed")), printable(v["why"].as_str().unwrap_or("")));
+        out.push(row(c, "BOOST", if v["boost"] == true { GREEN } else { YELLOW }, if v["boost"] == true { "ON" } else { "OFF" }, &pace));
+    }
     let programs = list(v, "programs");
     let of = |state: &'static str| programs.iter().filter(move |p| p["state"] == state);
     let name = |p: &Value| printable(p["name"].as_str().unwrap_or(""));
@@ -246,15 +250,18 @@ fn progress(c: &Paint, v: &Value, width: usize) -> Vec<String> {
         out.push(row(c, "OPEN", GREEN, &open.len().to_string(), &lines[0]));
         out.extend(lines[1..].iter().cloned());
     }
-    let mut busy: Vec<&Value> = of("reading").collect();
-    busy.sort_by_key(|p| u64_of(p, "left"));
-    for p in busy.iter().take(4) {
-        let (all, left) = (u64_of(p, "bytes"), u64_of(p, "left"));
-        let text = if all == 0 { "is next".into() } else { format!("{} of {}", bytes(all.saturating_sub(left)), bytes(all)) };
-        out.push(row(c, "IS READ", YELLOW, "WAITS", &format!("{:<24} {text}", cut(&name(p), 24))));
+    // First those somebody is reading right now, then those whose turn comes.
+    let (busy, waits): (Vec<&Value>, Vec<&Value>) = of("reading").partition(|p| p["busy"] == true);
+    for p in &busy {
+        let (all, left, files) = (u64_of(p, "bytes"), u64_of(p, "left"), u64_of(p, "to_do"));
+        let part = if all == 0 { "NOW".into() } else { format!("{}%", (all.saturating_sub(left)) * 100 / all) };
+        let text = format!("{} of {}, {} more", bytes(all.saturating_sub(left)), bytes(all), plural(files as usize, "file"));
+        out.push(row(c, "IS READ", YELLOW, &part, &format!("{:<24} {}", cut(&name(p), 24), if all == 0 { "its packages".into() } else { text })));
     }
-    if busy.len() > 4 {
-        out.push(row(c, "", YELLOW, "", &format!("and {} more", busy.len() - 4)));
+    if !waits.is_empty() {
+        let lines = wrap(&waits.iter().map(|p| name(p)).collect::<Vec<_>>(), LABEL + STATE + 4, width);
+        out.push(row(c, "ITS TURN", YELLOW, "COMES", &lines[0]));
+        out.extend(lines[1..].iter().cloned());
     }
     let held: Vec<&Value> = of("held").collect();
     for p in held.iter().take(6) {
@@ -497,8 +504,10 @@ mod tests {
             }),
             since: vec![(1005, "froze bash  /home/me/x.sh".into()), (1006, "refused USB stick (1-2)".into())],
             scan: json!({
-                "up": true, "listed": true, "files": 1500, "of": 1_234_567, "bytes": 1000, "left": 530, "seconds": 4000, "now": ["/home/me/Games/x.pak"],
-                "programs": [{"name": "firefox", "state": "open"}, {"name": "kate", "state": "reading", "bytes": 9_000_000, "left": 4_000_000},
+                "up": true, "listed": true, "files": 1500, "of": 1_234_567, "bytes": 1000, "left": 530, "seconds": 4000,
+                "jobs": 8, "speed": 81_000_000, "boost": true, "why": "nobody is using the computer", "now": ["/home/me/Games/x.pak"],
+                "programs": [{"name": "firefox", "state": "open"}, {"name": "kate", "state": "reading", "busy": true, "to_do": 1200, "bytes": 9_000_000, "left": 4_000_000},
+                    {"name": "obex", "state": "reading", "bytes": 0, "left": 0},
                     {"name": "game", "state": "held", "problems": [["closed", 0, "low", "/home/me/Games/x.pak", "packed or encrypted", 43_800_000_000u64, ""]]},
                     {"name": "tool", "state": "held", "problems": [["bad", 34, "high", "/home/me/x", "trojan", 1, ""]]}],
                 "found": [["bad", 34, "high", "/home/me/x\u{1b}[2J", "trojan", 1, ""], ["closed", 0, "low", "/home/me/Games/x.pak", "packed or encrypted", 43_800_000_000u64, ""]],
@@ -517,7 +526,7 @@ mod tests {
         for part in ["INTERNET    CUT ", "31 packets", "2 programs with 12 processes", "1 device off", "DESKTOP     WORKS", "END IT", "sudo SPINE HOLD"] {
             assert!(all.contains(part), "{part}\n{all}");
         }
-        for part in ["0%", "1,500 of 1,234,567 files, about 1h 6m left", "OPEN        1         firefox", "5 MB of 9 MB", "SPINE PANIC OPEN game", "SPINE SHOW 34", "FOUND", "~/Games/x.pak"] {
+        for part in ["0%", "1,500 of 1,234,567 files, about 1h 6m left", "OPEN        1         firefox", "55%       kate", "5 MB of 9 MB, 1200 files more", "ITS TURN    COMES     obex", "BOOST       ON        8 at a time, 81 MB a second: nobody is using the computer", "SPINE PANIC OPEN game", "SPINE SHOW 34", "FOUND", "~/Games/x.pak"] {
             assert!(all.contains(part), "{part}\n{all}");
         }
         let mut done = now();

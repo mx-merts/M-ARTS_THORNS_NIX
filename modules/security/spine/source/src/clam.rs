@@ -41,6 +41,9 @@ fn detection(v: &Value) -> Option<Hit> {
     if cannot_see(name).is_some() {
         return None; // not a virus: ClamAV could not look inside
     }
+    if path.starts_with("/memfd:spine") {
+        return None; // a piece of a file that SPINE has cut and reports itself
+    }
     let path = path.starts_with('/').then(|| path.to_string());
     let at = v.get("__REALTIME_TIMESTAMP").and_then(Value::as_str).and_then(|t| t.parse::<u64>().ok());
     Some(Hit { path, name: name.to_string(), at: at.map_or_else(util::now, |us| us / 1_000_000) })
@@ -170,6 +173,7 @@ mod tests {
         assert_eq!(detection(fd).unwrap(), hit(None, "Win.Trojan.A-1"));
         assert!(detection(r#"{"MESSAGE":"SelfCheck: Database status OK."}"#).is_none());
         assert!(detection(r#"{"MESSAGE":"/x.zip: Heuristics.Encrypted.Zip FOUND"}"#).is_none());
+        assert!(detection(r#"{"MESSAGE":"/memfd:spine (deleted): Win.Trojan.X-1 FOUND"}"#).is_none());
         assert!(detection(r#"{"MESSAGE":[1,2,3]}"#).is_none());
         assert!(detection("not json").is_none());
         assert!(detection(r#"{"MESSAGE":"Infected files: 1"}"#).is_none());

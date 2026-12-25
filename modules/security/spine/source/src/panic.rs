@@ -1522,7 +1522,7 @@ fn show_state(n: &Now) {
     println!("  LIVE        SPINE PANIC LIVE\n  EVERYTHING  SPINE PANIC SHOW");
 }
 
-/// SPINE PANIC [LIVE | TEST | SHOW | OPEN <program>]
+/// SPINE PANIC [LIVE | TEST | SHOW | OPEN <program> | BOOST ON|OFF]
 pub fn command(args: &[String]) -> i32 {
     let paths = Paths::system();
     match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
@@ -1530,9 +1530,10 @@ pub fn command(args: &[String]) -> i32 {
         Some("test") => test(),
         Some("show") => show(&paths),
         Some("open") => open(&paths, &args[1..]),
+        Some("boost") => boost(&paths, args.get(1).map(String::as_str)),
         Some("live") => live(&paths, args.get(1).is_some_and(|a| a == "--stay")),
         Some(_) => {
-            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC LIVE | TEST | SHOW | OPEN <program>");
+            eprintln!("usage: sudo SPINE PANIC   or   SPINE PANIC LIVE | TEST | SHOW | OPEN <program> | BOOST ON|OFF");
             2
         }
     }
@@ -1579,6 +1580,37 @@ fn start(paths: &Paths) -> i32 {
          End it:  sudo SPINE HOLD"
     );
     1
+}
+
+/// OFF: the reading stays light until ON, or until PANIC ends (the folder goes away).
+fn boost(paths: &Paths, what: Option<&str>) -> i32 {
+    let on = match what.map(str::to_ascii_lowercase).as_deref() {
+        Some("on") => true,
+        Some("off") => false,
+        _ => {
+            eprintln!("usage: sudo SPINE PANIC BOOST ON   or   sudo SPINE PANIC BOOST OFF");
+            return 2;
+        }
+    };
+    if !crate::cli::need_root(&format!("PANIC BOOST {}", if on { "ON" } else { "OFF" })) {
+        return 1;
+    }
+    if current(paths).is_none() {
+        println!("PANIC is not on.");
+        return 1;
+    }
+    let file = paths.panic.join("boost-off");
+    let done = if on { fs::remove_file(&file) } else { fs::write(&file, "") };
+    match done {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            eprintln!("spine: {}: {e}", file.display());
+            1
+        }
+        _ => {
+            println!("{}", if on { "BOOST is on: fast while nobody uses the computer, light as soon as you do." } else { "BOOST is off: the reading stays light. What is being read right now is finished first." });
+            0
+        }
+    }
 }
 
 /// Lets a program open although nobody can look into some of its files. Counts for

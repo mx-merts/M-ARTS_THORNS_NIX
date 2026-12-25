@@ -7,9 +7,14 @@ let
   # Who is asked about a file: the same for everything that reads files.
   team = [ "--clamd" clam.settings.LocalSocket "--mounts" cfg.mounts "--max-mb" cfg.maxFileSizeMB "--urls" cfg.urlList ]
     ++ lib.optionals cfg.yara.enable [ "--yara" cfg.yara.socket "--yara-info" cfg.yara.info ];
+  # Everything that examines files shares one part of the processor, next to the part
+  # of the users: see systemd.slices.scanners.
+  slice = "scanners.slice";
+  threads = [ "--threads" clam.settings.MaxThreads ];
   # Reads everything, changes nothing. It gets no other rights than that, because
   # the files it reads can be hostile.
   reader = {
+    Slice = slice;
     IOSchedulingClass = "best-effort";
     IOSchedulingPriority = 7;
     LimitNOFILE = 65536;
@@ -25,7 +30,8 @@ let
     LockPersonality = true;
     MemoryDenyWriteExecute = true;
     RestrictAddressFamilies = [ "AF_UNIX" ];
-    # DAC_READ_SEARCH: every file. SYS_PTRACE: which files a program uses. FOWNER:
+    # It also sees whether somebody uses the keyboard or the mouse, never which key
+    # (pace.rs): then it steps back. DAC_READ_SEARCH: every file. SYS_PTRACE: which files a program uses. FOWNER:
     # read without touching atime. CHOWN: the log stays readable by wheel.
     CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_FOWNER" "CAP_CHOWN" ];
   };
@@ -160,6 +166,16 @@ in
       };
     };
 
+    # If everybody wants the processor, the scanners get a sixth of it and the users the
+    # rest. If nobody else wants it, they get as much as they like. For the gate that
+    # is enough: one file needs one thread. (The slice of the ClamAV module lies inside
+    # system.slice, and a weight there only counts against other services.)
+    systemd.slices.scanners = {
+      description = "Virus scanners";
+      sliceConfig.CPUWeight = 20;
+    };
+    systemd.services.clamav-daemon = lib.mkIf clam.enable { serviceConfig.Slice = lib.mkForce slice; };
+
     # PANIC: reads every file and says what may open (sweep.rs). It opens nothing
     # itself, that is up to spine-panic. When PANIC is over it ends by itself.
     systemd.services.spine-panic-scan = lib.mkIf (clam.enable && cfg.panic.enable) {
@@ -173,7 +189,7 @@ in
       environment.NIX_REMOTE = "daemon";
       serviceConfig = reader // {
         ExecStart = utils.escapeSystemdExecArgs (
-          [ "${spine}/bin/spine" "panic-scan" ] ++ team ++ lib.concatMap (p: [ "--first" p ]) cfg.panic.first
+          [ "${spine}/bin/spine" "panic-scan" ] ++ team ++ threads ++ lib.concatMap (p: [ "--first" p ]) cfg.panic.first
         );
         ReadWritePaths = [ "/var/lib/spine" "/run/spine" ];
         # Not "always": systemd does not look at the condition above again.
@@ -181,8 +197,9 @@ in
         RestartSec = 2;
         TimeoutStopSec = 30;
         Nice = 5;
-        # The desktop stays smooth; the pieces of big files are in memory.
-        MemoryHigh = "3G";
+        # The pieces of big files are in memory. With 3G it was held back all the time
+        # and had to swap (25 Dec 2026).
+        MemoryHigh = "5G";
       };
     };
 
@@ -197,10 +214,10 @@ in
       restartIfChanged = false;
       serviceConfig = reader // {
         Type = "oneshot";
-        ExecStart = utils.escapeSystemdExecArgs ([ "${spine}/bin/spine" "scan-all" ] ++ team);
+        ExecStart = utils.escapeSystemdExecArgs ([ "${spine}/bin/spine" "scan-all" ] ++ team ++ threads);
         Nice = 19;
         IOSchedulingClass = "idle";
-        MemoryHigh = "2G";
+        MemoryHigh = "3G";
       };
     };
 

@@ -41,8 +41,9 @@ use crate::freeze::{self, Outcome, Record, Stopped};
 use crate::look::Look;
 use crate::memory::{Memory, Print};
 use crate::mode::{self, Mode};
+use crate::pace::{Slots, Turn};
 use crate::paths::Paths;
-use crate::scan::{self, Slots};
+use crate::scan;
 use crate::urls::Urls;
 use crate::util;
 use crate::witness::{judge, path_of, ClamAv, Key, Opinion, Verdict, Witness};
@@ -546,7 +547,7 @@ impl Gate {
 
     fn verdict(&self, job: &Job) -> Verdict {
         if job.big || self.strict {
-            return scan::examine(&job.file, &self.witnesses, &self.slots, &|_| self.same(job));
+            return scan::examine(&job.file, &self.witnesses, &self.slots, &|| Turn::Program, &|_| self.same(job));
         }
         // Longer than DEADLINE on purpose: a late answer is still worth knowing.
         let limit = Duration::from_secs(120);

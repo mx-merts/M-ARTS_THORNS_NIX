@@ -32,12 +32,19 @@ pub fn lower(s: &str) -> &'static str {
     GRADES[rank(s).saturating_sub(1).max(1)]
 }
 
+/// Lists made for e-mail: words and addresses of fraudsters.
+pub const PHISHING: &str = "phishing or scam";
+
 /// (grade, plain-words kind) for a signature name.
 pub fn of_signature(name: &str) -> (&'static str, &'static str) {
     let n = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
     if has(&["eicar", "test-signature", "test.file"]) {
         return ("low", "harmless test file");
+    }
+    // These lists do not know a virus, only names that malware likes to use.
+    if has(&["foxhole"]) {
+        return ("medium", "suspicious file name in an archive");
     }
     if has(&["ransom", "filecoder", "cryptolocker"]) {
         return ("high", "ransomware");
@@ -69,7 +76,7 @@ pub fn of_signature(name: &str) -> (&'static str, &'static str) {
         return ("high", "trojan or similar malware");
     }
     if has(&["phish", "scam", "fraud", "spam", "junk"]) {
-        return ("medium", "phishing or scam");
+        return ("medium", PHISHING);
     }
     if n.starts_with("heuristics.") {
         return ("low", "suspicious structure");
@@ -107,6 +114,7 @@ mod tests {
             ("Heuristics.Phishing.Email.SpoofedDomain", "medium"),
             ("Sanesecurity.Phishing.Fake.123.UNOFFICIAL", "medium"),
             ("Heuristics.Encrypted.Zip", "low"),
+            ("Sanesecurity.Foxhole.Zip_SFN1.UNOFFICIAL", "medium"),
             ("SIGNATURE_BASE_HKTL_Mimikatz", "high"),
             ("DITEKSHEN_MALWARE_Win_Asyncrat", "high"),
             ("Porcupine.Something.4711.UNOFFICIAL", "high"), // unknown = high

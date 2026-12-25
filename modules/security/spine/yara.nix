@@ -93,6 +93,7 @@ in
       startLimitIntervalSec = 0;
       serviceConfig = locked // {
         ExecStart = "${spine}/bin/spine yara --lib ${library} --rules ${compiled}.yarc";
+        Slice = "scanners.slice"; # see default.nix
         DynamicUser = true;
         PrivateNetwork = true;
         RestrictAddressFamilies = [ "AF_UNIX" ];
