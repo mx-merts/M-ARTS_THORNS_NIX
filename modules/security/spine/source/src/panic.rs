@@ -289,9 +289,14 @@ fn arriving(began: u64, oldest: Option<u64>, panel: Option<u64>, now: u64, secon
 /// Does it belong to somebody who logs in? Containers use numbers of their own,
 /// but they run in the user's part of the tree.
 fn of_a_user(uids: &[u32], cgroup: &str) -> bool {
-    let person = 1000..30_000; // from 30001 on: builders of Nix, services
-    let slice = cgroup.split("/user-").nth(1).and_then(|r| r.split('.').next()?.parse::<u32>().ok());
-    !uids.is_empty() && !uids.contains(&0) && (uids.iter().all(|u| person.contains(u)) || slice.is_some_and(|u| person.contains(&u)))
+    !uids.is_empty() && !uids.contains(&0) && (uids.iter().all(|u| PERSON.contains(u)) || part_of_a_person(cgroup))
+}
+
+/// From 30001 on: builders of Nix, services. Below 1000: the login screen (sddm).
+const PERSON: std::ops::Range<u32> = 1000..30_000;
+
+fn part_of_a_person(cgroup: &str) -> bool {
+    cgroup.split("/user-").nth(1).and_then(|r| r.split('.').next()?.parse::<u32>().ok()).is_some_and(|u| PERSON.contains(&u))
 }
 
 const USB: &str = "/sys/bus/usb/devices";
@@ -984,11 +989,13 @@ fn to_the_front(of: &[Vec<i32>]) -> String {
 /// gone before anybody can look at it. But its copies stay in its group: the kernel
 /// says "somebody is in there", and nobody was seen. And it can freeze a whole
 /// group at once. Only a group of a user's program in which nothing lives that has
-/// to go on.
+/// to go on. And only of a person: the login screen has groups like these too, nobody
+/// looks at what is in them, and frozen it stays black (25 Dec 2026).
 fn may_freeze_group(group: &str, staying: &[&str]) -> bool {
     let unit = group.rsplit('/').next().unwrap_or("");
     let below = |s: &&&str| **s == group || s.starts_with(&format!("{group}/"));
     group.starts_with("/user.slice/user-")
+        && part_of_a_person(group)
         && !group.contains("/..")
         && (unit.ends_with(".scope") || unit.ends_with(".service"))
         && !unit.starts_with("user@")
@@ -2258,6 +2265,10 @@ mod tests {
         }
         assert!(!may_freeze_group(&app, &[&format!("{app}/inner.scope")]));
         assert!(may_freeze_group(&app, &[&format!("{app}2")]));
+        // 25 Dec 2026: after a restart during PANIC the login screen stayed black.
+        for greeter in ["user@175.service/init.scope", "user@175.service/session.slice/dbus-broker.service", "session-c1.scope"] {
+            assert!(!may_freeze_group(&format!("/user.slice/user-175.slice/{greeter}"), &[]), "{greeter}");
+        }
     }
 
     #[test]

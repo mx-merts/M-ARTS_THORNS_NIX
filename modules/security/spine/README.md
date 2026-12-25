@@ -1,4 +1,4 @@
-# SPINE-0.6.4 — Security Spine
+# SPINE-0.6.5 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -162,7 +162,7 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 | --- | --- |
 | Clean | The program goes on, its windows come back, and it may use the internet |
 | Something was found, or only looks odd | It stays shut, and PANIC asks. By hand: `SPINE SHOW 12`, then `sudo SPINE ALLOW 12` or `sudo SPINE QUARANTINE 12` |
-| A file that is no program mentions the address of a malware site, or a text known from fraud mails (a block list, the cache or history of a browser) | Reported, but the program opens |
+| A file that is no program mentions the address of a malware site, or a text known from fraud mails (a block list, the cache or history of a browser) | Reported once for a file and what it says, but the program opens |
 | Nobody can judge a file (encrypted, packed, a scanner gives up), or a program borrows the name of a part of the desktop | It stays shut, and PANIC asks. By hand: `sudo SPINE PANIC OPEN <program>`. Trust counts for these files as they are now, also next time |
 | Its own file was deleted while it ran | It stays shut until PANIC ends |
 
@@ -175,7 +175,7 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 
 ### It asks
 
-`sudo SPINE PANIC` turns its terminal into a screen with nothing but values: internet, USB, how far it is, how fast, and a line for every program. A program that was read and still stays shut becomes a question below the table (`decide.rs`): which files, why, and what to do.
+`sudo SPINE PANIC` turns its terminal into a screen with nothing but values: internet, USB, how far it is, how fast, and a line for every program. A program that was read and still stays shut becomes a question below the table (`decide.rs`): which files, why, and what to do. Programs with the same files (Firefox and its crash helper) are one question.
 
 | Key | What |
 | --- | --- |
@@ -211,7 +211,7 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 
 **After a restart it is still on.** It is held before the network comes up, and after the login a terminal with this screen opens by itself. Questions that were put off are asked again. While you log in, scripts of THORNS that start the desktop may run, until the panel has been there for 5 seconds.
 
-**If somebody ends SPINE on purpose**, or makes it crash, nothing opens. What is held is held by the kernel, not by a running program. systemd starts SPINE again after a second, as often as it takes, and a hang ends after 20 seconds. The screen says how often it was ended. If somebody opens the internet, it is cut again within 5 seconds and reported. A program that copies itself all the time to get away is frozen with its whole group.
+**If somebody ends SPINE on purpose**, or makes it crash, nothing opens. What is held is held by the kernel, not by a running program. systemd starts SPINE again after a second, as often as it takes, and a hang ends after 20 seconds. The screen says how often it was ended. If somebody opens the internet, it is cut again within 5 seconds and reported. A program that copies itself all the time to get away is frozen with its whole group. Only programs of people are held, never the login screen.
 
 **No way in any more?**
 
@@ -318,4 +318,4 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (170 tests).
+Tests: `cd source && cargo test` (171 tests).

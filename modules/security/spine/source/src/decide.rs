@@ -84,15 +84,15 @@ fn key(parts: &[&str]) -> String {
 }
 
 /// Everything that keeps a program shut, as questions. What nobody can judge is one
-/// question for each program, every find is one of its own.
+/// question for each program, every find is one of its own. Two programs with the same
+/// files (Firefox and its crash helper) are one question.
 fn questions(scan: &Value, wait: f64) -> Vec<Ask> {
     let mut all: Vec<Ask> = Vec::new();
     for p in scan["programs"].as_array().into_iter().flatten().filter(|p| p["state"] == "held") {
         let name = p["name"].as_str().unwrap_or("?");
         let mut put = |kind: &str, why: String, files: Vec<Part>| {
             let virus = matches!(kind, "bad" | "odd" | "mention");
-            let whose = if virus { "" } else { name };
-            let mut id = vec![kind, whose, why.as_str()];
+            let mut id = vec![kind, why.as_str()];
             files.iter().for_each(|f| id.extend([f.path.as_str(), f.print.as_str()]));
             let key = key(&id);
             if let Some(a) = all.iter_mut().find(|a| a.key == key) {
@@ -555,6 +555,10 @@ mod tests {
             ("game".into(), 1, false, true, false),
         ]);
         assert_eq!(q[1].why, "cannot be read (packed or encrypted)");
+        // The same files, the same question.
+        let two = json!({"programs": [held("crashhelper", firefox[..2].to_vec()), held("firefox", firefox[..2].to_vec())]});
+        let two = questions(&two, 9.0);
+        assert_eq!((two.len(), two[0].programs.join("+"), &two[0].key), (1, "crashhelper+firefox".into(), &q[1].key));
         // Another file, another question: an old answer does not count for it.
         let more = json!({"programs": [held("firefox", w.closed(&["a", "b", "c"]))]});
         assert_ne!(questions(&more, 9.0)[0].key, q[1].key);

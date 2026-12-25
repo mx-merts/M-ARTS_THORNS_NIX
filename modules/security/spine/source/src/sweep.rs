@@ -557,7 +557,8 @@ impl Sweep {
             sha256: Some(sha256.clone()),
             at: util::now(),
         };
-        let id = match self.hub.threat(&t) {
+        let says_only = !odd && only_words(&says) && !scan::is_program(file);
+        let id = match if says_only { self.hub.mention(&t) } else { self.hub.threat(&t) } {
             Ok(Recorded::New(i) | Recorded::NowHeld(i) | Recorded::Known(i)) => i,
             Ok(Recorded::Dropped) => 0,
             Err(e) => {
@@ -568,7 +569,7 @@ impl Sweep {
         let what = format!("{kind} ({})", says.first().map_or("", |(_, n)| n));
         let kind = match odd {
             true => Kind::Odd,
-            false if only_words(&says) && !scan::is_program(file) => Kind::Mention,
+            false if says_only => Kind::Mention,
             false => Kind::Bad,
         };
         let p = Problem { id, grade, sha256, ..self.problem(kind, &path, what, Some(print), m.size()) };

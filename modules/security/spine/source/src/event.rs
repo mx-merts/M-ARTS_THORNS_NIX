@@ -223,6 +223,18 @@ impl Hub {
         }
     }
 
+    /// Words in a file that is no program, like a list or the history of a shell: such
+    /// a file changes all the time. Once for a file and what it says is enough.
+    pub fn mention(&self, t: &Threat) -> io::Result<Recorded> {
+        let known = threats(&read_events(&self.paths.events).unwrap_or_default()).into_iter().rev().find(|old| {
+            old.id > 0
+                && Some(old.path.as_str()) == t.path.as_deref()
+                && old.says.iter().any(|(_, n)| t.says.iter().any(|(_, m)| m == n))
+                && !matches!(old.status.as_str(), "quarantined" | "deleted")
+        });
+        known.map_or_else(|| self.threat(t), |old| Ok(Recorded::Known(old.id)))
+    }
+
     /// Records a threat once. Two services can meet the same file (the gate and
     /// ClamAV's own scanner), so the log decides whether it is already known.
     pub fn threat(&self, t: &Threat) -> io::Result<Recorded> {
@@ -594,6 +606,21 @@ mod tests {
         // Cleared and back again: a new entry.
         gate.set_status(2, "cleared", "x", None).unwrap();
         assert_eq!(gate.threat(&virus("/d/b.exe", true)).unwrap(), Recorded::New(4));
+    }
+
+    #[test]
+    fn a_mention_is_told_once() {
+        let p = Paths::temp("mention");
+        let hub = Hub::new(p.clone());
+        let says = |name: &str, sum: char| Threat { says: vec![("ClamAV".into(), name.into())], sha256: Some(sum.to_string().repeat(64)), ..virus("/home/me/.zsh_history", false) };
+        assert_eq!(hub.mention(&says("Phishing.1", 'a')).unwrap(), Recorded::New(1));
+        // The history grows, and says the same. Dealt with: also then.
+        assert_eq!(hub.mention(&says("Phishing.1", 'b')).unwrap(), Recorded::Known(1));
+        hub.set_status(1, "cleared", "x", None).unwrap();
+        assert_eq!(hub.mention(&says("Phishing.1", 'c')).unwrap(), Recorded::Known(1));
+        // Something else is news, and a real find is one every time the content changes.
+        assert_eq!(hub.mention(&says("Phishing.2", 'c')).unwrap(), Recorded::New(2));
+        assert_eq!(hub.threat(&says("Phishing.2", 'd')).unwrap(), Recorded::New(3));
     }
 
     #[test]
