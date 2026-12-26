@@ -30,6 +30,8 @@ pub struct Paths {
     pub panic_on: PathBuf,
     /// Exists once this boot has said which mode it goes on with.
     pub greeted: PathBuf,
+    /// Where SKIN writes what it knows (skin.rs).
+    pub skin: PathBuf,
     /// Requests of the gate: move this threat into quarantine (FIX).
     pub fix: PathBuf,
     /// Exists after FIX has stopped itself.
@@ -66,6 +68,7 @@ impl Paths {
             mode: dir.join("mode"),
             panic_on: dir.join("panic-on"),
             greeted: run.join("greeted"),
+            skin: PathBuf::from("/run/skin"),
             fix: run.join("fix"),
             fix_stopped: dir.join("fix-stopped"),
             frozen: run.join("frozen"),
@@ -101,6 +104,7 @@ impl Paths {
             mode: dir.join("mode"),
             panic_on: dir.join("panic-on"),
             greeted: dir.join("greeted"),
+            skin: dir.join("skin"),
             fix: dir.join("fix"),
             fix_stopped: dir.join("fix-stopped"),
             frozen: dir.join("frozen"),

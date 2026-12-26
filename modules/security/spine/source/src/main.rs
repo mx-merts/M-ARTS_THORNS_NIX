@@ -56,6 +56,7 @@ mod quarantine;
 mod scan;
 mod screen;
 mod state;
+mod skin;
 mod store;
 mod sweep;
 mod urls;

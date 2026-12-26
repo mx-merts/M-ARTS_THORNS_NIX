@@ -36,7 +36,7 @@ fn describe(l: Layer, lv: &Live) -> (bool, String, String) {
             Warp::Connected => (true, "WARP connected".into(), "everything goes through Cloudflare".into()),
             Warp::Connecting => (false, "WARP connecting".into(), "network may block WARP".into()),
             Warp::Disconnected => (false, "WARP disconnected".into(), "sudo SKIN SEAL TUN".into()),
-            Warp::Missing => (false, "warp-svc not answering".into(), "systemctl status warp-svc".into()),
+            Warp::Missing => (false, "warp-svc not answering".into(), "systemctl status cloudflare-warp".into()),
         },
         (Layer::Tun, _) => (true, "withdrawn".into(), format!("WARP {}", if lv.warp == Warp::Connected { "still up" } else { "off" })),
         (Layer::Ks, Mode::Seal) => (true, "armed".into(), "nothing leaves outside the tunnel".into()),
@@ -61,16 +61,25 @@ fn since_text(t: u64) -> String {
     if t == 0 { "since boot".into() } else { format!("since {}", sys::clock(t)) }
 }
 
+/// The word at the top. Asked for SEAL is not sealed yet: until 0.2.4 it said SEALED above
+/// a tunnel that was down.
+fn headline(whole: Option<Mode>, works: &[bool]) -> (String, Role, &'static str) {
+    let ok = works.iter().filter(|w| **w).count();
+    match whole {
+        Some(Mode::Seal) if ok < works.len() => (format!("NOT SEALED   {ok} of {} layers work", works.len()), Role::Bad, "✖"),
+        Some(m) => (m.state_word().into(), Paint::mode_role(m), m.symbol()),
+        None => ("CUSTOM".into(), Role::Custom, "◆"),
+    }
+}
+
 pub fn status(pt: &Paint) -> String {
     let lv = live();
     let mut out = vec![
         format!(" {} {} {}", pt.title(), pt.c(Role::Strong, VERSION), pt.c(Role::Dim, "── NETWORK MEMBRANE")),
         String::new(),
     ];
-    let (word, role, sym) = match lv.st.whole() {
-        Some(m) => (m.state_word(), Paint::mode_role(m), m.symbol()),
-        None => ("CUSTOM", Role::Custom, "◆"),
-    };
+    let works: Vec<bool> = Layer::ALL.into_iter().map(|l| describe(l, &lv).0).collect();
+    let (word, role, sym) = headline(lv.st.whole(), &works);
     let since = lv.st.since.iter().copied().max().unwrap_or(0);
     let mut line = format!(" {}  {}   {}", pt.c(Role::Dim, "STATE  "), pt.c(role, &format!("{sym} {word}")), pt.c(Role::Dim, &since_text(since)));
     if let Some((m, deadline)) = lv.st.timer {
@@ -196,5 +205,19 @@ fn watcher_saw() -> String {
     match (f.first().and_then(|t| t.parse::<u64>().ok()), f.get(1), f.get(2)) {
         (Some(t), Some(w), Some(said)) => format!("{} · {}s ago · {said}", w.to_lowercase(), sys::now().saturating_sub(t)),
         _ => "not checked (TUNNEL not sealed or no network)".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_only_if_every_layer_works() {
+        let word = |whole, works: &[bool]| headline(whole, works).0;
+        assert_eq!(word(Some(Mode::Seal), &[true; 5]), "SEALED");
+        assert_eq!(word(Some(Mode::Seal), &[true, false, true, true, true]), "NOT SEALED   4 of 5 layers work");
+        assert_eq!(word(Some(Mode::Sever), &[true, false, true, true, true]), Mode::Sever.state_word());
+        assert_eq!(word(None, &[false; 5]), "CUSTOM");
     }
 }

@@ -270,6 +270,31 @@ pub fn thorns_unit(rules: &Rules, unit: &str, uid: u32) -> bool {
     unit_names(unit).iter().any(there) && own_unit(rules, unit, uid).is_empty()
 }
 
+/// The small services of THORNS itself: they watch the hardware and tell what SPINE and SKIN
+/// have to say.
+const OURS: [(&str, &str); 5] =
+    [("nerv-watch.service", "nerv-"), ("nerv-notify.service", "nerv-"), ("skin-notify.service", "skin-"), ("spine-notify.service", "spine-"), ("spine-decoys.service", "spine-")];
+
+/// The name of the package a file comes from, without its fingerprint: "nerv-0.0.5".
+fn package_name(file: &Path) -> Option<String> {
+    Some(package(file)?.file_name()?.to_str()?.split_once('-')?.1.to_string())
+}
+
+/// Is it a part of one of these? The name proves nothing, and a user can move any program
+/// into the group of such a service. So the service has to be the one THORNS has written
+/// down, and the program (or the script it runs) from that package, or started by it. The
+/// caller has made sure that it is a program of THORNS at all.
+pub fn is_ours(rules: &Rules, unit: &str, uid: u32, p: &Proc) -> bool {
+    let Some((_, own)) = OURS.iter().find(|(u, _)| *u == unit) else { return false };
+    let own_file = |f: &Path| package_name(f).is_some_and(|n| n.starts_with(own)) && rules.leads_home(f);
+    let part = |q: &Proc| match runs_others(q) {
+        true => q.args().first().filter(|a| a.starts_with('/')).and_then(|a| fs::canonicalize(a).ok()).is_some_and(|f| own_file(&f)) && !told_foreign(rules, q),
+        false => q.exe().is_some_and(|f| own_file(&f)),
+    };
+    let started_by_it = || !runs_others(p) && Proc::read(p.parent).is_some_and(|up| part(&up));
+    (part(p) || started_by_it()) && thorns_unit(rules, unit, uid)
+}
+
 /// A helper that the user's systemd runs whenever it reads its services again; until it
 /// is done nothing can be started. A user can bring his own: those are not from THORNS.
 pub fn is_generator(rules: &Rules, unit: &str, p: &Proc) -> bool {
@@ -369,6 +394,16 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let p = Proc::read(c.id() as i32).unwrap();
         (c, p)
+    }
+
+    #[test]
+    fn a_name_alone_is_no_service_of_thorns() {
+        let r = Rules::default();
+        assert_eq!(package_name(Path::new("/nix/store/n85sh40ncvzy23i7ngcrzhwffvigq9pv-nerv-0.0.5/bin/NERV")).as_deref(), Some("nerv-0.0.5"));
+        assert_eq!(package_name(Path::new("/tmp/nerv-0.0.5/bin/NERV")), None);
+        let (mut c, p) = child("sleep", &["5"]);
+        assert!(!is_ours(&r, "nerv-watch.service", 1000, &p) && !is_ours(&r, "app-x.service", 1000, &p));
+        let _ = (c.kill(), c.wait());
     }
 
     #[test]

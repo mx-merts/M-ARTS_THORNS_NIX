@@ -155,7 +155,9 @@ pub fn summary(c: &Paint, n: &Now, width: usize) -> Vec<String> {
         String::new(),
     ];
     out.push(if v["net"] == true && v["talking"] == true {
-        row(c, "INTERNET", YELLOW, "LIMITED", "only for the open programs below")
+        row(c, "INTERNET", YELLOW, "LIMITED", "only for the open programs below, through the tunnel")
+    } else if let (true, Some(why)) = (v["net"] == true, v["waits"].as_str()) {
+        row(c, "INTERNET", YELLOW, "WAITS", &format!("for WARP: {}   sudo SKIN shows more", printable(why)))
     } else if v["net"] == true {
         let tried = if n.attempts > 0 { format!(" ({} packets tried)", n.attempts) } else { String::new() };
         row(c, "INTERNET", RED, "CUT", &format!("nothing goes out, nothing comes in{tried}"))
@@ -713,6 +715,7 @@ fn page(c: &Paint, n: &Now, view: &View, blink: bool, width: usize, height: usiz
     };
     match (v["net"] == true, v["talking"] == true) {
         (true, true) => two("INTERNET", YELLOW, "LIMITED", "SCAN", code, &scan, &line),
+        (true, false) if v["waits"].is_string() => two("INTERNET", YELLOW, "WAITS FOR WARP", "SCAN", code, &scan, &line),
         (true, false) => two("INTERNET", RED, "CUT", "SCAN", code, &scan, &line),
         _ => two("INTERNET", "1;97;41", "NOT CUT", "SCAN", code, &scan, &line),
     }
@@ -947,6 +950,9 @@ mod tests {
         assert!(summary(&c, &done, 80).join("\n").contains("DONE      all 1,234,567 files"));
         assert!(!all.contains("WAS ENDED"));
         let mut n = now();
+        n.on["waits"] = json!("WARP connecting");
+        let all = summary(&c, &n, 80).join("\n");
+        assert!(all.contains("WAITS") && all.contains("for WARP: WARP connecting"));
         n.on["net"] = json!(false);
         n.on["ended"] = json!(2);
         let all = summary(&c, &n, 80).join("\n");

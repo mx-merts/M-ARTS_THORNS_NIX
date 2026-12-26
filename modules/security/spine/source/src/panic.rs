@@ -50,6 +50,7 @@ use crate::gate::{program_of, tell_systemd};
 use crate::mode::{self, Mode};
 use crate::paths::Paths;
 use crate::screen::{self, Act, End, Now};
+use crate::skin::{self, Tunnel};
 use crate::util::{self, printable};
 use crate::who::{self, named_files, runs_others, Rules};
 use serde_json::{json, Value};
@@ -98,26 +99,42 @@ const NETWORK: [&str; 5] = [
 /// Everything that belongs to it was read, and nothing was found.
 const EXAMINED: &str = "was read";
 
+/// The tunnel (WARP) always keeps its line, or it would not stand when somebody needs it.
+/// Nothing can use it: what a program sends into the tunnel is stopped here as well.
+///
+/// `there`: the groups of `NETWORK` that exist. `sets`: the addresses of WARP (skin.rs).
+/// `network`: a program was read and may talk soon, so names have to work.
 /// `open`: groups of programs that may talk. Without any, nobody may.
-fn firewall(open: &BTreeSet<String>) -> String {
-    let group = |g: &String| {
+fn firewall(there: &[&str], sets: &[(String, String)], network: bool, open: &BTreeSet<String>) -> String {
+    let group = |g: &str, more: &str| {
         let g = g.trim_start_matches('/');
-        format!("    socket cgroupv2 level {} \"{g}\" accept\n", g.split('/').count())
+        format!("    socket cgroupv2 level {} \"{g}\" {more}accept\n", g.split('/').count())
     };
-    let (mut out, mut back) = (String::new(), "");
-    if !open.is_empty() {
-        let network = NETWORK.iter().map(|s| s.to_string()).filter(|g| Path::new(GROUPS).join(&g[1..]).exists());
-        out = network.chain(open.iter().cloned()).map(|g| group(&g)).collect();
-        // Neighbours in the own network, which IPv6 asks for by itself.
-        out += "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n";
-        back = "    ct state established,related accept\n    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n";
+    const ANSWER: &str = "ct state established,related ";
+    let (mut lists, mut out, mut back) = (String::new(), String::new(), String::new());
+    for g in there.iter().filter(|g| network || **g == NETWORK[0]) {
+        out += &group(g, "");
+        back += &group(g, ANSWER);
     }
+    for (name, line) in sets {
+        let (family, port) = (if name.ends_with('6') { "ip6" } else { "ip" }, if name == "warpcheck4" { "tcp dport 80 " } else { "" });
+        lists += &format!("  {line}\n");
+        out += &format!("    meta skuid 0 {family} daddr @{name} {port}accept\n");
+        back += &format!("    {family} saddr @{name} {ANSWER}accept\n");
+    }
+    out.extend(open.iter().map(|g| group(g, "")));
+    // Neighbours in the own network, which IPv6 asks for by itself.
+    out += "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n";
+    if !open.is_empty() {
+        back = format!("    {ANSWER}accept\n");
+    }
+    back += "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n";
     format!(
         "table inet spine_panic
 delete table inet spine_panic
 table inet spine_panic {{
   counter tried {{ }}
-  chain out {{
+{lists}  chain out {{
     type filter hook output priority filter; policy drop;
     oifname \"lo\" accept
 {out}    counter name tried reject with icmpx admin-prohibited
@@ -164,6 +181,8 @@ struct Program {
     hand: bool,
     /// Belongs to a service of THORNS that nobody has changed.
     service: bool,
+    /// A small service of THORNS itself, like NERV (who.rs).
+    ours: bool,
     /// Reads the services of the user again, for his systemd.
     generator: bool,
     /// Was told to run something that does not come from THORNS.
@@ -200,6 +219,9 @@ fn stays(p: &Program) -> Option<&'static str> {
     }
     if p.generator {
         return Some("desktop");
+    }
+    if p.ours && !p.loads {
+        return Some("part of THORNS");
     }
     if p.script == Some(false) {
         return if p.hand { Some("shell") } else { examined };
@@ -426,6 +448,7 @@ impl Look {
                 caller: caller.has(&p),
                 runner,
                 service,
+                ours: known && who::is_ours(rules, &unit, uid, &p),
                 generator,
                 loads,
                 slice,
@@ -863,8 +886,68 @@ fn note(paths: &Paths, file: &str, line: &str) -> io::Result<()> {
     writeln!(OpenOptions::new().create(true).append(true).open(paths.panic.join(file))?, "{line}")
 }
 
-fn cut_the_net(open: &BTreeSet<String>) -> Result<(), String> {
-    let rules = firewall(open);
+/// The internet, as it is now.
+#[derive(Default)]
+struct Line {
+    /// The rules that hold, and which groups they were made for: a service that starts
+    /// again has a new group with the old name.
+    rules: Option<(String, Vec<u64>)>,
+    /// The first program was read.
+    network: bool,
+    open: BTreeSet<String>,
+    /// Why nobody may talk yet, although somebody was read.
+    waits: Option<String>,
+    trouble: String,
+}
+
+impl Line {
+    /// Makes the rules fit. `read`: the groups of all programs that were read.
+    /// Gives what is worth a line.
+    fn follow(&mut self, paths: &Paths, read: BTreeSet<String>) -> Vec<String> {
+        let mut lines = Vec::new();
+        let network = self.network || !read.is_empty();
+        let tunnel = if network { skin::tunnel(&paths.skin, util::now()) } else { Tunnel::Ready };
+        let open = if tunnel == Tunnel::Ready { read } else { BTreeSet::new() };
+        let there: Vec<(&str, u64)> = NETWORK.iter().filter_map(|g| Some((*g, fs::metadata(Path::new(GROUPS).join(&g[1..])).ok()?.ino()))).collect();
+        let names: Vec<&str> = there.iter().map(|(g, _)| *g).collect();
+        let now = (firewall(&names, &skin::warp_sets(&paths.skin), network, &open), there.iter().map(|(_, i)| *i).collect::<Vec<_>>());
+        if self.rules.as_ref() != Some(&now) {
+            // The lists of SKIN are a help, not a condition.
+            if let Err(e) = cut_the_net(&now.0).or_else(|_| cut_the_net(&firewall(&names, &[], network, &open))) {
+                if self.rules.is_none() {
+                    // Whatever is wrong with the exceptions: first of all it has to be cut.
+                    let bare = firewall(&[], &[], false, &BTreeSet::new());
+                    self.rules = cut_the_net(&bare).is_ok().then(|| (bare, Vec::new()));
+                }
+                if e != self.trouble {
+                    lines.push(format!("the rules for the internet could not be loaded: {}", e.lines().next().unwrap_or("")));
+                    self.trouble = e;
+                }
+                return lines;
+            }
+            self.rules = Some(now);
+            self.trouble.clear();
+        }
+        if network && !self.network {
+            // SKIN looks at this one: from now on names and WARP have to work again.
+            let _ = fs::write(paths.panic.join("net"), "");
+            self.network = true;
+        }
+        let waits = if let Tunnel::Waits(why) = tunnel { Some(why) } else { None };
+        match (&waits, self.waits.is_some()) {
+            (Some(why), false) => lines.push(format!("the internet waits for the tunnel: {why}")),
+            (None, true) => lines.push("the tunnel stands".into()),
+            _ => {}
+        }
+        if self.open.is_empty() && !open.is_empty() {
+            lines.push("opened the internet, only for programs that were read".into());
+        }
+        (self.waits, self.open) = (waits, open);
+        lines
+    }
+}
+
+fn cut_the_net(rules: &str) -> Result<(), String> {
     let load = |rules: &str| {
         let mut c = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
         c.stdin.take().map_or(Ok(()), |mut i| i.write_all(rules.as_bytes()))?;
@@ -873,7 +956,7 @@ fn cut_the_net(open: &BTreeSet<String>) -> Result<(), String> {
     };
     // "reject" only makes commands give up at once; without it, it is cut as well.
     let plain: String = rules.lines().filter(|l| !l.contains("reject")).map(|l| format!("{l}\n")).collect();
-    load(&rules).or_else(|_| load(&plain)).map_err(|e| e.to_string())
+    load(rules).or_else(|_| load(&plain)).map_err(|e| e.to_string())
 }
 
 /// How many packets wanted to go out? None = the table is gone.
@@ -1284,30 +1367,12 @@ impl Findings {
 }
 
 /// Lets go on what was read and is clean: the internet first, then the programs, then
-/// their windows. `talking`: who may talk already. `trouble`: why the internet cannot be
+/// their windows. `line`: who may talk already, and why the internet cannot be
 /// opened, told once. A new part of a program that is open already is not worth a line.
-fn let_go(paths: &Paths, look: &Look, done: &mut HashSet<(i32, u64)>, talking: &mut BTreeSet<String>, trouble: &mut String, windows: &mpsc::Sender<Windows>) -> Vec<String> {
+fn let_go(paths: &Paths, look: &Look, done: &mut HashSet<(i32, u64)>, line: &mut Line, windows: &mpsc::Sender<Windows>) -> Vec<String> {
     let go: Vec<&(Proc, Program, Option<&'static str>)> = look.all.iter().filter(|(_, _, why)| *why == Some(EXAMINED)).collect();
     let groups: BTreeSet<String> = go.iter().map(|(_, w, _)| w.group.clone()).filter(|g| plain(g) && Path::new(GROUPS).join(g.trim_start_matches('/')).exists()).collect();
-    let mut lines = Vec::new();
-    if groups != *talking {
-        match cut_the_net(&groups) {
-            Ok(()) => {
-                if talking.is_empty() {
-                    // SKIN looks at this one: from now on WARP has to work again.
-                    let _ = fs::write(paths.panic.join("net"), "");
-                    lines.push("opened the internet, only for programs that were read".into());
-                }
-                *talking = groups;
-                trouble.clear();
-            }
-            Err(e) if e != *trouble => {
-                lines.push(format!("the internet could not be opened for them: {}", e.lines().next().unwrap_or("")));
-                *trouble = e;
-            }
-            Err(_) => {}
-        }
-    }
+    let mut lines = line.follow(paths, groups);
     let mut programs: BTreeMap<&str, Vec<Stopped>> = BTreeMap::new();
     for (p, w, _) in go.iter().filter(|(p, ..)| p.state == 'T' && done.contains(&(p.pid, p.start))) {
         programs.entry(&w.program).or_default().push(Stopped { pid: p.pid, start: p.start, name: w.name.clone() });
@@ -1463,12 +1528,17 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
 
     let mut findings = Findings::default();
     findings.read(paths);
-    let (mut talking, mut trouble) = (BTreeSet::new(), String::new());
+    let mut line = Line { network: paths.panic.join("net").exists(), ..Line::default() };
     // 1. Who talks to whom? In a moment nobody does.
     let talk = if before.is_none() { talks() } else { Vec::new() };
     step(format!("wrote down {} connections", talk.iter().filter(|t| !t.waits).count()));
     // 2. The net first: what is out cannot be taken back.
-    let net = if before.is_some() && attempts().is_some() { Ok(()) } else { cut_the_net(&talking) };
+    let net = if before.is_some() && attempts().is_some() {
+        Ok(())
+    } else {
+        line.follow(paths, BTreeSet::new());
+        if line.rules.is_some() { Ok(()) } else { Err(line.trouble.clone()) }
+    };
     match &net {
         Ok(()) => step("cut the internet, in both directions".into()),
         Err(e) => notes.push(format!("the internet is NOT cut: {e}")),
@@ -1621,7 +1691,7 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
             release(&look, &mut done);
             release_others(&new, &look, &mut done);
             // The internet first: a program that finds none may give up.
-            for w in let_go(paths, &look, &mut done, &mut talking, &mut trouble, &windows) {
+            for w in let_go(paths, &look, &mut done, &mut line, &windows) {
                 if !w.starts_with("opened ") || seen.insert(w.clone()) {
                     diary.write(&w);
                 }
@@ -1661,7 +1731,7 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
             let _ = windows.send(Windows::Hide(of));
         }
         write_programs(paths, &look, &mut standing);
-        let opened = let_go(paths, &look, &mut done, &mut talking, &mut trouble, &windows);
+        let opened = let_go(paths, &look, &mut done, &mut line, &windows);
         for w in &opened {
             if !w.starts_with("opened ") || seen.insert(w.clone()) {
                 diary.write(w);
@@ -1670,9 +1740,9 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
         // The lists on the screen: after a login everything is different.
         if !new.is_empty() || !opened.is_empty() || round % 10 == 0 {
             let (stopped, frozen, goes) = (json!(look.count(true)), json!(look.frozen()), json!(look.goes()));
-            let talks = json!(!talking.is_empty());
-            if (&on["stopped"], &on["frozen"], &on["goes"], &on["talking"]) != (&stopped, &frozen, &goes, &talks) {
-                (on["stopped"], on["frozen"], on["goes"], on["talking"]) = (stopped, frozen, goes, talks);
+            let (talks, waits) = (json!(!line.open.is_empty()), json!(line.waits));
+            if (&on["stopped"], &on["frozen"], &on["goes"], &on["talking"], &on["waits"]) != (&stopped, &frozen, &goes, &talks, &waits) {
+                (on["stopped"], on["frozen"], on["goes"], on["talking"], on["waits"]) = (stopped, frozen, goes, talks, waits);
                 if let Err(e) = save(paths, &on) {
                     eprintln!("spine panic: {e}");
                 }
@@ -1695,7 +1765,7 @@ fn hold_everything(paths: &Paths) -> io::Result<Never> {
                 Some(n) => drop(fs::write(paths.panic.join("attempts"), n.to_string())),
                 // Only root can do that.
                 None => {
-                    let again = cut_the_net(&talking);
+                    let again = line.rules.as_ref().map_or_else(|| Err(line.trouble.clone()), |(r, _)| cut_the_net(r));
                     diary.write(if again.is_ok() { "somebody opened the internet, cut it again" } else { "the internet is OPEN and cannot be cut" });
                     hub.emit("high", "spine", "Somebody opened the internet during PANIC", if again.is_ok() { "It is cut again." } else { "It could NOT be cut again." }, Some(("panic-net", 60)));
                 }
@@ -2238,11 +2308,23 @@ mod tests {
 
     #[test]
     fn only_groups_that_were_read_may_talk() {
-        let none = firewall(&BTreeSet::new());
+        let nobody = BTreeSet::new();
+        let none = firewall(&[], &[], false, &nobody);
         assert!(!none.contains("cgroupv2") && !none.contains("ct state") && none.contains("policy drop"));
         let g = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@1.service".to_string();
-        let open = firewall(&BTreeSet::from([g.clone()]));
+        let open = firewall(&NETWORK, &[], true, &BTreeSet::from([g.clone()]));
         assert!(open.contains("socket cgroupv2 level 5 \"user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox@1.service\" accept"), "{open}");
+        // From the first moment on the tunnel keeps its line, and it alone: also what comes
+        // in is for nobody else.
+        let sets = [("warp4".to_string(), "set warp4 { type ipv4_addr; elements = { 162.159.198.1 } }".to_string())];
+        let first = firewall(&NETWORK, &sets, false, &nobody);
+        assert_eq!(first.matches("cgroupv2").count(), 2, "{first}");
+        assert!(first.contains("cloudflare-warp.service\" accept") && first.contains("cloudflare-warp.service\" ct state established,related accept"));
+        assert!(first.contains("    meta skuid 0 ip daddr @warp4 accept") && first.contains("  set warp4 {"));
+        assert!(!first.contains("    ct state established,related accept") && first.matches("policy drop").count() == 3);
+        // Somebody was read, the tunnel does not stand: names work, programs wait.
+        let waits = firewall(&NETWORK, &sets, true, &nobody);
+        assert!(waits.contains("dnscrypt-proxy.service") && !waits.contains("user.slice") && !waits.contains("    ct state established,related accept"));
         // The last word is still no.
         assert!(open.find("cgroupv2") < open.find("reject") && open.matches("policy drop").count() == 3);
         assert!(plain(&g) && plain("/user.slice/a\\x2db.scope"));

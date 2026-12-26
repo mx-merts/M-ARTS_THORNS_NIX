@@ -1,4 +1,4 @@
-# SKIN-0.2.4 — Network Membrane
+# SKIN-0.2.5 — Network Membrane
 
 > THORNS'un derisi: dış dünyayla aradaki zar. Ağ güvenliğinin bütün katmanlarını tek komutla sıkar ya da gevşetir. SPINE güvenliği izler, NERV donanımı; SKIN ağı.
 
@@ -89,9 +89,10 @@ Kendi kanalı var (SPINE ve NERV'den bağımsız). Gönderdikleri:
 
 - `SEALED ── 5 of 5 layers` · `SEVERED ── <ağ>` · `ROTTEN ── <ağ>` — bütün deri değişince
 - `KILLSWITCH ROTTED`, `DNS TUNNEL SEVERED` — tek katman değişince
-- `TUNNEL KICKED` — WARP 30 sn'dir yok, bekçi onu bir kez kesip yeniden bağladı (açılışta takılan WARP'ı böyle kurtarır)
+- `TUNNEL KICKED` — WARP 30 sn'dir yok, bekçi onu kesip yeniden bağladı (açılışta takılan WARP'ı böyle kurtarır). Yetmezse 90. ve 210. saniyede, sonra 5 dakikada bir sessizce yeniden dener (0.2.5)
 - `TUNNEL SEVERED` — WARP 15 sn'dir yok (ekranda kalır); `TUNNEL ROTTING` — 5 dk'dır yok; `TUNNEL SEALED` — geri geldi. Bildirimde warp-cli'nin ne dediği de yazar; bekçinin WARP hakkında son gördüğü: `SKIN TUN` → WATCHER
-- `HELD BY SPINE PANIC` / `SPINE LETS THE INTERNET BACK` — SPINE interneti bilerek kesti. Bu sürede WARP ve DNS alarmı yok, `TUNNEL KICKED` hakkı da harcanmaz; kill switch kapalı tutmaya devam eder. İnternet geri gelince (PANIC bitince ya da ilk program açılınca) WARP hemen yeniden bağlanır, 30 saniye beklenmez, ve her şey baştan sayılır (0.2.4)
+- `HELD BY SPINE PANIC` / `SPINE LETS THE INTERNET BACK` — SPINE programların internetini bilerek kesti. Bu sürede WARP ve DNS alarmı yok; kill switch kapalı tutmaya devam eder. WARP'ın kendi hattı PANIC'te kesilmez (SPINE 0.6.9), bu yüzden tünel ayakta kalır; yine de kopmuşsa internet geri gelince hemen yeniden bağlanır, 30 saniye beklenmez. SKIN, tünelin durumunu 3 saniyede bir `/run/skin/tunnel` dosyasına yazar: SPINE PANIC'te okunan programlara internet, ancak burada `ready` yazınca verilir (tüneli `SEVER TUN` ile kendin kapattıysan da `ready` yazar)
+- `sudo SKIN` ekranında `NOT SEALED   4 of 5 layers work` — SEAL istendi ama bir katman çalışmıyor. 0.2.4'e kadar tünel kopukken de `SEALED` yazıyordu
 - `DNS SEVERED` / `DNS SEALED` — şifreli DNS cevap vermiyor / yine veriyor
 - `KILLSWITCH SEVERED` / `KILLSWITCH SEALED` — kurallar yüklenemedi / yine yüklendi
 - `SEVER EXPIRED ── SEALED` — zamanlayıcı doldu, deri kendiliğinden kapandı

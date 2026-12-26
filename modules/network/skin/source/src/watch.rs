@@ -4,7 +4,8 @@
 //!   - seals the membrane when a SEVER / ROT timer runs out
 //!   - watches the tunnel and DNS, reports a new network
 //!   - reminds while the kill switch is off by hand (it has no timer)
-//!   - waits while SPINE PANIC has cut the internet on purpose
+//!   - waits while SPINE PANIC has cut the internet on purpose, and tells it whether the
+//!     tunnel stands (/run/skin/tunnel): before that PANIC lets no program talk
 //!
 //! Every finding becomes an event for the user's notifier.
 
@@ -20,6 +21,10 @@ const TICK_MS: u64 = 3000;
 /// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
 const KS_FIRST_S: u64 = 30 * 60;
 const KS_EVERY_S: u64 = 60 * 60;
+/// WARP is down for so long: disconnect and connect, and again after that. Once was not
+/// always enough (26 Dec 2026: it did not find its way back during SPINE PANIC).
+const KICKS_S: [u64; 3] = [30, 90, 210];
+const KICK_EVERY_S: u64 = 300;
 /// Exists while SPINE PANIC holds the computer (modules/security/spine/panic.rs).
 const PANIC: &str = "/run/spine/panic";
 /// Exists as soon as PANIC lets the first program talk again.
@@ -34,14 +39,15 @@ struct Watch {
     tun_down_since: Option<Instant>,
     tun_severed: bool,
     tun_rotting: bool,
-    tun_kicked: bool,
+    tun_kicks: u32,
     dns_fails: u32,
     dns_severed: bool,
     last_dns_check: Option<Instant>,
     ks_off_seen: Option<Instant>,
     ks_reminded: Option<Instant>,
     panic: bool,
-    /// The internet has just come back after PANIC: WARP still sits on a dead tunnel.
+    /// The internet has just come back after PANIC. PANIC leaves WARP its line, but if it
+    /// has lost its way nevertheless, nobody waits 30 seconds.
     wake: bool,
 }
 
@@ -56,20 +62,44 @@ impl Watch {
             self.tun_down_since = None;
             self.tun_severed = false;
             self.tun_rotting = false;
-            self.tun_kicked = false;
+            self.tun_kicks = 0;
             self.dns_fails = 0;
             self.dns_severed = false;
             self.last_dns_check = None;
         }
         let told = match (self.panic, panic) {
             (false, true) => Some(("HELD BY SPINE PANIC", "internet cut on purpose · kill switch stays · ends with: sudo SPINE HOLD")),
-            (true, false) => Some(("SPINE LETS THE INTERNET BACK", "WARP reconnects now · kill switch holds the traffic until then")),
+            (true, false) => Some(("SPINE LETS THE INTERNET BACK", "only through the tunnel · kill switch holds everything else")),
             _ => None,
         };
         self.wake |= self.panic && !panic;
         self.panic = panic;
         told
     }
+}
+
+/// How often should it have been kicked by now?
+fn kicks_due(down_s: u64) -> u32 {
+    let last = KICKS_S[KICKS_S.len() - 1];
+    KICKS_S.iter().filter(|s| down_s >= **s).count() as u32 + (down_s.saturating_sub(last) / KICK_EVERY_S) as u32
+}
+
+/// What SPINE PANIC wants to know: may a program talk? "ready" or "waits", and why. A
+/// tunnel that the user has taken down himself is nothing to wait for.
+fn tunnel_line(now: u64, tun: Mode, warp: &Warp, network: bool) -> String {
+    let (word, why) = match (tun, warp) {
+        (Mode::Seal, _) if !network => ("waits", "no network"),
+        (Mode::Seal, Warp::Connected) => ("ready", "WARP connected"),
+        (Mode::Seal, Warp::Connecting) => ("waits", "WARP connecting"),
+        (Mode::Seal, Warp::Disconnected) => ("waits", "WARP disconnected"),
+        (Mode::Seal, Warp::Missing) => ("waits", "WARP does not answer"),
+        _ => ("ready", "tunnel taken down by you"),
+    };
+    format!("{now}\t{word}\t{why}\n")
+}
+
+fn tell_spine(now: u64, tun: Mode, warp: &Warp, network: bool) {
+    let _ = sys::write_atomic(&p(&format!("{}/tunnel", state::DIR)), &tunnel_line(now, tun, warp, network));
 }
 
 fn kick() {
@@ -180,21 +210,22 @@ fn tick(w: &mut Watch) {
     if let Some((title, body)) = w.hold(p(PANIC).exists() && !p(PANIC_NET).exists()) {
         state::event(title, body, false);
     }
+    let tun = st.mode(Layer::Tun);
+    let (warp, said) = if tun == Mode::Seal && n.iface.is_some() { net::warp_said() } else { (Warp::Disconnected, String::new()) };
+    tell_spine(now, tun, &warp, n.iface.is_some());
     if w.panic {
         return;
     }
 
     // 4. Tunnel. What warp-cli said is kept in /run/skin/watch (SKIN TUN).
-    if st.mode(Layer::Tun) == Mode::Seal && n.iface.is_some() {
-        // WARP does not notice by itself that it may talk again, and after 30 seconds
-        // is late (25 Dec 2026: about 40 s without internet). What it says about itself
-        // right now is still from before.
-        if std::mem::take(&mut w.wake) {
-            w.tun_kicked = true;
+    if tun == Mode::Seal && n.iface.is_some() {
+        // After 30 seconds is late (25 Dec 2026: about 40 s without internet). A tunnel that
+        // stands is left alone.
+        if std::mem::take(&mut w.wake) && warp != Warp::Connected {
+            w.tun_kicks = 1;
             kick();
             state::event("TUNNEL KICKED", "internet is back after SPINE PANIC · disconnected and reconnected WARP", false);
         }
-        let (warp, said) = net::warp_said();
         let _ = sys::write_atomic(&p(&format!("{}/watch", state::DIR)), &format!("{now}\t{warp:?}\t{said}\n"));
         if warp == Warp::Connected {
             if w.tun_severed {
@@ -203,18 +234,21 @@ fn tick(w: &mut Watch) {
             w.tun_down_since = None;
             w.tun_severed = false;
             w.tun_rotting = false;
-            w.tun_kicked = false;
+            w.tun_kicks = 0;
         } else {
             let since = *w.tun_down_since.get_or_insert(mono);
             let down = mono.saturating_duration_since(since).as_secs();
-            // Self-heal, once per outage: warp-svc that came up before the
+            // Self-heal, less and less often: warp-svc that came up before the
             // network ("Connection failed to start error=NoNetwork") could
             // stay stuck and stop answering warp-cli; a disconnect + connect
             // got it going in 3 s (22 Nov 2026, by hand: SKIN ROT, SKIN SEAL).
-            if down >= 30 && !w.tun_kicked {
-                w.tun_kicked = true;
+            if kicks_due(down) > w.tun_kicks {
+                let first = w.tun_kicks == 0;
+                w.tun_kicks = kicks_due(down);
                 kick();
-                state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it once", false);
+                if first {
+                    state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it, and again if that is not enough", false);
+                }
             }
             let held = st.mode(Layer::Ks) == Mode::Seal;
             if down >= 15 && !w.tun_severed {
@@ -235,7 +269,8 @@ fn tick(w: &mut Watch) {
         w.tun_down_since = None;
         w.tun_severed = false;
         w.tun_rotting = false;
-        w.tun_kicked = false;
+        w.tun_kicks = 0;
+        w.wake = false;
     }
 
     // 5. DNS, every 30 s while connected.
@@ -315,10 +350,26 @@ mod tests {
     }
 
     #[test]
+    fn warp_is_kicked_less_and_less_often() {
+        assert_eq!([0, 29, 30, 89, 90, 210, 509, 510, 1110].map(kicks_due), [0, 0, 1, 1, 2, 3, 3, 4, 6]);
+    }
+
+    #[test]
+    fn spine_hears_ready_only_for_a_tunnel_that_stands() {
+        let line = |tun, warp, network| tunnel_line(7, tun, &warp, network);
+        assert_eq!(line(Mode::Seal, Warp::Connected, true), "7\tready\tWARP connected\n");
+        for w in [Warp::Connecting, Warp::Disconnected, Warp::Missing] {
+            assert!(line(Mode::Seal, w, true).starts_with("7\twaits\tWARP "));
+        }
+        assert_eq!(line(Mode::Seal, Warp::Connected, false), "7\twaits\tno network\n");
+        assert!(line(Mode::Sever, Warp::Disconnected, true).contains("\tready\t") && line(Mode::Rot, Warp::Missing, true).contains("\tready\t"));
+    }
+
+    #[test]
     fn panic_is_no_outage_and_afterwards_it_counts_from_zero() {
-        let mut w = Watch { tun_kicked: true, tun_severed: true, tun_down_since: Some(Instant::now()), dns_fails: 3, ..Watch::default() };
+        let mut w = Watch { tun_kicks: 2, tun_severed: true, tun_down_since: Some(Instant::now()), dns_fails: 3, ..Watch::default() };
         assert_eq!(w.hold(true).unwrap().0, "HELD BY SPINE PANIC");
-        assert!(!w.tun_kicked && !w.tun_severed && w.tun_down_since.is_none() && w.dns_fails == 0);
+        assert!(w.tun_kicks == 0 && !w.tun_severed && w.tun_down_since.is_none() && w.dns_fails == 0);
         assert!(w.hold(true).is_none(), "said once");
         assert!(!w.wake);
         assert_eq!(w.hold(false).unwrap().0, "SPINE LETS THE INTERNET BACK");
@@ -326,8 +377,8 @@ mod tests {
         w.wake = false;
         assert!(w.hold(false).is_none() && !w.wake);
         // Without PANIC nothing is touched.
-        w.tun_kicked = true;
-        assert!(w.hold(false).is_none() && w.tun_kicked);
+        w.tun_kicks = 1;
+        assert!(w.hold(false).is_none() && w.tun_kicks == 1);
     }
 
     #[test]

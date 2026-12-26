@@ -1,4 +1,4 @@
-# SPINE-0.6.8 — Security Spine
+# SPINE-0.6.9 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -146,7 +146,9 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 | What | During PANIC |
 | --- | --- |
 | Who talks to the internet | Written down first, before it is cut |
-| Internet | Cut in both directions, also for the system. `localhost` goes on. It comes back with the first program that opens, and only for those |
+| Internet | Cut in both directions, also for the system. `localhost` goes on. It comes back with the first program that opens, only for those, and only while the tunnel stands |
+| WARP | Keeps its line from the first moment on, so that the tunnel stands when somebody needs it. Nothing can use it: what a program sends into the tunnel is stopped as well |
+| Services of THORNS (NERV, the notifications) | Go on, if THORNS has written them down, nobody has changed them, and the program comes from their own package. A name is not enough |
 | Programs | Stand still (`SIGSTOP`) and keep their memory. New ones stop before their first step. Each goes on when all of it was read |
 | Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS and has no window of its own |
 | USB | New devices are refused. Connected ones are switched off, except the system disk, keyboard, mouse, sound, Bluetooth and hubs. A stick is unmounted first; if it is in use, it stays |
@@ -227,7 +229,7 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 - **What goes on, and why:** neither a name nor a place is enough, both can be had by anybody (`who.rs`). A program has to come from a generation of THORNS, be a part of the desktop, a service that THORNS has written down and nobody has changed, or typed by a hand into a real terminal. And it must not have been told to run or load something else (`kitty +runpy`, `LD_PRELOAD`, `QT_PLUGIN_PATH`). `sudo SPINE PANIC TEST` lists both sides and changes nothing.
 - **Before the first step** (`catch.rs`): the kernel asks SPINE about every program that starts. One that lives for a hundredth of a second and starts again and again is stopped like any other. If this service ends, PANIC looks for new programs once a second until it is back.
 - **Side effects:** downloads and online games lose their connection. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
-- **SKIN waits:** while the internet is cut it does not report the missing WARP and does not try to repair it. The moment the first program may talk again it reconnects WARP. The kill switch stays closed all the time, so nothing leaves outside the tunnel.
+- **Nobody gets out without the tunnel.** SKIN tells PANIC every three seconds whether WARP is connected (`/run/skin/tunnel`, `skin.rs`). If it is not, programs open but wait for the internet, and the screen says `WAITS FOR WARP` and why. If SKIN does not answer for a minute, they wait as well. Have you taken the tunnel down yourself (`sudo SKIN SEVER TUN KS`)? Then PANIC respects that, and programs that were read talk without it. The kill switch is never touched. (Until 0.6.8 WARP was cut off as well. On 26 Dec 2026 it did not find its way back, and Firefox was open without a single page.)
 - **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
 - **Hyprland:** windows are not minimised there, and a question only makes a sound. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
 - **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop whose memory was taken over before PANIC, without a file. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
@@ -346,10 +348,10 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/paste.rs`, `paste.nix` | Pastes |
-| `source/src/catch.rs`, `who.rs` | PANIC: every program before its first step, and who may go on unread |
+| `source/src/catch.rs`, `who.rs`, `skin.rs` | PANIC: every program before its first step, who may go on unread, and whether the tunnel stands |
 | `source/src/panic.rs`, `screen.rs`, `decide.rs`, `panic.nix` | PANIC, what it shows, what it asks, the script that opens everything again |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (194 tests).
+Tests: `cd source && cargo test` (197 tests).
