@@ -5,7 +5,7 @@
 # Layers: DNS, TUNNEL (TUN), KILLSWITCH (KS), LAN, IDENTITY (ID).
 #
 #   skin-watch    (root) keeps the rules in line with the state, moves WARP for the
-#                 exceptions, watches the tunnel and DNS, writes /run/skin
+#                 exceptions, keeps a way for it (ip rule 733, 734, 7734), watches the tunnel and DNS, writes /run/skin
 #   skin-notify   (user) turns what happened into notifications
 #   SKIN          state and commands (README.md)
 { config, lib, pkgs, ... }:

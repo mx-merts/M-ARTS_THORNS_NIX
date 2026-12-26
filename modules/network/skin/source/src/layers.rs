@@ -1,6 +1,7 @@
 //! Moving layers between SEAL, SEVER and ROT. Every step has a time limit
 //! and a failing step never stops the ones after it: the membrane always
-//! ends in a known state.
+//! ends in a known state. Closing closes first: until 0.3.1 the firewall waited for WARP, up
+//! to 20 seconds with everything open, and Ctrl+C in between left it open for good.
 
 use crate::conf;
 use crate::except::{self, Entry, What};
@@ -8,6 +9,7 @@ use crate::firewall::{self, Pass, Plan};
 use crate::launch::{self, Run};
 use crate::model::{Layer, Mode};
 use crate::net::{self, Net, Warp};
+use crate::route;
 use crate::state::{self, State};
 use crate::sys;
 use std::time::Instant;
@@ -56,30 +58,33 @@ fn dns(mode: Mode, net: &Net) -> Result<String, String> {
     }
 }
 
-/// The tunnels of the exception list that are up now, and whatever has taken the way out
-/// from the card for another VPN.
-fn others() -> Vec<String> {
-    let (list, net) = (except::load(&conf::load()).0, net::scan());
-    let mut out: Vec<String> = list.into_iter().filter_map(|e| if let What::Interface(n) = e.what { Some(n) } else { None }).filter(|n| except::is_up(n) && !except::is_card(n, &net)).collect();
-    out.extend(net.taker.filter(|t| !out.contains(t)));
-    out
+/// Tunnels besides WARP that carry the internet or want to, and a dummy that has taken the
+/// default route. Not a bridge or a PPP link: that may be the network itself.
+fn rivals(net: &Net) -> Vec<String> {
+    net.claims.iter().filter(|c| net::is_tunnel(c)).chain(&net.taker).cloned().collect()
+}
+
+/// Is a VPN of the list at work? Then WARP is not called back: the watcher does that.
+fn vpn_at_work(net: &Net) -> bool {
+    let listed = except::load(&conf::load()).0.into_iter().any(|e| matches!(e.what, What::Interface(n) if net.claims.contains(&n)));
+    listed || net.taker.is_some()
 }
 
 fn tun(mode: Mode) -> Result<String, String> {
-    // SEAL knows only WARP. Another tunnel that stays up keeps its routes, and WARP would
-    // look for its way through it, where the kill switch now holds it.
-    if mode == Mode::Seal && !others().is_empty() {
-        net::vpns_down(&others());
+    // SEAL knows only WARP. What does not end by itself carries nothing any more either:
+    // WARP has a way of its own, and the kill switch holds the rest.
+    let mut net = net::scan();
+    if mode == Mode::Seal && !rivals(&net).is_empty() {
+        net::vpns_down(&rivals(&net));
         for _ in 0..20 {
-            if others().is_empty() {
+            net = net::scan();
+            if rivals(&net).is_empty() {
                 break;
             }
             sys::sleep_ms(250);
         }
-        if let Some(n) = others().first() {
-            return Err(format!("{n} is still up: close it"));
-        }
     }
+    route::pin(route::wanted(mode), &net, &conf::load());
     if net::warp() == Warp::Missing {
         return Err("warp-cli does not answer".into());
     }
@@ -114,7 +119,7 @@ pub fn pass(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Pass {
             What::Interface(n) if !except::is_card(n, net) => out.interfaces.push(n.clone()),
             What::Interface(_) => {}
             What::Address(ip, port) => out.addresses.push((*ip, *port)),
-            What::Service(n) => out.groups.extend(except::service_group(n)),
+            What::Service(n) => out.services.extend(except::service_group(n)),
             What::App(n) => out.groups.extend(except::app_groups(n)),
         }
     }
@@ -122,7 +127,7 @@ pub fn pass(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Pass {
         out.endpoints = net::vpn_endpoints(&out.interfaces);
         // The VPNs of NetworkManager run below it. They try another server, port or protocol
         // when one does not answer, so the way is open for them and not for an address.
-        out.groups.extend(except::service_group("NetworkManager.service"));
+        out.services.extend(except::service_group("NetworkManager.service"));
     }
     if except::allowed(st) {
         for r in runs {
@@ -176,17 +181,26 @@ fn id(mode: Mode, net: &Net) -> Result<String, String> {
 pub fn transition(layers: &[Layer], mode: Mode, st: &mut State) -> Vec<Outcome> {
     let mut net = net::scan();
     let mut out = Vec::new();
-    for l in order(mode).into_iter().filter(|l| layers.contains(l)) {
-        let from = st.mode(l);
-        st.set(l, mode);
+    let before = st.clone();
+    if mode != Mode::Rot {
+        layers.iter().for_each(|l| st.set(*l, mode));
         let _ = state::save(st);
+        // Its error, if any, is told by the last pass below.
+        let _ = apply_firewall(st, &net);
+    }
+    for l in order(mode).into_iter().filter(|l| layers.contains(l)) {
+        let from = before.mode(l);
+        if mode == Mode::Rot {
+            st.set(l, mode);
+            let _ = state::save(st);
+        }
         // SEVER is as closed as SEAL: from there nothing has to be started again. (Asking
         // for the SAME mode does it all once more, as a repair.)
         let same = from != Mode::Rot && mode == Mode::Sever && from != mode;
         let r = match l {
             Layer::Dns if same && net::dnscrypt_active() => Ok(String::new()),
             // The watcher moves WARP for the exceptions, and only it.
-            Layer::Tun if mode == Mode::Sever && !others().is_empty() => Ok(String::new()),
+            Layer::Tun if mode == Mode::Sever && vpn_at_work(&net::scan()) => Ok(String::new()),
             Layer::Dns => dns(mode, &net).and_then(|_| apply_firewall(st, &net)),
             Layer::Tun => tun(mode),
             Layer::Ks | Layer::Lan => apply_firewall(st, &net),

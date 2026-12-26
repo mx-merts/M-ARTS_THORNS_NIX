@@ -107,14 +107,25 @@ pub fn run_input(cmd: &str, args: &[&str], input: Option<&str>, secs: u64) -> Re
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{cmd}: {e}"))?;
+    // Read while it runs: a pipe holds 64 KB, and a program that cannot write waits for ever.
+    fn reader(from: Option<impl std::io::Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut f) = from {
+                let _ = f.read_to_end(&mut all);
+            }
+            all
+        })
+    }
+    let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         use std::io::Write;
         let _ = stdin.write_all(text.as_bytes());
     }
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > Duration::from_secs(secs) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -123,13 +134,12 @@ pub fn run_input(cmd: &str, args: &[&str], input: Option<&str>, secs: u64) -> Re
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e.to_string()),
         }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if out.status.success() {
+    };
+    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    if status.success() {
         Ok(stdout)
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("").to_string();
+        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().lines().last().unwrap_or("").to_string();
         Err(if err.is_empty() { format!("{cmd} failed") } else { err })
     }
 }

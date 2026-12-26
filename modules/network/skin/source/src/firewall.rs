@@ -44,6 +44,10 @@ pub struct Pass {
     pub endpoints: Vec<String>,
     pub addresses: Vec<(Cidr, Option<(&'static str, u16)>)>,
     pub groups: Vec<Group>,
+    /// Services, and NetworkManager with its VPNs: a server of theirs may stand in the own
+    /// network, so with LAN in SEVER they may go there too. Not to the ports of plain DNS:
+    /// some of them pass on the names of the whole computer.
+    pub services: Vec<Group>,
     /// The browser of a login page: everything, DNS of the network and the own network too.
     pub logins: Vec<Group>,
 }
@@ -104,7 +108,16 @@ fn address((ip, port): &(Cidr, Option<(&'static str, u16)>)) -> String {
 /// The number of the group stands in the comment: a service that starts again has a new
 /// group of the same name, and the rules have to be loaded again for it.
 fn program((path, inode): &Group, why: &str) -> String {
-    format!("\t\tsocket cgroupv2 level {} \"{path}\" accept comment \"skin: {why} {inode}\"\n", path.split('/').count())
+    if !crate::except::is_path(path) {
+        return String::new();
+    }
+    format!("\t\tsocket cgroupv2 level {} \"{path}\" counter accept comment \"skin: {why} {inode}\"\n", path.split('/').count())
+}
+
+/// A daemon may talk all day: its packets are no sign that a VPN is being made (held.rs).
+/// Those of NetworkManager are.
+fn service(g: &Group) -> String {
+    program(g, if g.0.ends_with("/NetworkManager.service") { "exception" } else { "service" })
 }
 
 /// Ports of plain DNS and of DNS over TLS.
@@ -158,6 +171,11 @@ pub fn ruleset(plan: &Plan) -> String {
     }
 
     // LAN layer.
+    let first = plan.st.mode(Layer::Lan) != Mode::Seal;
+    let services: String = plan.pass.services.iter().map(service).collect();
+    if first {
+        r += &services;
+    }
     if plan.lan_open() {
         r += "\t\tip daddr @lan4 accept\n\t\tip6 daddr @lan6 accept\n";
     } else {
@@ -175,14 +193,17 @@ pub fn ruleset(plan: &Plan) -> String {
     if plan.ks_armed() {
         r += "\t\tip daddr @warp4 accept\n\t\tip6 daddr @warp6 accept\n";
         r += "\t\tip daddr @warpcheck4 tcp dport 80 accept comment \"skin: warp checks\"\n";
-        let (v6, v4): (Vec<&String>, Vec<&String>) = plan.pass.endpoints.iter().partition(|a| a.contains(':'));
+        let (v6, v4): (Vec<&String>, Vec<&String>) = plan.pass.endpoints.iter().filter(|a| a.parse::<std::net::IpAddr>().is_ok()).partition(|a| a.contains(':'));
         for (ip, list) in [("ip", v4), ("ip6", v6)] {
             if !list.is_empty() {
-                r += &format!("\t\t{ip} daddr {{ {} }} accept comment \"skin: vpn endpoints\"\n", join(&list));
+                r += &format!("\t\t{ip} daddr {{ {} }} counter accept comment \"skin: vpn endpoints\"\n", join(&list));
             }
         }
         plan.pass.addresses.iter().filter(|(ip, port)| !crate::except::local(ip) && !is_dns(*port)).for_each(|a| r += &address(a));
         plan.pass.groups.iter().for_each(|g| r += &program(g, "exception"));
+        if !first {
+            r += &services;
+        }
         // What was held, and by whom: kernel log, at most 10 lines a minute.
         // sudo journalctl -k -g skin-ks   (DST=, DPT=, UID=)
         r += "\t\tlimit rate 10/minute log prefix \"skin-ks: \" flags skuid\n";
@@ -205,6 +226,9 @@ fn forward(plan: &Plan) -> String {
     // a router for the LAN, a tunnel or anything plugged in later.
     r += "\t\tiifname != \"virbr*\" ct state new counter drop comment \"skin: not a router\"\n";
     r += &plan.free();
+    if plan.dns_closed() {
+        r += "\t\tmeta l4proto { tcp, udp } th dport { 53, 853 } counter reject with icmpx admin-prohibited comment \"skin: plain DNS\"\n";
+    }
     if plan.lan_open() {
         r += "\t\tip daddr @lan4 accept\n\t\tip6 daddr @lan6 accept\n";
     } else {
@@ -313,20 +337,28 @@ mod tests {
         let ip = |t: &str| Cidr::parse(t).unwrap();
         let pass = Pass {
             interfaces: vec!["proton0".into()],
-            endpoints: vec!["185.159.157.10".into(), "2a07:b944::2:2".into()],
+            endpoints: vec!["185.159.157.10".into(), "2a07:b944::2:2".into(), "1.2.3.4 } accept".into()],
             addresses: vec![(ip("192.168.1.40"), None), (ip("203.0.113.7"), Some(("udp", 51820))), (ip("192.168.1.2"), Some(("udp", 53)))],
-            groups: vec![("system.slice/x.service".into(), 77)],
+            groups: vec![("system.slice/x.service".into(), 77), ("a\" accept; oifname \"b".into(), 79)],
+            services: vec![("system.slice/vpn.service".into(), 80)],
             logins: vec![("user.slice/user-1000.slice/skin-run-1.service".into(), 78)],
         };
         let r = rules(&[], false, &pass);
         let out = part(&r, "out");
         let at = |t: &str| out.find(t).unwrap_or_else(|| panic!("{t}\n{out}"));
         assert!(out.contains("oifname { \"CloudflareWARP\", \"proton0\" } accept"));
-        assert!(out.contains("ip daddr { 185.159.157.10 } accept") && out.contains("ip6 daddr { 2a07:b944::2:2 } accept"));
+        assert!(out.contains("ip daddr { 185.159.157.10 } counter accept") && out.contains("ip6 daddr { 2a07:b944::2:2 } counter accept") && !r.contains("1.2.3.4") && !r.contains("oifname \"b"));
         assert!(at("ip daddr 192.168.1.40 accept") < at("@lan4 jump isolated") && at("@lan4 jump isolated") < at("ip daddr 203.0.113.7 udp dport 51820 accept"));
         assert!(at("ip daddr 192.168.1.2 udp dport 53 accept") < at("jump plain"));
-        assert!(at("socket cgroupv2 level 2 \"system.slice/x.service\" accept comment \"skin: exception 77\"") > at("@lan4 jump isolated"));
-        assert!(at("level 3 \"user.slice/user-1000.slice/skin-run-1.service\" accept") < at("jump plain"));
+        assert!(at("socket cgroupv2 level 2 \"system.slice/x.service\" counter accept comment \"skin: exception 77\"") > at("@lan4 jump isolated"));
+        assert!(at("level 3 \"user.slice/user-1000.slice/skin-run-1.service\" counter accept") < at("jump plain"));
+        // A service of the list goes to the own network only when LAN has left SEAL, and
+        // never to a port of plain DNS.
+        let vpn = "\"system.slice/vpn.service\" counter accept";
+        assert!(at(vpn) > at("@lan4 jump isolated"));
+        let r = rules(&Layer::ALL.map(|l| (l, Mode::Sever)), false, &pass);
+        let at = |t: &str| part(&r, "out").find(t).unwrap();
+        assert!(at("jump plain") < at(vpn) && at(vpn) < at("@lan4 jump isolated") && r.matches(vpn).count() == 1);
         // A virtual machine gets the tunnels, and none of the rest.
         let f = part(&r, "routed");
         assert!(f.contains("proton0") && !f.contains("203.0.113.7") && !f.contains("cgroupv2"));
@@ -342,6 +374,10 @@ mod tests {
         assert!(f.contains("jump isolated"));
         assert!(f.contains("log prefix \"skin-ks-fwd: \""));
         assert!(f.contains("skin: outside the tunnel"));
+        // names in the clear neither, not even in a known network
+        let f = part(&rules(&[], true, &Pass::default()), "routed").to_string();
+        assert!(f.find("th dport { 53, 853 } counter reject").unwrap() < f.find("@lan4 accept").unwrap());
+        let f = part(&r, "routed");
         // no host exceptions for VMs
         assert!(!f.contains("@warp4") && !f.contains("@dns4") && !f.contains("sport 68"));
     }

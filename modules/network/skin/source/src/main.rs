@@ -24,6 +24,7 @@ mod model;
 mod net;
 mod notify;
 mod paint;
+mod route;
 mod screen;
 mod state;
 mod sys;
@@ -90,7 +91,9 @@ fn act(pt: &Paint, mode: Mode, asked: Vec<Layer>, yes: bool) -> i32 {
             Err(e) => return no(pt, &format!("LOCK: {e}")),
         };
         let mut st = state::load();
-        if whole {
+        // When closing, the timer of ROT is the last thing to go: whatever interrupts this,
+        // it still seals.
+        if whole && mode == Mode::Rot {
             st.timer = mode.whole_timer_min().map(|m| (mode, sys::now() + m * 60));
         }
         let outcomes = layers::transition(&targets, mode, &mut st);

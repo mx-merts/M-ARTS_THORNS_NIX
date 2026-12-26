@@ -98,6 +98,8 @@ fn internet(v: &View) -> (&'static str, Role) {
         return ("CLOSED", Role::Bad);
     }
     match () {
+        // The tunnel has the way, and nobody answers through it.
+        _ if v.st.mode(Layer::Tun) != Mode::Rot && f.vpn && f.dns == Some(false) => ("NO ANSWER", Role::Warn),
         _ if v.st.mode(Layer::Tun) != Mode::Rot && f.vpn => ("OPEN", Role::Good),
         _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.trying.is_empty() => ("CLOSED", Role::Warn),
         _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.aside.is_empty() => ("OPEN FOR THE EXCEPTION", Role::Warn),
@@ -297,7 +299,7 @@ pub fn exceptions(pt: &Paint, v: &View) -> Vec<String> {
     let mut add = |number: &str, kind: &str, name: &str, moves: bool, word: &str| {
         let role = match word {
             "CONNECTED" | "OPEN" => Role::Good,
-            "OFF" | "THROUGH WARP" => Role::Dim,
+            "OFF" | "THROUGH WARP" | "LOCAL ONLY" => Role::Dim,
             _ => Role::Warn,
         };
         out.push(format!(" {}{}{}{}{}", pt.c(Role::Dim, &pad(number, 4)), pad(kind, 11), pt.c(Role::Strong, &pad(name, 32)), pt.c(Role::Dim, &pad(if moves { "ASIDE" } else { "STAYS" }, 8)), pt.c(role, word)));

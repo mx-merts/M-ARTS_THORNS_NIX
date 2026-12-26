@@ -1,6 +1,7 @@
 //! What the network looks like right now: uplink, SSID, gateway, WARP,
 //! MAC address. Everything is read with a time limit.
 
+use crate::route;
 use crate::state;
 use crate::sys::{self, p};
 
@@ -17,9 +18,16 @@ pub struct Net {
     pub gw4: Option<String>,
     pub gw6: Option<String>,
     pub known: bool,
-    /// An interface without hardware that has taken the way out from the card: the tunnel of
-    /// a VPN, or what it swallows everything with while it connects.
+    /// An interface without hardware that has taken the default route from the card and is no
+    /// tunnel: with one a VPN swallows everything while it connects.
     pub taker: Option<String>,
+    /// Interfaces besides WARP and the cards that want to carry the internet, and the one
+    /// that does.
+    pub claims: Vec<String>,
+    pub way: Option<String>,
+    /// The routing tables of WARP.
+    pub tables4: Vec<String>,
+    pub tables6: Vec<String>,
     /// NetworkManager is starting a VPN.
     pub starting: bool,
 }
@@ -43,31 +51,6 @@ pub fn split_terse(line: &str) -> Vec<String> {
     out
 }
 
-fn route_via(family: &str, iface: &str) -> Option<String> {
-    let out = sys::run("ip", &[family, "route", "show", "default", "dev", iface], 3).ok()?;
-    let mut w = out.split_whitespace();
-    while let Some(t) = w.next() {
-        if t == "via" {
-            return w.next().map(str::to_string);
-        }
-    }
-    None
-}
-
-fn default_route_devs(out: &str) -> Vec<String> {
-    out.lines()
-        .filter_map(|line| {
-            let mut w = line.split_whitespace();
-            while let Some(t) = w.next() {
-                if t == "dev" {
-                    return w.next().map(str::to_string);
-                }
-            }
-            None
-        })
-        .collect()
-}
-
 /// Picks the active physical uplink from connected candidates `(dev, wifi, uuid)`:
 /// first the one carrying a kernel default route, otherwise Ethernet before Wi-Fi.
 fn pick_uplink(connected: &[(String, bool, String)], route_devs: &[String]) -> Option<(String, bool, String)> {
@@ -83,15 +66,13 @@ fn pick_uplink(connected: &[(String, bool, String)], route_devs: &[String]) -> O
         .cloned()
 }
 
-/// Dummy, tun or WireGuard, by what the kernel shows of it. Not a PPP link, a VLAN or a
-/// bridge: those are ways to the network.
-fn is_virtual(name: &str) -> bool {
+/// A dummy, by what the kernel shows of it. Not a tunnel (its routes tell what it does), and
+/// not a PPP link, a VLAN or a bridge: those are ways to the network.
+fn is_dummy(name: &str) -> bool {
     let at = |f: &str| p(&format!("/sys/class/net/{name}/{f}"));
     let kind = sys::read(&at("uevent")).unwrap_or_default().lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string));
-    if at("device").exists() || at("bridge").exists() || at("bonding").exists() {
-        return false;
-    }
-    at("tun_flags").exists() || kind.as_deref() == Some("wireguard") || (kind.is_none() && sys::read(&at("type")).as_deref() == Some("1"))
+    let other = ["device", "bridge", "bonding", "tun_flags"].iter().any(|f| at(f).exists());
+    !other && kind.is_none() && sys::read(&at("type")).as_deref() == Some("1")
 }
 
 /// Physical uplinks straight from sysfs (a "device" link and type 1 =
@@ -132,11 +113,16 @@ pub fn scan() -> Net {
             connected.push((dev.clone(), kind == "wifi", uuid.clone()));
         }
     }
-    let mut route_devs = default_route_devs(&sys::run("ip", &["-4", "route", "show", "default"], 3).unwrap_or_default());
-    // The kernel shows the one that counts first.
-    n.taker = route_devs.first().filter(|d| !n.uplinks.contains(d) && **d != crate::conf::load().tunnel && is_virtual(d)).cloned();
+    let (r4, r6) = (route::all("-4"), route::all("-6"));
+    let tunnel = crate::conf::load().tunnel;
+    let mut route_devs = route::defaults(&r4);
+    n.taker = route_devs.first().filter(|d| !n.uplinks.contains(d) && **d != tunnel && is_dummy(d)).cloned();
+    n.claims = route::claims(&[&r4[..], &r6[..]].concat(), &tunnel, &n.uplinks);
+    n.claims.retain(|c| !is_dummy(c));
+    n.way = if n.claims.is_empty() { None } else { route::way() };
+    (n.tables4, n.tables6) = (route::tables(&r4, &tunnel), route::tables(&r6, &tunnel));
     n.starting = vpn_starting(&sys::run("nmcli", &["-t", "-f", "TYPE,STATE", "connection", "show", "--active"], 3).unwrap_or_default());
-    route_devs.extend(default_route_devs(&sys::run("ip", &["-6", "route", "show", "default"], 3).unwrap_or_default()));
+    route_devs.extend(route::defaults(&r6));
     if let Some((dev, wifi, uuid)) = pick_uplink(&connected, &route_devs) {
         n.iface = Some(dev);
         n.wifi = wifi;
@@ -148,12 +134,28 @@ pub fn scan() -> Net {
                 .unwrap_or_default();
             n.ssid = aps.lines().map(split_terse).find(|f| f.len() >= 2 && f[0] == "yes").map(|f| f[1..].join(":")).filter(|s| !s.is_empty());
         }
-        n.gw4 = route_via("-4", &i);
-        n.gw6 = route_via("-6", &i);
+        let via = |r: &[route::Route]| r.iter().find(|r| r.is_default() && r.dev == i).and_then(|r| r.via.clone());
+        (n.gw4, n.gw6) = (via(&r4), via(&r6));
     }
     let known = state::known_networks();
     n.known = n.ssid.as_ref().is_some_and(|s| known.contains(s));
     n
+}
+
+/// Surely a tunnel, and no way to the network like a bridge or a PPP link.
+pub fn is_tunnel(name: &str) -> bool {
+    let at = |f: &str| p(&format!("/sys/class/net/{name}/{f}"));
+    at("tun_flags").exists() || sys::read(&at("uevent")).is_some_and(|t| t.lines().any(|l| l == "DEVTYPE=wireguard"))
+}
+
+/// The kernel never gives the same number twice.
+pub fn number(name: &str) -> String {
+    sys::read(&p(&format!("/sys/class/net/{name}/ifindex"))).unwrap_or_default().trim().to_string()
+}
+
+/// Bytes that have come in through these interfaces.
+pub fn received(names: &[String]) -> u64 {
+    names.iter().filter_map(|n| sys::read(&p(&format!("/sys/class/net/{n}/statistics/rx_bytes")))?.trim().parse::<u64>().ok()).sum()
 }
 
 fn vpn_starting(active: &str) -> bool {
@@ -451,14 +453,14 @@ mod tests {
             ("enp4s0".to_string(), false, "u-eth".to_string()),
         ];
         // Kernel default route is Ethernet.
-        let routes = default_route_devs("default via 192.168.0.1 dev enp4s0 metric 100\ndefault via 192.168.0.1 dev wlo1 metric 600\n");
+        let routes = route::defaults(&route::parse("default via 192.168.0.1 dev enp4s0 metric 100\ndefault via 192.168.0.1 dev wlo1 metric 600\n"));
         assert_eq!(routes, vec!["enp4s0", "wlo1"]);
         assert_eq!(pick_uplink(&both, &routes).map(|x| x.0).as_deref(), Some("enp4s0"));
         // Tunnel owns default route: fall back to Ethernet over Wi-Fi.
-        let tunnel = default_route_devs("default dev CloudflareWARP scope link\n");
+        let tunnel = route::defaults(&route::parse("default dev CloudflareWARP scope link\n"));
         assert_eq!(pick_uplink(&both, &tunnel).map(|x| (x.0, x.1)), Some(("enp4s0".into(), false)));
         // Explicit Wi-Fi default route wins over Ethernet.
-        let wifi_first = default_route_devs("default via 10.0.0.1 dev wlo1 metric 50\n");
+        let wifi_first = route::defaults(&route::parse("default via 10.0.0.1 dev wlo1 metric 50\n"));
         assert_eq!(pick_uplink(&both, &wifi_first).map(|x| (x.0, x.1)), Some(("wlo1".into(), true)));
         // Only Wi-Fi connected.
         let wifi_only = vec![("wlo1".to_string(), true, "u-wifi".to_string())];

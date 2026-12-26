@@ -12,7 +12,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "skin";
-  version = "0.3.1";
+  version = "0.3.2";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
@@ -20,7 +20,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ makeWrapper ];
 
   # Commands it calls:
-  #   ip                      gateway, permanent MAC (iproute2)
+  #   ip                      routes, rules for WARP, permanent MAC (iproute2)
   #   nft                     the table "inet skin" (nftables)
   #   nmcli                   connection, SSID, MAC for one session, end of a VPN (networkmanager)
   #   systemctl, resolvectl   dnscrypt-proxy on/off, DNS of the network (systemd)
@@ -37,7 +37,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "SKIN-0.3.1: network membrane for THORNS (SEAL, SEVER, ROT per layer)";
+    description = "SKIN-0.3.2: network membrane for THORNS (SEAL, SEVER, ROT per layer)";
     homepage = "https://github.com/mx-merts/M-ARTS_THORNS_NIX";
     license = licenses.cc-by-nc-sa-40;
     mainProgram = "SKIN";

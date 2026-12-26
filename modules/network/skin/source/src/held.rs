@@ -73,6 +73,13 @@ fn read(text: &str) -> (HashMap<Key, u64>, Totals) {
     (out, t)
 }
 
+/// Packets that the exceptions have let out since the rules were loaded: somebody there is
+/// still trying.
+pub fn passed(text: &str) -> u64 {
+    let ours = text.lines().filter(|l| l.contains("comment \"skin: exception") || l.contains("comment \"skin: vpn endpoints"));
+    ours.filter_map(|l| l.split("packets ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()).sum()
+}
+
 impl Book {
     /// The list of the last watcher, so that a restart forgets nothing.
     pub fn open() -> Book {

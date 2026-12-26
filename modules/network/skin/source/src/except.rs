@@ -5,14 +5,15 @@
 //!   INTERFACE  another tunnel (proton0, wg0, tun0)
 //!   ADDRESS    one address or network, with a port if wanted; a device in the own network too
 //!   SERVICE    one service of the system
-//!   APP        one app of the desktop (the window of a VPN): it may look for its server
-//!              wherever it likes, WARP stays until a tunnel really starts
+//!              Both may look for a server wherever they like. WARP stays until a tunnel
+//!              really starts: a daemon and a window are there all day
+//!   APP        one app of the desktop (the window of a VPN)
 //!   PROGRAM    one program, for as long as it runs: `sudo SKIN RUN steam` (launch.rs)
 //!
 //! WARP and its own firewall let nothing but the own network pass beside the tunnel while it
-//! is connected (seen on THORNS, 26 Dec 2026: "chain output ... policy drop"). So while an
-//! interface, a service or a program of the list is in use WARP steps aside, and comes back
-//! afterwards. The kill switch stays shut for everything else the whole time.
+//! is connected (seen on THORNS, 26 Dec 2026: "chain output ... policy drop"). So while a
+//! tunnel of the list carries the internet or is being made, and while a program of SKIN RUN
+//! runs, WARP steps aside, and comes back afterwards. The kill switch stays shut for everything else the whole time.
 //!
 //! /var/lib/skin/exceptions: one per line, on this machine only. Those from Nix
 //! (programs.skin.exceptions) come first.
@@ -103,10 +104,10 @@ impl What {
         matches!(self, What::Address(ip, _) if local(ip))
     }
 
-    /// Does WARP step aside while it is in use? An app may be open all day: only the tunnel
-    /// that it starts moves WARP.
+    /// Does WARP step aside for it? An app or a daemon may run all day: only the tunnel that
+    /// it makes moves WARP.
     pub fn moves_warp(&self) -> bool {
-        !matches!(self, What::Address(..) | What::App(_))
+        matches!(self, What::Interface(_))
     }
 }
 
@@ -228,8 +229,18 @@ pub fn is_up(iface: &str) -> bool {
 /// The rules of nft hold on to the number, and a service gets a new one with every start.
 pub type Group = (String, u64);
 
+/// May this path stand in a rule? Below his own service a user makes folders with any name,
+/// and in 0.3.1 one with quotation marks in it wrote rules of its own (27 Dec 2026). systemd
+/// itself uses no other characters.
+pub fn is_path(path: &str) -> bool {
+    !path.is_empty() && path.len() < 1000 && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/:-_.\\@".contains(&b))
+}
+
 pub fn group(path: &str) -> Option<Group> {
     use std::os::unix::fs::MetadataExt;
+    if !is_path(path) {
+        return None;
+    }
     let dir = p(&format!("{GROUPS}/{path}"));
     let alive = std::fs::read_to_string(dir.join("cgroup.events")).ok()?.lines().any(|l| l == "populated 1");
     alive.then(|| std::fs::metadata(&dir).ok().map(|m| (path.to_string(), m.ino())))?
@@ -308,9 +319,9 @@ pub fn apps() -> Vec<(String, Group)> {
     out
 }
 
-/// The groups of one app: it may be open twice.
+/// The groups of one app: it may be open twice, but not a thousand times.
 pub fn app_groups(name: &str) -> Vec<Group> {
-    apps().into_iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, g)| g).collect()
+    apps().into_iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, g)| g).take(16).collect()
 }
 
 #[cfg(test)]
@@ -333,10 +344,18 @@ mod tests {
     }
 
     #[test]
-    fn only_what_leaves_the_own_network_moves_warp() {
+    fn only_a_tunnel_moves_warp() {
         let w = |t: &str| what(t).unwrap();
         assert!(w("address 192.168.1.40").local() && !w("address 203.0.113.7").local() && w("address fe80::1").local());
-        assert!(!w("address 203.0.113.7").moves_warp() && w("interface wg0").moves_warp() && w("service x").moves_warp() && !w("app x").moves_warp());
+        assert!(!w("address 203.0.113.7").moves_warp() && w("interface wg0").moves_warp() && !w("service x").moves_warp() && !w("app x").moves_warp());
+    }
+
+    #[test]
+    fn a_name_from_outside_writes_no_rule() {
+        assert!(is_path("user.slice/user-1000.slice/user@1000.service/app.slice/app-mullvad\\x2dvpn@7:1.service"));
+        for bad in ["", "a\" accept; meta l4proto tcp accept; oifname \"b", "a b", "a;b", "a{b", "a\nb", "a#b", "a$b", "\u{e9}"] {
+            assert!(!is_path(bad) && group(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
