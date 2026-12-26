@@ -111,8 +111,8 @@ ask() {
 # pending update and brings WARP + the kill switch back.
 # HUP (1 Dec 2026): closing the terminal window sends SIGHUP. It was not
 # trapped, so the script died on the spot: flake.lock stayed updated and a
-# paused WARP + kill switch stayed OFF until the next boot ("SKIN SEVER TUN
-# KS" has no timer; only a whole-membrane SEVER / ROT has one).
+# paused WARP + kill switch stayed OFF until the next boot ("SKIN ROT TUN
+# KS" has no timer; only ROT for the whole membrane has one).
 # With the terminal gone every write to it fails, and a tool that cannot
 # print can stop before doing its job (SKIN is Rust: println! panics and
 # panic = "abort"), so the output goes to a log file first. Further
@@ -594,7 +594,7 @@ if ask "Update packages before building?"; then
     echo "hash-checked by Nix either way. Paused WARP + kill switch come back"
     echo "automatically at the end (also on failure or Ctrl+C)."
     if ask "Pause WARP + kill switch during the update and build?"; then
-      if SKIN SEVER TUN KS; then
+      if SKIN ROT TUN KS; then
         WARP_PAUSED=1
         WARP_RESULT="paused for the update"
       else

@@ -1,4 +1,4 @@
-//! Colors and the title, the same family as NERV.
+//! Colors, the same family as NERV.
 
 use crate::model::Mode;
 use std::env;
@@ -14,13 +14,13 @@ pub enum Role {
     Good,
     Warn,
     Bad,
-    Custom,
+    /// The color of the terminal.
+    Plain,
 }
 
 pub struct Paint {
     color: bool,
     truecolor: bool,
-    console: bool,
 }
 
 impl Paint {
@@ -30,8 +30,12 @@ impl Paint {
         Paint {
             color: std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none() && term != "dumb",
             truecolor: ct == "truecolor" || ct == "24bit" || env::var_os("KITTY_WINDOW_ID").is_some(),
-            console: term == "linux",
         }
+    }
+
+    #[cfg(test)]
+    pub fn plain() -> Paint {
+        Paint { color: false, truecolor: false }
     }
 
     fn code(&self, role: Role) -> &'static str {
@@ -43,7 +47,7 @@ impl Paint {
                 Role::Good => "\x1b[38;2;126;194;126m",
                 Role::Warn => "\x1b[38;2;224;180;80m",
                 Role::Bad => "\x1b[38;2;224;85;85m",
-                Role::Custom => "\x1b[38;2;95;179;200m",
+                Role::Plain => "",
             }
         } else {
             match role {
@@ -53,26 +57,17 @@ impl Paint {
                 Role::Good => "\x1b[32m",
                 Role::Warn => "\x1b[33m",
                 Role::Bad => "\x1b[91m",
-                Role::Custom => "\x1b[36m",
+                Role::Plain => "",
             }
         }
     }
 
     pub fn c(&self, role: Role, text: &str) -> String {
-        if self.color && !text.is_empty() {
+        if self.color && !text.is_empty() && !self.code(role).is_empty() {
             format!("{}{}\x1b[0m", self.code(role), text)
         } else {
             text.to_string()
         }
-    }
-
-    /// ᛊᛕᛁȠ in a graphical terminal (Junicode via kitty symbol_map, italic Ƞ
-    /// like NERV), plain SKIN on the Linux console and in pipes.
-    pub fn title(&self) -> String {
-        if self.console || !self.color {
-            return self.c(Role::Title, "SKIN");
-        }
-        format!("{}ᛊᛕᛁ\x1b[3mȠ\x1b[23m\x1b[0m", self.code(Role::Title))
     }
 
     pub fn mode_role(m: Mode) -> Role {
@@ -82,25 +77,42 @@ impl Paint {
             Mode::Rot => Role::Bad,
         }
     }
+}
 
-    /// A link kitty opens with Ctrl+click (OSC 8).
-    pub fn link(&self, url: &str) -> String {
-        if self.color && !self.console {
-            format!("\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\", self.c(Role::Strong, url))
-        } else {
-            url.to_string()
-        }
+/// Fills up with spaces; what is too long is cut, so that the columns stay.
+pub fn pad(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if w > 1 && n >= w {
+        return s.chars().take(w - 1).collect::<String>() + " ";
     }
+    format!("{s}{}", " ".repeat(w.saturating_sub(n)))
+}
 
-    /// "   KILLSWITCH → armed ............ OK" (full layer names on screen;
-    /// the short ones are only for typing commands)
-    pub fn step(&self, layer: &str, what: &str, r: &Result<String, String>) -> String {
-        let label = format!("{layer:<10} → {what}");
-        let dots = ".".repeat(33usize.saturating_sub(label.chars().count()).max(3));
-        match r {
-            Ok(note) if note.is_empty() => format!("   {label} {} {}", self.c(Role::Dim, &dots), self.c(Role::Good, "OK")),
-            Ok(note) => format!("   {label} {} {}   {}", self.c(Role::Dim, &dots), self.c(Role::Good, "OK"), self.c(Role::Dim, note)),
-            Err(e) => format!("   {label} {} {}  {}", self.c(Role::Dim, &dots), self.c(Role::Bad, "FAILED"), self.c(Role::Dim, e)),
+/// Cuts a colored line after `w` visible characters.
+pub fn cut(line: &str, w: usize) -> String {
+    let (mut out, mut seen, mut code) = (String::new(), 0, false);
+    for c in line.chars() {
+        if code {
+            code = c != 'm';
+        } else if c == '\x1b' {
+            code = true;
+        } else if seen == w {
+            continue;
+        } else {
+            seen += 1;
         }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_stay_and_colors_do_not_count() {
+        assert_eq!((pad("ab", 4), pad("abcdef", 4)), ("ab  ".into(), "abc ".into()));
+        assert_eq!(cut("\x1b[31mabc\x1b[0mdef", 4), "\x1b[31mabc\x1b[0md");
     }
 }

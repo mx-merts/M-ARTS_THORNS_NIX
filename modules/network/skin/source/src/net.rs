@@ -127,7 +127,7 @@ pub fn scan() -> Net {
         if n.wifi {
             let aps = sys::run("nmcli", &["-t", "-f", "ACTIVE,SSID", "device", "wifi", "list", "ifname", &i, "--rescan", "no"], 5)
                 .unwrap_or_default();
-            n.ssid = aps.lines().map(split_terse).find(|f| f.len() >= 2 && f[0] == "yes").map(|f| f[1..].join(":"));
+            n.ssid = aps.lines().map(split_terse).find(|f| f.len() >= 2 && f[0] == "yes").map(|f| f[1..].join(":")).filter(|s| !s.is_empty());
         }
         n.gw4 = route_via("-4", &i);
         n.gw6 = route_via("-6", &i);
@@ -135,17 +135,6 @@ pub fn scan() -> Net {
     let known = state::known_networks();
     n.known = n.ssid.as_ref().is_some_and(|s| known.contains(s));
     n
-}
-
-impl Net {
-    /// "wlo1 · Cafe_Nero_FREE"
-    pub fn label(&self) -> String {
-        match (&self.iface, &self.ssid) {
-            (Some(i), Some(s)) => format!("{i} · {s}"),
-            (Some(i), None) => i.clone(),
-            _ => "no network".into(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,13 +145,28 @@ pub enum Warp {
     Missing,
 }
 
+impl Warp {
+    pub fn word(self) -> &'static str {
+        match self {
+            Warp::Connected => "CONNECTED",
+            Warp::Connecting => "CONNECTING",
+            Warp::Disconnected => "DISCONNECTED",
+            Warp::Missing => "NO ANSWER",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Warp> {
+        [Warp::Connected, Warp::Connecting, Warp::Disconnected, Warp::Missing].into_iter().find(|w| w.word() == s)
+    }
+}
+
 pub fn warp() -> Warp {
     warp_said().0
 }
 
 /// WARP's state and what warp-cli actually said: its status line, or the
 /// error ("no answer in 5s"). The watcher keeps the second part so a wrong
-/// "TUNNEL SEVERED" can be traced (SKIN TUN → WATCHER).
+/// "TUNNEL LOST" can be traced (SKIN TUN, "WARP SAYS").
 pub fn warp_said() -> (Warp, String) {
     match sys::run("warp-cli", &["--accept-tos", "status"], 5) {
         Ok(out) => {
@@ -182,13 +186,41 @@ pub fn warp_said() -> (Warp, String) {
     }
 }
 
+/// What WARP speaks now: "MASQUE". Its line in the settings of warp-cli.
+pub fn warp_protocol() -> String {
+    let out = sys::run("warp-cli", &["--accept-tos", "settings"], 5).unwrap_or_default();
+    out.lines().find_map(|l| l.split_once("WARP tunnel protocol:")).map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+}
+
 pub fn dnscrypt_active() -> bool {
-    sys::run("systemctl", &["is-active", "--quiet", "dnscrypt-proxy"], 3).is_ok()
+    crate::except::service_group("dnscrypt-proxy.service").is_some()
+}
+
+/// The DNS servers the network itself gives (for a login page).
+pub fn dns_servers(iface: &str) -> Vec<String> {
+    let out = sys::run("nmcli", &["-g", "IP4.DNS,IP6.DNS", "device", "show", iface], 5).unwrap_or_default();
+    ips(&out)
+}
+
+/// "192.168.1.1 | 9.9.9.9", "fe80\\:\\:1"
+fn ips(text: &str) -> Vec<String> {
+    let clean = text.replace('\\', "");
+    clean.split(|c: char| c.is_whitespace() || c == '|' || c == ',').filter(|w| w.parse::<std::net::IpAddr>().is_ok()).map(str::to_string).collect()
 }
 
 /// Can a name be resolved right now? (bounded: never hangs)
 pub fn dns_ok() -> bool {
     sys::run("resolvectl", &["query", "--cache=no", "--legend=no", "nixos.org"], 8).is_ok()
+}
+
+/// Milliseconds to the first encrypted DNS server and back (a TCP handshake). It hears from
+/// us anyway, so nobody new learns that this computer is on.
+pub fn ping() -> Option<u32> {
+    let first = crate::conf::load().dns.iter().find(|c| !c.v6)?.to_string();
+    let at = std::net::SocketAddr::new(first.parse().ok()?, 443);
+    let start = std::time::Instant::now();
+    std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_millis(1500)).ok()?;
+    Some(start.elapsed().as_millis() as u32)
 }
 
 /// (current MAC, permanent MAC) of an interface.
@@ -238,8 +270,10 @@ fn parse_default_route(out: &str) -> Option<bool> {
 /// period the watcher would drop the rule exactly then and block the
 /// reconnect's handshake (seen 22 Nov 2026: 4 s of failed handshakes).
 /// Sorted and deduplicated, so the ruleset only changes when an endpoint does.
-pub fn vpn_endpoints() -> Vec<String> {
-    let mut live = wg_endpoints();
+/// `tunnels`: the interfaces on the exception list. A WireGuard tunnel that nobody has put
+/// there gets no way out.
+pub fn vpn_endpoints(tunnels: &[String]) -> Vec<String> {
+    let mut live = wg_endpoints(tunnels);
     live.extend(protun_endpoints());
     let path = p(&format!("{}/vpn-endpoints", state::DIR));
     let old = std::fs::read_to_string(&path).unwrap_or_default();
@@ -277,9 +311,10 @@ fn remember_endpoints(old: &str, live: &[String], now: u64) -> (Vec<String>, Str
     (eps, text)
 }
 
-fn wg_endpoints() -> Vec<String> {
+fn wg_endpoints(tunnels: &[String]) -> Vec<String> {
     let out = sys::run("wg", &["show", "all", "endpoints"], 3).unwrap_or_default();
     out.lines()
+        .filter(|l| l.split_whitespace().next().is_some_and(|i| tunnels.iter().any(|t| t == i)))
         .filter_map(|l| l.split_whitespace().nth(2))
         .filter_map(|ep| {
             let host = match ep.strip_prefix('[') {
@@ -289,6 +324,16 @@ fn wg_endpoints() -> Vec<String> {
             (!host.is_empty() && host != "(none)").then(|| host.to_string())
         })
         .collect()
+}
+
+/// Asks NetworkManager to end its VPNs, and whatever else it has on these interfaces.
+pub fn vpns_down(ifaces: &[String]) {
+    let active = sys::run("nmcli", &["-t", "-f", "UUID,TYPE,DEVICE", "connection", "show", "--active"], 3).unwrap_or_default();
+    for f in active.lines().map(split_terse).filter(|f| f.len() == 3) {
+        if f[1] == "vpn" || f[1] == "wireguard" || ifaces.contains(&f[2]) {
+            let _ = sys::run("nmcli", &["connection", "down", "uuid", &f[0]], 10);
+        }
+    }
 }
 
 fn protun_endpoints() -> Vec<String> {
@@ -355,6 +400,13 @@ mod tests {
         assert_eq!(parse_default_route("Link 3 (wlo1): yes\n"), Some(true));
         assert_eq!(parse_default_route("Link 2 (enp4s0): no"), Some(false));
         assert_eq!(parse_default_route(""), None);
+    }
+
+    #[test]
+    fn finds_the_servers_of_the_network() {
+        assert_eq!(ips("192.168.1.1 | 9.9.9.9\nfe80\\:\\:1\n--\n"), ["192.168.1.1", "9.9.9.9", "fe80::1"]);
+        assert_eq!(Warp::parse(Warp::Missing.word()), Some(Warp::Missing));
+        assert_eq!(Warp::parse(""), None);
     }
 
     #[test]

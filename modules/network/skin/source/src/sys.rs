@@ -82,14 +82,8 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<Lock>, String> {
 }
 
 pub fn is_root() -> bool {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return false;
-    };
-    status
-        .lines()
-        .find(|l| l.starts_with("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(2))
-        == Some("0")
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Runs a command and returns its stdout. Gives up after `secs` seconds:
@@ -144,24 +138,62 @@ pub fn sleep_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
 
+pub fn millis() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// 133 -> "2:13", 3725 -> "1h 02m".
+/// 133 -> "02:13", 3725 -> "1h 02m", 180000 -> "2d 02h".
 pub fn duration(secs: u64) -> String {
-    if secs >= 3600 {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
+    match secs {
+        0..3600 => format!("{:02}:{:02}", secs / 60, secs % 60),
+        3600..86400 => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
+        _ => format!("{}d {:02}h", secs / 86400, (secs % 86400) / 3600),
     }
 }
 
-/// Local wall clock "08:42" for an epoch time (via date: no libc needed).
+/// (year, day of the year, "08:42", "26 Dec") in local time.
+fn local(epoch: u64) -> (i32, i32, String, String) {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // SAFETY: localtime_r fills the struct that belongs to us; the pointers are valid.
+    let t = unsafe {
+        let (mut t, at): (libc::tm, _) = (std::mem::zeroed(), epoch as libc::time_t);
+        libc::localtime_r(&at, &mut t);
+        t
+    };
+    let month = MONTHS.get(t.tm_mon as usize).copied().unwrap_or("?");
+    (t.tm_year, t.tm_yday, format!("{:02}:{:02}", t.tm_hour, t.tm_min), format!("{:02} {month}", t.tm_mday))
+}
+
+/// "08:42".
 pub fn clock(epoch: u64) -> String {
-    run("date", &["-d", &format!("@{epoch}"), "+%H:%M"], 3)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "?".into())
+    local(epoch).2
+}
+
+/// "08:42:07".
+pub fn clock_s(epoch: u64) -> String {
+    format!("{}:{:02}", clock(epoch), epoch % 60)
+}
+
+/// "26 Dec", or nothing for today.
+pub fn day(epoch: u64) -> String {
+    let (at, today) = (local(epoch), local(now()));
+    if (at.0, at.1) == (today.0, today.1) { String::new() } else { at.3 }
+}
+
+/// Text from outside (names of networks and programs) without what a terminal would obey.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() && !('\u{202a}'..='\u{202e}').contains(c) && !('\u{2066}'..='\u{2069}').contains(c)).collect()
+}
+
+/// "root", "m-arts"; the number if nobody has it.
+pub fn user_name(uid: u32) -> String {
+    let all = fs::read_to_string(p("/etc/passwd")).unwrap_or_default();
+    let found = all.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.get(2).is_some_and(|n| *n == uid.to_string()));
+    found.map(|f| printable(f[0])).unwrap_or_else(|| uid.to_string())
 }
 
 /// Tells systemd the service is ready (Type=notify). Silent if not started
@@ -187,9 +219,17 @@ mod tests {
 
     #[test]
     fn durations() {
-        assert_eq!(duration(133), "2:13");
+        assert_eq!(duration(133), "02:13");
+        assert_eq!(duration(180_000), "2d 02h");
         assert_eq!(duration(600), "10:00");
         assert_eq!(duration(3725), "1h 02m");
+    }
+
+    #[test]
+    fn a_name_cannot_move_the_cursor() {
+        assert_eq!(printable("Caf\u{e9}\x1b[2J\u{202e}x\n"), "Caf\u{e9}[2Jx");
+        assert_eq!(clock_s(7).len(), 8);
+        assert!(!day(86_400 * 3).is_empty() && day(now()).is_empty());
     }
 
     #[test]

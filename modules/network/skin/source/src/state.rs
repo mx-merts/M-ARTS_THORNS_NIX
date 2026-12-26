@@ -2,11 +2,17 @@
 //!
 //!   state    one line per layer: "DNS SEAL 1731420000", plus "timer SEVER <deadline>"
 //!   events   one notification per line, read by the user's notifier
-//!   rules    the nftables ruleset applied last (for SKIN KS / SKIN LAN)
-//!   watch    what warp-cli last told the watcher (SKIN TUN → WATCHER)
+//!   rules    the nftables ruleset applied last (SPINE reads the WARP lists in it)
+//!   live     what the watcher last saw, for every screen (facts.rs)
+//!   held     what was refused (held.rs)
+//!   tunnel   for SPINE PANIC: "ready" or "waits", and why (watch.rs)
+//!   run/     one file per program started with SKIN RUN (launch.rs)
 //!
-//! /etc/skin/skin.conf (written by the NixOS module): "known=<SSID>" lines.
+//! /etc/skin/skin.conf (written by the NixOS module): conf.rs.
 //! /var/lib/skin/known (sudo SKIN TRUST, not in git): one SSID per line.
+//! /var/lib/skin/exceptions (sudo SKIN EXCEPT): except.rs.
+//! /var/lib/skin/log: what was done and what happened, kept over a reboot, without the
+//! names of networks: they would tell where this computer has been.
 
 use crate::model::{Layer, Mode};
 use crate::sys::{self, p};
@@ -108,6 +114,33 @@ pub fn event(title: &str, body: &str, sticky: bool) {
     }
 }
 
+pub const LOG: &str = "/var/lib/skin/log";
+/// The log is cut in half when it grows beyond this (some 3000 lines).
+const LOG_MAX: u64 = 128 * 1024;
+
+/// One line in the log: "SKIN SEVER TUNNEL", "WARP CONNECTED".
+pub fn log(text: &str) {
+    let path = p(LOG);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let lines: Vec<&str> = old.lines().collect();
+        let _ = sys::write_atomic(&path, &(lines[lines.len() / 2..].join("\n") + "\n"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(format!("{}\t{}\n", sys::now(), sys::printable(text)).as_bytes());
+    }
+}
+
+/// The newest lines of the log, newest first.
+pub fn log_lines(most: usize) -> Vec<(u64, String)> {
+    let text = std::fs::read(p(LOG)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    text.lines().rev().filter_map(|l| l.split_once('\t')).filter_map(|(t, what)| Some((t.trim_matches('\0').parse().ok()?, sys::printable(what)))).take(most).collect()
+}
+
 /// Networks trusted on this machine only (sudo SKIN TRUST). Kept out of
 /// git on purpose: a home SSID is enough to find the house on a Wi-Fi map.
 pub const TRUSTED: &str = "/var/lib/skin/known";
@@ -123,8 +156,7 @@ pub fn trusted_local() -> Vec<String> {
 
 /// SSIDs from the NixOS option programs.skin.knownNetworks.
 pub fn known_nix() -> Vec<String> {
-    let conf = sys::read(&p("/etc/skin/skin.conf")).unwrap_or_default();
-    lines_of(&conf).iter().filter_map(|l| l.strip_prefix("known=")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    crate::conf::load().known
 }
 
 /// Every known network (home): LAN stays open there while sealed.
@@ -171,7 +203,7 @@ mod tests {
         let mut s = State::default();
         s.modes[Layer::Ks.index()] = Mode::Rot;
         s.since[Layer::Ks.index()] = 1731420000;
-        s.timer = Some((Mode::Sever, 1731420600));
+        s.timer = Some((Mode::Rot, 1731420600));
         let back = parse(&format(&s));
         assert_eq!(back, s);
         assert_eq!(back.whole(), None);

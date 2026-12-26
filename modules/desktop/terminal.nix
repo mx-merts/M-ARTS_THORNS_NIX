@@ -93,7 +93,7 @@
     color7  #d8d0a3
     color15 #dce0dc
 
-    # NERV (ƝΞᚱꝞ) and SKIN (ᛊᛕᛁȠ) titles: these letters are drawn from
+    # NERV title (ƝΞᚱꝞ): these letters are drawn from
     # Junicode so their heights match (U+16A0-U+16F8: all runes)
     symbol_map U+019D,U+039E,U+A75E,U+0220,U+16A0-U+16F8 Junicode
   '';
@@ -102,6 +102,6 @@
   fonts.packages = with pkgs; [
     nerd-fonts.jetbrains-mono
     nerd-fonts.fira-code
-    junicode   # NERV and SKIN titles (medieval letters + runes)
+    junicode   # NERV title (medieval letters + runes)
   ];
 }

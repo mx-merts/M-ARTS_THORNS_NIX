@@ -1,6 +1,6 @@
 [package]
 name = "skin"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2021"
 authors = ["M-ARTS"]
 description = "SKIN - network membrane for THORNS (seal, sever, rot)"
@@ -12,6 +12,7 @@ name = "SKIN"
 path = "src/main.rs"
 
 [dependencies]
+libc = "=0.2.191"
 
 [profile.release]
 opt-level = "z"

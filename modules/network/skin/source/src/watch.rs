@@ -1,23 +1,41 @@
 //! SKIN WATCH: the root daemon (skin-watch.service).
 //!   - keeps the nftables table in line with the state (also re-creates it
-//!     if a firewall reload removed it, and follows Proton's endpoints)
-//!   - seals the membrane when a SEVER / ROT timer runs out
+//!     if a firewall reload removed it, and follows the endpoints of a VPN)
+//!   - lets WARP step aside while an exception needs the way, and calls it back
+//!   - seals the membrane when the ROT timer runs out
 //!   - watches the tunnel and DNS, reports a new network
 //!   - reminds while the kill switch is off by hand (it has no timer)
 //!   - waits while SPINE PANIC has cut the internet on purpose, and tells it whether the
 //!     tunnel stands (/run/skin/tunnel): before that PANIC lets no program talk
+//!   - writes down what it saw (/run/skin/live), for every screen
 //!
-//! Every finding becomes an event for the user's notifier.
+//! It sleeps until something happens (events.rs), at most 15 seconds. Every finding becomes
+//! an event for the user's notifier and a line in the log.
 
-use crate::firewall;
+use crate::conf::{self, Conf};
+use crate::events::{Events, Why};
+use crate::except::{self, Entry, What};
+use crate::facts::{self, Facts};
+use crate::firewall::{self, Pass, Plan};
+use crate::held::Book;
+use crate::launch::{self, Run};
 use crate::layers;
 use crate::model::{Layer, Mode};
-use crate::net::{self, Warp};
+use crate::net::{self, Net, Warp};
 use crate::state::{self, State};
 use crate::sys::{self, p};
 use std::time::{Duration, Instant};
 
-const TICK_MS: u64 = 3000;
+/// A look at least so often. SPINE takes /run/skin/tunnel for dead after 60 s.
+const CALM_MS: u64 = 15_000;
+/// While somebody waits for the tunnel.
+const BUSY_MS: u64 = 3_000;
+/// Services come and go without a sign that we could hear.
+const SERVICE_MS: u64 = 2_000;
+/// The network is asked for in full at least so often.
+const SCAN_S: u64 = 60;
+/// A VPN that changes its server is gone for a moment: WARP waits before it comes back.
+const BACK_S: u64 = 8;
 /// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
 const KS_FIRST_S: u64 = 30 * 60;
 const KS_EVERY_S: u64 = 60 * 60;
@@ -32,16 +50,27 @@ const PANIC_NET: &str = "/run/spine/panic/net";
 
 #[derive(Default)]
 struct Watch {
+    net: Net,
+    real_mac: bool,
+    scanned: Option<Instant>,
+    pass: Pass,
     last_rules: String,
+    book: Book,
     fw_error: bool,
-    last_ssid: Option<String>,
-    first: bool,
+    last_net: Option<(Option<String>, Option<String>)>,
+    warp: Option<Warp>,
+    proto: String,
+    up: u64,
+    aside: Option<Aside>,
+    /// When WARP comes back, after the last one that it stepped aside for has gone.
+    recall: Option<Instant>,
     tun_down_since: Option<Instant>,
-    tun_severed: bool,
+    tun_lost: bool,
     tun_rotting: bool,
     tun_kicks: u32,
+    dns: Option<bool>,
     dns_fails: u32,
-    dns_severed: bool,
+    dns_lost: bool,
     last_dns_check: Option<Instant>,
     ks_off_seen: Option<Instant>,
     ks_reminded: Option<Instant>,
@@ -49,6 +78,45 @@ struct Watch {
     /// The internet has just come back after PANIC. PANIC leaves WARP its line, but if it
     /// has lost its way nevertheless, nobody waits 30 seconds.
     wake: bool,
+    bad: Vec<String>,
+}
+
+/// What WARP makes room for.
+#[derive(Clone, Debug, PartialEq)]
+struct Aside {
+    name: String,
+    /// Another tunnel. Otherwise a service or a program that goes out without one.
+    vpn: bool,
+}
+
+/// Who needs the way now? A tunnel first: with one, everything has a way out again.
+fn aside(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Option<Aside> {
+    if !except::allowed(st) || st.mode(Layer::Tun) == Mode::Rot {
+        return None;
+    }
+    let tunnel = entries.iter().find_map(|e| match &e.what {
+        What::Interface(n) if except::is_up(n) && !except::is_card(n, net) => Some(Aside { name: n.clone(), vpn: true }),
+        _ => None,
+    });
+    let service = || entries.iter().find_map(|e| match &e.what {
+        What::Service(n) if except::service_group(n).is_some() => Some(Aside { name: n.clone(), vpn: false }),
+        _ => None,
+    });
+    tunnel.or_else(|| runs.iter().find(|r| r.group.is_some()).map(|r| Aside { name: r.name.clone(), vpn: false })).or_else(service)
+}
+
+/// The word behind an exception on the screen.
+fn word(e: &Entry, st: &State, net: &Net, warp: Option<Warp>) -> &'static str {
+    if let Some(why) = except::blocked(Some(&e.what), st) {
+        return why;
+    }
+    match &e.what {
+        What::Interface(n) if except::is_card(n, net) => "A CARD, NOT A TUNNEL",
+        What::Interface(n) => if except::is_up(n) { "CONNECTED" } else { "OFF" },
+        What::Service(n) => if except::service_group(n).is_some() { "OPEN" } else { "OFF" },
+        What::Address(..) if !e.what.local() && warp == Some(Warp::Connected) => "THROUGH WARP",
+        What::Address(..) => "OPEN",
+    }
 }
 
 impl Watch {
@@ -59,12 +127,9 @@ impl Watch {
     /// Gives what to tell when it begins or ends.
     fn hold(&mut self, panic: bool) -> Option<(&'static str, &'static str)> {
         if panic {
-            self.tun_down_since = None;
-            self.tun_severed = false;
-            self.tun_rotting = false;
-            self.tun_kicks = 0;
+            self.calm();
             self.dns_fails = 0;
-            self.dns_severed = false;
+            self.dns_lost = false;
             self.last_dns_check = None;
         }
         let told = match (self.panic, panic) {
@@ -76,6 +141,31 @@ impl Watch {
         self.panic = panic;
         told
     }
+
+    /// The tunnel is up, or nobody wants it: forget the outage.
+    fn calm(&mut self) {
+        self.tun_down_since = None;
+        self.tun_lost = false;
+        self.tun_rotting = false;
+        self.tun_kicks = 0;
+    }
+
+    /// How long to sleep.
+    fn pause(&self, st: &State, entries: &[Entry], now: u64) -> Duration {
+        let mut ms = CALM_MS;
+        let waits = self.net.iface.is_some() && st.mode(Layer::Tun) != Mode::Rot && self.aside.is_none() && self.warp != Some(Warp::Connected);
+        // Beside WARP much is refused, and SKIN HELD should know it soon.
+        if waits || self.fw_error || self.aside.is_some() {
+            ms = ms.min(BUSY_MS);
+        }
+        if except::allowed(st) && entries.iter().any(|e| matches!(e.what, What::Service(_))) {
+            ms = ms.min(SERVICE_MS);
+        }
+        if let Some((_, deadline)) = st.timer {
+            ms = ms.min(deadline.saturating_sub(now).max(1) * 1000);
+        }
+        Duration::from_millis(ms)
+    }
 }
 
 /// How often should it have been kicked by now?
@@ -85,26 +175,33 @@ fn kicks_due(down_s: u64) -> u32 {
 }
 
 /// What SPINE PANIC wants to know: may a program talk? "ready" or "waits", and why. A
-/// tunnel that the user has taken down himself is nothing to wait for.
-fn tunnel_line(now: u64, tun: Mode, warp: &Warp, network: bool) -> String {
-    let (word, why) = match (tun, warp) {
-        (Mode::Seal, _) if !network => ("waits", "no network"),
-        (Mode::Seal, Warp::Connected) => ("ready", "WARP connected"),
-        (Mode::Seal, Warp::Connecting) => ("waits", "WARP connecting"),
-        (Mode::Seal, Warp::Disconnected) => ("waits", "WARP disconnected"),
-        (Mode::Seal, Warp::Missing) => ("waits", "WARP does not answer"),
-        _ => ("ready", "tunnel taken down by you"),
+/// tunnel that the user has taken down himself (ROT) is nothing to wait for. An exception
+/// that goes out without a tunnel opens nothing for the other programs.
+fn tunnel_line(now: u64, tun: Mode, warp: Option<Warp>, aside: Option<&Aside>, network: bool) -> String {
+    let (word, why) = match (tun, aside, warp) {
+        (Mode::Rot, ..) => ("ready", "tunnel taken down by you".to_string()),
+        _ if !network => ("waits", "no network".into()),
+        (_, Some(a), _) if a.vpn => ("ready", format!("{} connected", a.name)),
+        (_, Some(a), _) => ("waits", format!("WARP aside for {}", a.name)),
+        (_, _, Some(Warp::Connected)) => ("ready", "WARP connected".into()),
+        (_, _, Some(Warp::Connecting)) => ("waits", "WARP connecting".into()),
+        (_, _, Some(Warp::Disconnected)) => ("waits", "WARP disconnected".into()),
+        (_, _, Some(Warp::Missing) | None) => ("waits", "WARP does not answer".into()),
     };
-    format!("{now}\t{word}\t{why}\n")
+    format!("{now}\t{word}\t{}\n", sys::printable(&why))
 }
 
-fn tell_spine(now: u64, tun: Mode, warp: &Warp, network: bool) {
-    let _ = sys::write_atomic(&p(&format!("{}/tunnel", state::DIR)), &tunnel_line(now, tun, warp, network));
+fn connect() {
+    let _ = sys::run("warp-cli", &["--accept-tos", "connect"], 10);
+}
+
+fn disconnect() {
+    let _ = sys::run("warp-cli", &["--accept-tos", "disconnect"], 10);
 }
 
 fn kick() {
-    let _ = sys::run("warp-cli", &["--accept-tos", "disconnect"], 10);
-    let _ = sys::run("warp-cli", &["--accept-tos", "connect"], 10);
+    disconnect();
+    connect();
 }
 
 pub fn run() -> i32 {
@@ -112,78 +209,135 @@ pub fn run() -> i32 {
         eprintln!("SKIN WATCH must run as root (skin-watch.service)");
         return 1;
     }
+    let _ = std::fs::create_dir_all(p(&format!("{}/run", state::DIR)));
+    let old = facts::load();
     {
         let _lock = sys::lock_exclusive(&p(&format!("{}/lock", state::DIR)));
         // A fresh boot (/run is empty): everything sealed.
         if !p(&format!("{}/state", state::DIR)).exists() {
             let _ = state::save(&State::default());
+            state::log("STARTED, SEALED");
         }
         // First rules from sysfs alone, before NetworkManager (it waits for
         // READY: Before=network-pre.target). No nmcli here: asking
         // NetworkManager now would start it early and wait on ourselves.
-        let st = state::load();
-        let first = firewall::ruleset(&firewall::Plan { ks: st.mode(Layer::Ks), lan: st.mode(Layer::Lan), net: &net::uplinks(), wg: &[] });
+        let first = firewall::ruleset(&Plan { st: &state::load(), net: &net::uplinks(), conf: &conf::load(), pass: &Pass::default() });
         if let Err(e) = firewall::apply(&first) {
-            state::event("KILLSWITCH SEVERED", &format!("firewall rules failed: {e}"), true);
+            state::event("KILLSWITCH FAILED", &format!("firewall rules failed: {e}"), true);
         }
     }
     sys::notify_ready();
-    let mut w = Watch { first: true, ..Watch::default() };
+    let mut events = Events::open();
+    // A restart of the watcher (rebuild) is no new connection.
+    let still = old.warp == Some(Warp::Connected);
+    let mut w = Watch { book: Book::open(), warp: old.warp, up: if still { old.up } else { 0 }, proto: old.proto, ..Watch::default() };
+    w.book.totals = old.held;
+    let mut why = Why { net: true, nft: true, file: true };
     loop {
-        tick(&mut w);
-        sys::sleep_ms(TICK_MS);
+        let start = Instant::now();
+        let next = tick(&mut w, why);
+        events.again();
+        // One change is many messages: gather them, and never run in circles.
+        why = events.wait(next);
+        if why.any() {
+            std::thread::sleep(Duration::from_millis(150).max(Duration::from_millis(400).saturating_sub(start.elapsed())));
+            let more = events.wait(Duration::ZERO);
+            why = Why { net: why.net || more.net, nft: why.nft || more.nft, file: why.file || more.file };
+        }
     }
 }
 
-fn tick(w: &mut Watch) {
+/// Loads the rules if they are not the ones in the kernel.
+fn rules(w: &mut Watch, st: &State, conf: &Conf, now: u64) {
+    let script = firewall::ruleset(&Plan { st, net: &w.net, conf, pass: &w.pass });
+    let there = firewall::list();
+    if let Ok(text) = &there {
+        if w.book.take(text, now) {
+            w.book.save();
+        }
+    }
+    if script == w.last_rules && there.is_ok() {
+        return;
+    }
+    match firewall::apply(&script) {
+        Ok(()) => {
+            w.book.fresh();
+            if w.fw_error {
+                state::event("KILLSWITCH BACK", "firewall rules loaded again", false);
+                state::log("KILLSWITCH BACK");
+            }
+            w.fw_error = false;
+            let _ = sys::write_atomic(&p(&format!("{}/rules", state::DIR)), &script);
+            w.last_rules = script;
+        }
+        Err(e) => {
+            if !w.fw_error {
+                state::event("KILLSWITCH FAILED", &format!("firewall rules failed: {e}"), true);
+                state::log("KILLSWITCH FAILED");
+            }
+            w.fw_error = true;
+        }
+    }
+}
+
+/// Looks at everything once. Gives how long nothing has to be done.
+fn tick(w: &mut Watch, why: Why) -> Duration {
     let _lock = match sys::try_lock_exclusive(&p(&format!("{}/lock", state::DIR))) {
         Ok(Some(l)) => l,
-        Ok(None) | Err(_) => return,
+        // A command of SKIN is at work: look again right after it.
+        Ok(None) | Err(_) => {
+            w.scanned = None;
+            return Duration::from_millis(300);
+        }
     };
 
     let now = sys::now();
     let mono = Instant::now();
+    let since = |t: Option<Instant>| t.map(|t| mono.saturating_duration_since(t).as_secs());
     let mut st = state::load();
 
-    // 1. Timer of a whole-membrane SEVER / ROT.
+    // 1. Timer of a whole-membrane ROT.
     if let Some((mode, deadline)) = st.timer {
         if now >= deadline {
             st.timer = None;
-            let outcomes = layers::transition(&Layer::ALL, Mode::Seal, &mut st, None);
+            let outcomes = layers::transition(&Layer::ALL, Mode::Seal, &mut st);
             let _ = state::save(&st);
+            state::log(&format!("{} EXPIRED, SEALED", mode.name()));
             state::event(&format!("{} EXPIRED ── SEALED", mode.name()), &format!("sealed by itself · {}", layers::summary(&outcomes)), false);
             w.last_rules.clear();
-            return;
+            w.scanned = None;
+            return Duration::from_millis(300);
         }
     }
 
-    let n = net::scan();
+    // 2. The network, if something has happened there.
+    if why.net || why.file || since(w.scanned).is_none_or(|s| s >= SCAN_S) {
+        w.net = net::scan();
+        let mac = w.net.iface.as_deref().map(net::macs).unwrap_or((None, None));
+        w.real_mac = mac.0.is_some() && mac.0 == mac.1;
+        w.scanned = Some(mono);
+    }
+    let n = w.net.clone();
+    let conf = conf::load();
+    let (entries, mut bad) = except::load(&conf);
+    bad.extend(conf.bad.clone());
+    let runs = launch::runs();
 
-    // 2. Firewall follows the state, the network and the VPN endpoints.
-    let wg = net::vpn_endpoints();
-    let script = firewall::ruleset(&firewall::Plan { ks: st.mode(Layer::Ks), lan: st.mode(Layer::Lan), net: &n, wg: &wg });
-    if script != w.last_rules || !firewall::present() {
-        match firewall::apply(&script) {
-            Ok(()) => {
-                if w.fw_error {
-                    state::event("KILLSWITCH SEALED", "firewall rules loaded again", false);
-                }
-                w.fw_error = false;
-                w.last_rules = script.clone();
-                let _ = sys::write_atomic(&p(&format!("{}/rules", state::DIR)), &script);
-            }
-            Err(e) => {
-                if !w.fw_error {
-                    state::event("KILLSWITCH SEVERED", &format!("firewall rules failed: {e}"), true);
-                }
-                w.fw_error = true;
-            }
+    // 3. Firewall follows the state, the network and the exceptions. It comes before WARP
+    //    moves: a VPN has its way out before WARP leaves, and nothing else ever gets one.
+    w.pass = layers::pass(&st, &n, &entries, &runs);
+    rules(w, &st, &conf, now);
+    if bad != w.bad {
+        if !bad.is_empty() {
+            state::event("SETTINGS NOT UNDERSTOOD", &bad.join(" · "), true);
         }
+        w.bad = bad;
     }
 
-    // 2b. DNS SEAL: no uplink may be a DNS default route (NetworkManager
-    //     turns it back on with every reconnect / DHCP renewal).
-    if st.mode(Layer::Dns) == Mode::Seal {
+    // 3b. DNS: no uplink may be a DNS default route (NetworkManager turns it back on with
+    //     every reconnect / DHCP renewal). The firewall already holds such queries; this
+    //     keeps resolved from asking there and waiting for nothing.
+    if st.mode(Layer::Dns) != Mode::Rot && (why.net || why.file || w.scanned == Some(mono)) {
         for i in &n.uplinks {
             if net::dns_default_route(i) == Some(true) {
                 let _ = sys::run("resolvectl", &["default-route", i, "false"], 5);
@@ -191,108 +345,122 @@ fn tick(w: &mut Watch) {
         }
     }
 
-    // 3. A new network.
-    if n.iface.is_some() && n.ssid != w.last_ssid {
-        if !w.first || n.ssid.is_some() {
-            if let Some(ssid) = &n.ssid {
-                if !n.known {
-                    let lan = if st.mode(Layer::Lan) == Mode::Seal { "LAN isolated" } else { "LAN not isolated" };
-                    state::event(&format!("UNKNOWN NETWORK ── {ssid}"), &format!("{lan} · login page? sudo SKIN SEVER"), false);
-                }
+    // 4. A new network.
+    let here = (n.iface.clone(), n.ssid.clone());
+    if n.iface.is_some() && w.last_net.as_ref() != Some(&here) {
+        if w.last_net.is_some() || n.ssid.is_some() {
+            if let Some(ssid) = n.ssid.as_ref().filter(|_| !n.known) {
+                let lan = if st.mode(Layer::Lan) != Mode::Rot { "LAN isolated" } else { "LAN not isolated" };
+                state::event(&format!("UNKNOWN NETWORK ── {}", sys::printable(ssid)), &format!("{lan} · login page? sudo SKIN SEVER, sudo SKIN LOGIN"), false);
             }
         }
-        w.last_ssid = n.ssid.clone();
+        if w.last_net.is_some() {
+            state::log(&format!("NETWORK {}", here.0.as_deref().unwrap_or("?")));
+        }
+        w.last_net = Some(here);
         w.tun_down_since = None;
     }
-    w.first = false;
 
-    // 3b. SPINE PANIC.
+    // 5. SPINE PANIC.
     if let Some((title, body)) = w.hold(p(PANIC).exists() && !p(PANIC_NET).exists()) {
         state::event(title, body, false);
-    }
-    let tun = st.mode(Layer::Tun);
-    let (warp, said) = if tun == Mode::Seal && n.iface.is_some() { net::warp_said() } else { (Warp::Disconnected, String::new()) };
-    tell_spine(now, tun, &warp, n.iface.is_some());
-    if w.panic {
-        return;
+        state::log(if w.panic { "SPINE PANIC" } else { "SPINE LETS THE INTERNET BACK" });
     }
 
-    // 4. Tunnel. What warp-cli said is kept in /run/skin/watch (SKIN TUN).
-    if tun == Mode::Seal && n.iface.is_some() {
+    // 6. WARP, and who it makes room for.
+    let tun = st.mode(Layer::Tun);
+    let network = n.iface.is_some();
+    let (warp, said) = if tun != Mode::Rot && network { net::warp_said() } else { (Warp::Disconnected, String::new()) };
+    let before = w.warp.replace(warp);
+    let wanted = aside(&st, &n, &entries, &runs);
+    if wanted != w.aside {
+        if let Some(old) = w.aside.as_ref().filter(|o| wanted.as_ref().map(|a| &a.name) != Some(&o.name)) {
+            state::log(&format!("{} {}", old.name.to_uppercase(), if old.vpn { "DISCONNECTED" } else { "ENDED" }));
+            // Another tunnel may come back at once, a program not.
+            w.recall = Some(mono + Duration::from_secs(if old.vpn { BACK_S } else { 0 }));
+        }
+        if let Some(new) = wanted.as_ref().filter(|a| a.vpn) {
+            state::log(&format!("{} CONNECTED", new.name.to_uppercase()));
+        }
+        w.aside = wanted;
+    }
+    let mut next = Duration::MAX;
+    if w.aside.is_some() || tun != Mode::Sever || !network {
+        w.recall = None;
+    }
+    if w.aside.is_some() {
+        w.calm();
+        if matches!(warp, Warp::Connected | Warp::Connecting) {
+            disconnect();
+            w.warp = Some(Warp::Disconnected);
+        }
+    }
+    if let Some(at) = w.recall {
+        next = Duration::from_secs(1);
+        if mono >= at {
+            w.recall = None;
+            connect();
+        }
+    }
+    let up = w.warp == Some(Warp::Connected);
+    if up && (w.up == 0 || before != Some(Warp::Connected)) {
+        w.up = now;
+        w.proto = net::warp_protocol();
+        state::log("WARP CONNECTED");
+    }
+    if !up {
+        w.up = 0;
+    }
+    let _ = sys::write_atomic(&p(&format!("{}/tunnel", state::DIR)), &tunnel_line(now, tun, w.warp, w.aside.as_ref(), network));
+
+    // 7. An outage of the tunnel.
+    if !w.panic && tun != Mode::Rot && network && w.aside.is_none() && w.recall.is_none() {
         // After 30 seconds is late (25 Dec 2026: about 40 s without internet). A tunnel that
         // stands is left alone.
-        if std::mem::take(&mut w.wake) && warp != Warp::Connected {
+        if std::mem::take(&mut w.wake) && !up {
             w.tun_kicks = 1;
             kick();
             state::event("TUNNEL KICKED", "internet is back after SPINE PANIC · disconnected and reconnected WARP", false);
         }
-        let _ = sys::write_atomic(&p(&format!("{}/watch", state::DIR)), &format!("{now}\t{warp:?}\t{said}\n"));
-        if warp == Warp::Connected {
-            if w.tun_severed {
-                state::event("TUNNEL SEALED", "WARP back · traffic released", false);
+        if up {
+            if w.tun_lost {
+                state::event("TUNNEL BACK", "WARP back · traffic released", false);
             }
-            w.tun_down_since = None;
-            w.tun_severed = false;
-            w.tun_rotting = false;
-            w.tun_kicks = 0;
+            w.calm();
         } else {
-            let since = *w.tun_down_since.get_or_insert(mono);
-            let down = mono.saturating_duration_since(since).as_secs();
-            // Self-heal, less and less often: warp-svc that came up before the
-            // network ("Connection failed to start error=NoNetwork") could
-            // stay stuck and stop answering warp-cli; a disconnect + connect
-            // got it going in 3 s (22 Nov 2026, by hand: SKIN ROT, SKIN SEAL).
-            if kicks_due(down) > w.tun_kicks {
-                let first = w.tun_kicks == 0;
-                w.tun_kicks = kicks_due(down);
-                kick();
-                if first {
-                    state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it, and again if that is not enough", false);
-                }
-            }
-            let held = st.mode(Layer::Ks) == Mode::Seal;
-            if down >= 15 && !w.tun_severed {
-                let body = if held {
-                    format!("WARP lost · traffic held by KILLSWITCH · warp-cli: {said} · without WARP: sudo SKIN SEVER TUN KS")
-                } else {
-                    format!("WARP lost · traffic goes out directly (KILLSWITCH is off) · warp-cli: {said}")
-                };
-                state::event("TUNNEL SEVERED", &body, true);
-                w.tun_severed = true;
-            }
-            if down >= 300 && !w.tun_rotting {
-                state::event("TUNNEL ROTTING", "WARP down for 5 min · this network may block WARP · sudo SKIN SEVER TUN KS", true);
-                w.tun_rotting = true;
-            }
+            outage(w, &st, mono, &said);
         }
-    } else {
-        w.tun_down_since = None;
-        w.tun_severed = false;
-        w.tun_rotting = false;
-        w.tun_kicks = 0;
+    } else if !w.panic {
+        w.calm();
         w.wake = false;
     }
 
-    // 5. DNS, every 30 s while connected.
-    let dns_due = w.last_dns_check.is_none_or(|t| mono.saturating_duration_since(t) >= Duration::from_secs(30));
-    if st.mode(Layer::Dns) == Mode::Seal && n.iface.is_some() && dns_due {
+    // 8. DNS, every 30 s while connected. Not beside a program that has the way for itself.
+    let alone = w.aside.as_ref().is_some_and(|a| !a.vpn);
+    if st.mode(Layer::Dns) == Mode::Rot || !network || alone {
+        w.dns = None;
+    } else if !w.panic && since(w.last_dns_check).is_none_or(|s| s >= 30) {
         w.last_dns_check = Some(mono);
-        if net::dnscrypt_active() && net::dns_ok() {
-            if w.dns_severed {
-                state::event("DNS SEALED", "encrypted DNS answers again", false);
+        let good = net::dnscrypt_active() && net::dns_ok();
+        w.dns = Some(good);
+        if good {
+            if w.dns_lost {
+                state::event("DNS BACK", "encrypted DNS answers again", false);
+                state::log("DNS BACK");
             }
             w.dns_fails = 0;
-            w.dns_severed = false;
+            w.dns_lost = false;
         } else {
             w.dns_fails += 1;
-            if w.dns_fails >= 2 && !w.dns_severed {
-                state::event("DNS SEVERED", "dnscrypt does not answer · retrying", true);
-                w.dns_severed = true;
+            if w.dns_fails >= 2 && !w.dns_lost {
+                state::event("DNS LOST", "encrypted DNS does not answer · trying again", true);
+                state::log("DNS LOST");
+                w.dns_lost = true;
             }
         }
     }
 
-    // 6. KILLSWITCH off by hand. SKIN SEVER KS / ROT KS has no timer and
+    // 9. KILLSWITCH off by hand. SKIN ROT KS has no timer and
     //    stays until SKIN SEAL KS, so it is not forgotten: a reminder after
     //    30 min, then every hour. Nothing is changed, it only reminds.
     if ks_off_by_hand(&st).is_some() {
@@ -310,12 +478,69 @@ fn tick(w: &mut Watch) {
         w.ks_off_seen = None;
         w.ks_reminded = None;
     }
+
+    // 10. For the screens, and for the programs that wait in front of the gate.
+    Facts {
+        time: now,
+        iface: n.iface.unwrap_or_default(),
+        wifi: n.wifi,
+        ssid: n.ssid.unwrap_or_default(),
+        known: n.known,
+        gateway: n.gw4.or(n.gw6).unwrap_or_default(),
+        real_mac: w.real_mac,
+        warp: w.warp,
+        said,
+        proto: w.proto.clone(),
+        up: w.up,
+        aside: w.aside.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        vpn: w.aside.as_ref().is_some_and(|a| a.vpn),
+        loaded: !w.fw_error,
+        dns: w.dns,
+        held: w.book.totals,
+        panic: w.panic,
+        entries: entries.iter().map(|e| word(e, &st, &w.net, w.warp).to_string()).collect(),
+        runs: runs.iter().map(|r| (r.unit.clone(), r.name.clone(), !w.fw_error && w.warp != Some(Warp::Connected) && r.group.as_ref().is_some_and(|g| w.pass.groups.contains(g) || w.pass.logins.contains(g)))).collect(),
+    }
+    .write();
+    next.min(w.pause(&st, &entries, now))
+}
+
+/// WARP is down although it should not be.
+fn outage(w: &mut Watch, st: &State, mono: Instant, said: &str) {
+    let since = *w.tun_down_since.get_or_insert(mono);
+    let down = mono.saturating_duration_since(since).as_secs();
+    // Self-heal, less and less often: warp-svc that came up before the
+    // network ("Connection failed to start error=NoNetwork") could
+    // stay stuck and stop answering warp-cli; a disconnect + connect
+    // got it going in 3 s (22 Nov 2026, by hand: SKIN ROT, SKIN SEAL).
+    if kicks_due(down) > w.tun_kicks {
+        let first = w.tun_kicks == 0;
+        w.tun_kicks = kicks_due(down);
+        kick();
+        if first {
+            state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it, and again if that is not enough", false);
+        }
+    }
+    if down >= 15 && !w.tun_lost {
+        let body = if st.mode(Layer::Ks) != Mode::Rot {
+            format!("WARP lost · traffic held by KILLSWITCH · warp-cli: {said} · without WARP: sudo SKIN ROT TUN KS")
+        } else {
+            format!("WARP lost · traffic goes out directly (KILLSWITCH is off) · warp-cli: {said}")
+        };
+        state::event("TUNNEL LOST", &body, true);
+        state::log("WARP LOST");
+        w.tun_lost = true;
+    }
+    if down >= 300 && !w.tun_rotting {
+        state::event("TUNNEL STILL LOST", "WARP down for 5 min · this network may block WARP · sudo SKIN ROT TUN KS", true);
+        w.tun_rotting = true;
+    }
 }
 
 /// When the kill switch went off by hand (0 = unknown). None while it is
-/// sealed, and while a whole SEVER / ROT runs: its timer seals it anyway.
+/// armed, and while a whole ROT runs: its timer seals it anyway.
 fn ks_off_by_hand(st: &State) -> Option<u64> {
-    (st.mode(Layer::Ks) != Mode::Seal && st.timer.is_none()).then(|| st.since[Layer::Ks.index()])
+    (st.mode(Layer::Ks) == Mode::Rot && st.timer.is_none()).then(|| st.since[Layer::Ks.index()])
 }
 
 /// First reminder KS_FIRST_S after the kill switch went off, then one every
@@ -342,10 +567,9 @@ mod tests {
     #[test]
     fn only_a_kill_switch_off_by_hand_is_reminded() {
         assert_eq!(ks_off_by_hand(&State::default()), None);
-        assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, None)), Some(1000));
+        assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, None)), None);
         assert_eq!(ks_off_by_hand(&ks(Mode::Rot, 1000, None)), Some(1000));
-        // a whole SEVER / ROT seals itself when its timer runs out
-        assert_eq!(ks_off_by_hand(&ks(Mode::Sever, 1000, Some((Mode::Sever, 1600)))), None);
+        // a whole ROT seals itself when its timer runs out
         assert_eq!(ks_off_by_hand(&ks(Mode::Rot, 1000, Some((Mode::Rot, 2800)))), None);
     }
 
@@ -356,20 +580,41 @@ mod tests {
 
     #[test]
     fn spine_hears_ready_only_for_a_tunnel_that_stands() {
-        let line = |tun, warp, network| tunnel_line(7, tun, &warp, network);
-        assert_eq!(line(Mode::Seal, Warp::Connected, true), "7\tready\tWARP connected\n");
-        for w in [Warp::Connecting, Warp::Disconnected, Warp::Missing] {
-            assert!(line(Mode::Seal, w, true).starts_with("7\twaits\tWARP "));
+        let line = |tun, warp, aside: Option<&Aside>, network| tunnel_line(7, tun, Some(warp), aside, network);
+        let (vpn, program) = (Aside { name: "proton0".into(), vpn: true }, Aside { name: "x".into(), vpn: false });
+        for tun in [Mode::Seal, Mode::Sever] {
+            assert_eq!(line(tun, Warp::Connected, None, true), "7\tready\tWARP connected\n");
+            for w in [Warp::Connecting, Warp::Disconnected, Warp::Missing] {
+                assert!(line(tun, w, None, true).starts_with("7\twaits\tWARP "));
+            }
+            assert_eq!(line(tun, Warp::Connected, None, false), "7\twaits\tno network\n");
         }
-        assert_eq!(line(Mode::Seal, Warp::Connected, false), "7\twaits\tno network\n");
-        assert!(line(Mode::Sever, Warp::Disconnected, true).contains("\tready\t") && line(Mode::Rot, Warp::Missing, true).contains("\tready\t"));
+        assert_eq!(line(Mode::Sever, Warp::Disconnected, Some(&vpn), true), "7\tready\tproton0 connected\n");
+        assert!(line(Mode::Sever, Warp::Disconnected, Some(&program), true).contains("\twaits\t"), "one program is out, the others are not");
+        assert!(line(Mode::Rot, Warp::Missing, None, true).contains("\tready\t"));
+    }
+
+    #[test]
+    fn it_sleeps_long_only_when_nobody_waits() {
+        let mut w = Watch { warp: Some(Warp::Connected), net: Net { iface: Some("wlo1".into()), ..Net::default() }, ..Watch::default() };
+        let mut st = State::default();
+        let service = [Entry { what: What::parse(&["service", "x"]).unwrap(), nix: false }];
+        assert_eq!(w.pause(&st, &service, 0).as_millis() as u64, CALM_MS);
+        st.modes[Layer::Tun.index()] = Mode::Sever;
+        st.modes[Layer::Ks.index()] = Mode::Sever;
+        assert_eq!(w.pause(&st, &service, 0).as_millis() as u64, SERVICE_MS);
+        w.warp = Some(Warp::Disconnected);
+        assert_eq!(w.pause(&st, &[], 0).as_millis() as u64, BUSY_MS);
+        w.warp = Some(Warp::Connected);
+        st.timer = Some((Mode::Rot, 105));
+        assert_eq!(w.pause(&st, &[], 100).as_secs(), 5);
     }
 
     #[test]
     fn panic_is_no_outage_and_afterwards_it_counts_from_zero() {
-        let mut w = Watch { tun_kicks: 2, tun_severed: true, tun_down_since: Some(Instant::now()), dns_fails: 3, ..Watch::default() };
+        let mut w = Watch { tun_kicks: 2, tun_lost: true, tun_down_since: Some(Instant::now()), dns_fails: 3, ..Watch::default() };
         assert_eq!(w.hold(true).unwrap().0, "HELD BY SPINE PANIC");
-        assert!(w.tun_kicks == 0 && !w.tun_severed && w.tun_down_since.is_none() && w.dns_fails == 0);
+        assert!(w.tun_kicks == 0 && !w.tun_lost && w.tun_down_since.is_none() && w.dns_fails == 0);
         assert!(w.hold(true).is_none(), "said once");
         assert!(!w.wake);
         assert_eq!(w.hold(false).unwrap().0, "SPINE LETS THE INTERNET BACK");

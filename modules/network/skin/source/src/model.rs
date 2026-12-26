@@ -46,7 +46,7 @@ impl Layer {
 pub enum Mode {
     /// Full strength (the default at every boot).
     Seal,
-    /// Opened just enough to get through a login page.
+    /// As closed as SEAL, but what the user has put on his list may pass (except.rs).
     Sever,
     /// Every protection dropped (last resort).
     Rot,
@@ -81,14 +81,6 @@ impl Mode {
         }
     }
 
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Mode::Seal => "●",
-            Mode::Sever => "✂",
-            Mode::Rot => "☠",
-        }
-    }
-
     pub fn parse(s: &str) -> Option<Mode> {
         let s = s.to_ascii_uppercase();
         Mode::ALL.into_iter().find(|m| m.name() == s)
@@ -97,8 +89,8 @@ impl Mode {
     /// Minutes until the whole membrane seals itself again.
     pub fn whole_timer_min(self) -> Option<u64> {
         match self {
-            Mode::Seal => None,
-            Mode::Sever => Some(10),
+            // SEVER is closed too, and a timer would cut a VPN in the middle.
+            Mode::Seal | Mode::Sever => None,
             Mode::Rot => Some(30),
         }
     }
@@ -119,5 +111,6 @@ mod tests {
         assert_eq!(Mode::parse("sever"), Some(Mode::Sever));
         assert_eq!(Mode::parse("ROT"), Some(Mode::Rot));
         assert_eq!(Mode::parse("snap"), None);
+        assert_eq!([Mode::Seal, Mode::Sever, Mode::Rot].map(Mode::whole_timer_min), [None, None, Some(30)]);
     }
 }
