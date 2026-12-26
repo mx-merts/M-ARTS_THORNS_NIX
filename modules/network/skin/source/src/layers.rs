@@ -56,10 +56,13 @@ fn dns(mode: Mode, net: &Net) -> Result<String, String> {
     }
 }
 
-/// The tunnels of the exception list that are up now.
+/// The tunnels of the exception list that are up now, and whatever has taken the way out
+/// from the card for another VPN.
 fn others() -> Vec<String> {
     let (list, net) = (except::load(&conf::load()).0, net::scan());
-    list.into_iter().filter_map(|e| if let What::Interface(n) = e.what { Some(n) } else { None }).filter(|n| except::is_up(n) && !except::is_card(n, &net)).collect()
+    let mut out: Vec<String> = list.into_iter().filter_map(|e| if let What::Interface(n) = e.what { Some(n) } else { None }).filter(|n| except::is_up(n) && !except::is_card(n, &net)).collect();
+    out.extend(net.taker.filter(|t| !out.contains(t)));
+    out
 }
 
 fn tun(mode: Mode) -> Result<String, String> {
@@ -112,10 +115,14 @@ pub fn pass(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Pass {
             What::Interface(_) => {}
             What::Address(ip, port) => out.addresses.push((*ip, *port)),
             What::Service(n) => out.groups.extend(except::service_group(n)),
+            What::App(n) => out.groups.extend(except::app_groups(n)),
         }
     }
     if !out.interfaces.is_empty() {
         out.endpoints = net::vpn_endpoints(&out.interfaces);
+        // The VPNs of NetworkManager run below it. They try another server, port or protocol
+        // when one does not answer, so the way is open for them and not for an address.
+        out.groups.extend(except::service_group("NetworkManager.service"));
     }
     if except::allowed(st) {
         for r in runs {

@@ -61,13 +61,14 @@ password is asked for then. While it is closed nothing runs.
 
 ## Something new needs the internet
 
-SKIN knows no products, only four kinds of exception. They count in SEVER only.
+SKIN knows no products, only five kinds of exception. They count in SEVER only.
 
 | Kind | Example | WARP | Needs SEVER on |
 | --- | --- | --- | --- |
 | INTERFACE | `sudo SKIN EXCEPT ADD INTERFACE wg0` | steps aside while it is up | TUN KS |
 | ADDRESS | `sudo SKIN EXCEPT ADD ADDRESS 203.0.113.7 UDP 51820` | stays | KS (local address: LAN; port 53 or 853: DNS too) |
 | SERVICE | `sudo SKIN EXCEPT ADD SERVICE x.service` | steps aside while it runs | TUN KS |
+| APP | `sudo SKIN EXCEPT ADD APP proton` | stays | TUN KS |
 | PROGRAM | `sudo SKIN RUN steam` | steps aside while it runs | TUN KS |
 
 1. `sudo SKIN SEVER`, start it.
@@ -77,29 +78,47 @@ SKIN knows no products, only four kinds of exception. They count in SEVER only.
 No rebuild is needed. The list is in `/var/lib/skin/exceptions` (this machine only); what
 should come along with the configuration goes into `programs.skin.exceptions`.
 
-Another VPN needs its INTERFACE. Where it connects to is found by itself for WireGuard and
-for the VPNs of NetworkManager (Proton); for any other one add the ADDRESS of its server.
+An APP is a program with a window, known by the name of its `.desktop` file; while it is open
+a part of the name is enough. It may be open all day, so it does not move WARP: with WARP up
+its traffic goes through WARP, and only what leaves outside the tunnel needs the exception.
+
+**Another VPN** needs up to three lines: its INTERFACE, its APP if it has a window, and its
+SERVICE if it has a daemon of its own. Not the addresses of its servers: these three may try
+any server, port and protocol. VPNs of NetworkManager need no SERVICE (NetworkManager itself is
+let out while an INTERFACE is on the list), WireGuard servers are found with `wg`.
+
+**While a VPN connects** (NetworkManager starts one, or something without hardware takes the
+default route) WARP steps aside at once: `PROTON0  CONNECTING`. It comes back when there was
+no sign of a VPN for 30 seconds, because a VPN with a weak line tries again and again and WARP
+would run into the middle of it. Until then everything else has no internet: `PROTON0  GONE`.
+Sooner: `sudo SKIN SEVER`.
 
 **Why WARP steps aside:** while it is connected its own firewall (`inet cloudflare-warp`,
 policy drop) lets nothing but the own network pass beside the tunnel, and no rule of SKIN
 can change that. So during a SERVICE or PROGRAM exception everything else has no internet.
 
-**What an exception costs:** the network you are in sees that traffic. Programs started by an
+**What an exception costs:** the network you are in sees that traffic. An APP that asks its
+servers something while no tunnel stands does so with the real address, and a program of the
+same user could pretend to be that app. Programs started by an
 exempted program are exempt too. A program that hands its work to one that already runs
 (a second Firefox window) is not: close it first.
 
 ## Proton VPN
 
-`proton0` is on the list from the start.
+`proton0` and the window of Proton (`proton.vpn.app.gtk`) are on the list from the start.
 
 ```bash
 sudo SKIN SEVER      # then connect Proton as usual
 ```
 
-Proton connects through WARP, the watcher opens the way for its server, then WARP steps
-aside. The kill switch stays shut for everything else. When Proton ends WARP comes back
-after 8 seconds (a change of the server is no end). If Proton cannot connect while WARP is
-up: `sudo SKIN ROT TUN KS`, connect, `sudo SKIN SEVER`. Keep Proton's own kill switch off.
+Before Proton builds its tunnel it knocks at the server (TCP), and its own kill switch takes
+the default route for that time. SKIN 0.3.0 refused the knock and Proton gave up with
+"timeout" (26 Dec 2026). Now the window and NetworkManager may knock wherever they like, WARP
+steps aside when it begins, and the kill switch stays shut for everything else. When Proton
+ends WARP comes back after 30 seconds. Keep Proton's own kill switch off.
+
+Disconnect in the window before `sudo SKIN SEAL` if Proton is still trying: SEAL ends its
+connection, but the window would start the next one, and nothing gets out until it stops.
 
 An endpoint stays allowed for 2 minutes after it was last seen (`/run/skin/vpn-endpoints`):
 the app tears a connection down before it makes a new one.
@@ -145,11 +164,13 @@ left out and shown in `SKIN KS` as `BAD LINE`.
 ## The watcher
 
 `skin-watch` sleeps until something changes: the kernel (interfaces, routes, nft tables),
-NetworkManager (connections, VPNs), files (commands of SKIN, SPINE PANIC). It looks at least
+NetworkManager (connections, VPNs), files (commands of SKIN, SPINE PANIC), a service or an app
+of the list that starts. It looks at least
 every 15 seconds, and every 3 while the tunnel is down. It
 
 - loads the rules before the network comes up, and again within a moment if they disappear;
-- reconnects WARP after 30, 90 and 210 seconds, then every 5 minutes (`TUNNEL KICKED`);
+- reconnects WARP after 30, 90 and 210 seconds, then every 5 minutes (`TUNNEL KICKED`); in SEAL it
+  first ends what a VPN has left in the way;
 - tries DNS every 30 seconds;
 - tells SPINE PANIC whether the tunnel stands (`/run/skin/tunnel`); during PANIC it reports
   no outage;

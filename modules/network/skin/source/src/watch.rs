@@ -30,12 +30,14 @@ use std::time::{Duration, Instant};
 const CALM_MS: u64 = 15_000;
 /// While somebody waits for the tunnel.
 const BUSY_MS: u64 = 3_000;
-/// Services come and go without a sign that we could hear.
+/// A service in a slice of its own comes and goes without a sign that we could hear.
 const SERVICE_MS: u64 = 2_000;
 /// The network is asked for in full at least so often.
 const SCAN_S: u64 = 60;
-/// A VPN that changes its server is gone for a moment: WARP waits before it comes back.
-const BACK_S: u64 = 8;
+/// A VPN with a weak line, or one that changes its server, is gone for a moment and tries
+/// again (Proton: after 1, 2, 4, 7, 17 s). WARP would run into the middle of that: it waits
+/// until there was no sign of a VPN for so long.
+const BACK_S: u64 = 30;
 /// KILLSWITCH off by hand: first reminder after 30 min, then every hour.
 const KS_FIRST_S: u64 = 30 * 60;
 const KS_EVERY_S: u64 = 60 * 60;
@@ -62,8 +64,9 @@ struct Watch {
     proto: String,
     up: u64,
     aside: Option<Aside>,
-    /// When WARP comes back, after the last one that it stepped aside for has gone.
-    recall: Option<Instant>,
+    /// When WARP comes back, after the last one that it stepped aside for has gone, and who
+    /// that was, if it was another tunnel.
+    recall: Option<(Instant, String)>,
     tun_down_since: Option<Instant>,
     tun_lost: bool,
     tun_rotting: bool,
@@ -79,6 +82,8 @@ struct Watch {
     /// has lost its way nevertheless, nobody waits 30 seconds.
     wake: bool,
     bad: Vec<String>,
+    /// Where services and apps of the list show up, while the list counts.
+    nests: Vec<(String, Vec<String>)>,
 }
 
 /// What WARP makes room for.
@@ -87,22 +92,42 @@ struct Aside {
     name: String,
     /// Another tunnel. Otherwise a service or a program that goes out without one.
     vpn: bool,
+    /// It does not stand yet, it is being made.
+    trying: bool,
 }
 
-/// Who needs the way now? A tunnel first: with one, everything has a way out again.
+impl Aside {
+    fn new(name: &str, vpn: bool, trying: bool) -> Aside {
+        Aside { name: name.to_string(), vpn, trying }
+    }
+
+    /// A tunnel that carries everything.
+    fn stands(&self) -> bool {
+        self.vpn && !self.trying
+    }
+}
+
+/// `old` has given the way free, and nobody took it over. A tunnel that is made anew, or one
+/// that stands now, is the same one.
+fn gone<'a>(old: Option<&'a Aside>, new: Option<&Aside>) -> Option<&'a Aside> {
+    old.filter(|o| new.is_none_or(|a| a.name != o.name && !(a.vpn && o.vpn && (a.trying || o.trying))))
+}
+
+/// Who needs the way now? A tunnel first: with one, everything has a way out again. Then one
+/// that is being made: until 0.3.0 WARP waited for the finished tunnel, and beside WARP it
+/// often never got that far (26 Dec 2026).
 fn aside(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Option<Aside> {
     if !except::allowed(st) || st.mode(Layer::Tun) == Mode::Rot {
         return None;
     }
-    let tunnel = entries.iter().find_map(|e| match &e.what {
-        What::Interface(n) if except::is_up(n) && !except::is_card(n, net) => Some(Aside { name: n.clone(), vpn: true }),
-        _ => None,
-    });
+    let names: Vec<&String> = entries.iter().filter_map(|e| if let What::Interface(n) = &e.what { Some(n) } else { None }).filter(|n| !except::is_card(n, net)).collect();
+    let tunnel = names.iter().find(|n| except::is_up(n)).map(|n| Aside::new(n, true, false));
+    let trying = || (!names.is_empty() && (net.taker.is_some() || net.starting)).then(|| Aside::new(if let [one] = names[..] { one } else { "VPN" }, true, true));
     let service = || entries.iter().find_map(|e| match &e.what {
-        What::Service(n) if except::service_group(n).is_some() => Some(Aside { name: n.clone(), vpn: false }),
+        What::Service(n) if except::service_group(n).is_some() => Some(Aside::new(n, false, false)),
         _ => None,
     });
-    tunnel.or_else(|| runs.iter().find(|r| r.group.is_some()).map(|r| Aside { name: r.name.clone(), vpn: false })).or_else(service)
+    tunnel.or_else(trying).or_else(|| runs.iter().find(|r| r.group.is_some()).map(|r| Aside::new(&r.name, false, false))).or_else(service)
 }
 
 /// The word behind an exception on the screen.
@@ -114,6 +139,7 @@ fn word(e: &Entry, st: &State, net: &Net, warp: Option<Warp>) -> &'static str {
         What::Interface(n) if except::is_card(n, net) => "A CARD, NOT A TUNNEL",
         What::Interface(n) => if except::is_up(n) { "CONNECTED" } else { "OFF" },
         What::Service(n) => if except::service_group(n).is_some() { "OPEN" } else { "OFF" },
+        What::App(n) => if except::app_groups(n).is_empty() { "OFF" } else { "OPEN" },
         What::Address(..) if !e.what.local() && warp == Some(Warp::Connected) => "THROUGH WARP",
         What::Address(..) => "OPEN",
     }
@@ -181,7 +207,8 @@ fn tunnel_line(now: u64, tun: Mode, warp: Option<Warp>, aside: Option<&Aside>, n
     let (word, why) = match (tun, aside, warp) {
         (Mode::Rot, ..) => ("ready", "tunnel taken down by you".to_string()),
         _ if !network => ("waits", "no network".into()),
-        (_, Some(a), _) if a.vpn => ("ready", format!("{} connected", a.name)),
+        (_, Some(a), _) if a.stands() => ("ready", format!("{} connected", a.name)),
+        (_, Some(a), _) if a.vpn => ("waits", format!("{} connecting", a.name)),
         (_, Some(a), _) => ("waits", format!("WARP aside for {}", a.name)),
         (_, _, Some(Warp::Connected)) => ("ready", "WARP connected".into()),
         (_, _, Some(Warp::Connecting)) => ("waits", "WARP connecting".into()),
@@ -236,7 +263,7 @@ pub fn run() -> i32 {
     loop {
         let start = Instant::now();
         let next = tick(&mut w, why);
-        events.again();
+        events.again(&w.nests);
         // One change is many messages: gather them, and never run in circles.
         why = events.wait(next);
         if why.any() {
@@ -322,6 +349,7 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
     let (entries, mut bad) = except::load(&conf);
     bad.extend(conf.bad.clone());
     let runs = launch::runs();
+    w.nests = if except::allowed(&st) { except::nests(&entries) } else { Vec::new() };
 
     // 3. Firewall follows the state, the network and the exceptions. It comes before WARP
     //    moves: a VPN has its way out before WARP leaves, and nothing else ever gets one.
@@ -374,18 +402,20 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
     let before = w.warp.replace(warp);
     let wanted = aside(&st, &n, &entries, &runs);
     if wanted != w.aside {
-        if let Some(old) = w.aside.as_ref().filter(|o| wanted.as_ref().map(|a| &a.name) != Some(&o.name)) {
-            state::log(&format!("{} {}", old.name.to_uppercase(), if old.vpn { "DISCONNECTED" } else { "ENDED" }));
+        if let Some(old) = gone(w.aside.as_ref(), wanted.as_ref()) {
+            let word = if old.trying { "NOT CONNECTED" } else if old.vpn { "DISCONNECTED" } else { "ENDED" };
+            state::log(&format!("{} {word}", old.name.to_uppercase()));
             // Another tunnel may come back at once, a program not.
-            w.recall = Some(mono + Duration::from_secs(if old.vpn { BACK_S } else { 0 }));
+            w.recall = Some(if old.vpn { (mono + Duration::from_secs(BACK_S), old.name.clone()) } else { (mono, String::new()) });
         }
         if let Some(new) = wanted.as_ref().filter(|a| a.vpn) {
-            state::log(&format!("{} CONNECTED", new.name.to_uppercase()));
+            state::log(&format!("{} {}", new.name.to_uppercase(), if new.trying { "CONNECTING" } else { "CONNECTED" }));
         }
         w.aside = wanted;
     }
     let mut next = Duration::MAX;
-    if w.aside.is_some() || tun != Mode::Sever || !network {
+    // SKIN SEVER by hand has called it back already.
+    if w.aside.is_some() || tun != Mode::Sever || !network || warp == Warp::Connected {
         w.recall = None;
     }
     if w.aside.is_some() {
@@ -395,10 +425,11 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
             w.warp = Some(Warp::Disconnected);
         }
     }
-    if let Some(at) = w.recall {
-        next = Duration::from_secs(1);
+    if let Some((at, _)) = w.recall {
+        next = at.saturating_duration_since(mono).max(Duration::from_millis(200));
         if mono >= at {
             w.recall = None;
+            next = Duration::from_secs(1);
             connect();
         }
     }
@@ -406,7 +437,11 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
     if up && (w.up == 0 || before != Some(Warp::Connected)) {
         w.up = now;
         w.proto = net::warp_protocol();
-        state::log("WARP CONNECTED");
+        // A short outage is no "WARP LOST", but it is not kept secret either.
+        match since(w.tun_down_since).filter(|_| !w.tun_lost) {
+            Some(s) => state::log(&format!("WARP CONNECTED, WAS GONE {} s", s.max(1))),
+            None => state::log("WARP CONNECTED"),
+        }
     }
     if !up {
         w.up = 0;
@@ -436,7 +471,7 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
     }
 
     // 8. DNS, every 30 s while connected. Not beside a program that has the way for itself.
-    let alone = w.aside.as_ref().is_some_and(|a| !a.vpn);
+    let alone = w.aside.as_ref().is_some_and(|a| !a.stands());
     if st.mode(Layer::Dns) == Mode::Rot || !network || alone {
         w.dns = None;
     } else if !w.panic && since(w.last_dns_check).is_none_or(|s| s >= 30) {
@@ -492,8 +527,13 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
         said,
         proto: w.proto.clone(),
         up: w.up,
-        aside: w.aside.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
-        vpn: w.aside.as_ref().is_some_and(|a| a.vpn),
+        aside: w.aside.as_ref().map(|a| a.name.clone()).or_else(|| w.recall.as_ref().map(|(_, n)| n.clone())).unwrap_or_default(),
+        vpn: w.aside.as_ref().is_some_and(Aside::stands),
+        trying: match (&w.aside, &w.recall) {
+            (Some(a), _) if a.vpn && a.trying => "CONNECTING".into(),
+            (None, Some((_, n))) if !n.is_empty() => "GONE".into(),
+            _ => String::new(),
+        },
         loaded: !w.fw_error,
         dns: w.dns,
         held: w.book.totals,
@@ -516,6 +556,11 @@ fn outage(w: &mut Watch, st: &State, mono: Instant, said: &str) {
     if kicks_due(down) > w.tun_kicks {
         let first = w.tun_kicks == 0;
         w.tun_kicks = kicks_due(down);
+        // SEAL knows only WARP. What a VPN has left behind (or an app that goes on trying)
+        // keeps the way out, and WARP would never find it.
+        if let Some(t) = w.net.taker.clone().filter(|_| st.mode(Layer::Tun) == Mode::Seal) {
+            net::vpns_down(&[t]);
+        }
         kick();
         if first {
             state::event("TUNNEL KICKED", "WARP down for 30 s · disconnected and reconnected it, and again if that is not enough", false);
@@ -581,7 +626,7 @@ mod tests {
     #[test]
     fn spine_hears_ready_only_for_a_tunnel_that_stands() {
         let line = |tun, warp, aside: Option<&Aside>, network| tunnel_line(7, tun, Some(warp), aside, network);
-        let (vpn, program) = (Aside { name: "proton0".into(), vpn: true }, Aside { name: "x".into(), vpn: false });
+        let (vpn, program) = (Aside::new("proton0", true, false), Aside::new("x", false, false));
         for tun in [Mode::Seal, Mode::Sever] {
             assert_eq!(line(tun, Warp::Connected, None, true), "7\tready\tWARP connected\n");
             for w in [Warp::Connecting, Warp::Disconnected, Warp::Missing] {
@@ -591,7 +636,39 @@ mod tests {
         }
         assert_eq!(line(Mode::Sever, Warp::Disconnected, Some(&vpn), true), "7\tready\tproton0 connected\n");
         assert!(line(Mode::Sever, Warp::Disconnected, Some(&program), true).contains("\twaits\t"), "one program is out, the others are not");
+        assert_eq!(line(Mode::Sever, Warp::Disconnected, Some(&Aside::new("proton0", true, true)), true), "7\twaits\tproton0 connecting\n");
         assert!(line(Mode::Rot, Warp::Missing, None, true).contains("\tready\t"));
+    }
+
+    #[test]
+    fn a_vpn_that_tries_again_is_not_gone() {
+        let (up, again, other) = (Aside::new("proton0", true, false), Aside::new("proton0", true, true), Aside::new("wg0", true, false));
+        let (some, app) = (Aside::new("VPN", true, true), Aside::new("x", false, false));
+        for (old, new) in [(&again, &up), (&up, &again), (&some, &other), (&other, &some)] {
+            assert_eq!(gone(Some(old), Some(new)), None, "{old:?} {new:?}");
+        }
+        assert_eq!(gone(Some(&up), None), Some(&up));
+        assert_eq!(gone(Some(&up), Some(&other)), Some(&up));
+        assert_eq!(gone(Some(&again), Some(&app)), Some(&again));
+        assert_eq!(gone(None, Some(&up)), None);
+    }
+
+    #[test]
+    fn warp_makes_room_as_soon_as_a_vpn_begins() {
+        let one = [Entry { what: What::parse(&["interface", "no-such0"]).unwrap(), nix: false }];
+        let two = [one[0].clone(), Entry { what: What::parse(&["interface", "no-such1"]).unwrap(), nix: false }];
+        let app = [Entry { what: What::parse(&["app", "x.y"]).unwrap(), nix: false }];
+        let mut st = State::default();
+        let begins = [Net { taker: Some("pvpnksintrf0".into()), ..Net::default() }, Net { starting: true, ..Net::default() }];
+        assert!(begins.iter().all(|n| aside(&st, n, &one, &[]).is_none()), "never in SEAL");
+        st.modes[Layer::Tun.index()] = Mode::Sever;
+        st.modes[Layer::Ks.index()] = Mode::Sever;
+        for n in &begins {
+            assert_eq!(aside(&st, n, &one, &[]), Some(Aside::new("no-such0", true, true)));
+            assert_eq!(aside(&st, n, &two, &[]).unwrap().name, "VPN");
+            assert!(aside(&st, n, &app, &[]).is_none(), "no tunnel on the list");
+        }
+        assert!(aside(&st, &Net::default(), &one, &[]).is_none());
     }
 
     #[test]

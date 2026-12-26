@@ -17,6 +17,11 @@ pub struct Net {
     pub gw4: Option<String>,
     pub gw6: Option<String>,
     pub known: bool,
+    /// An interface without hardware that has taken the way out from the card: the tunnel of
+    /// a VPN, or what it swallows everything with while it connects.
+    pub taker: Option<String>,
+    /// NetworkManager is starting a VPN.
+    pub starting: bool,
 }
 
 /// nmcli -t escapes ':' and '\' inside values.
@@ -78,6 +83,17 @@ fn pick_uplink(connected: &[(String, bool, String)], route_devs: &[String]) -> O
         .cloned()
 }
 
+/// Dummy, tun or WireGuard, by what the kernel shows of it. Not a PPP link, a VLAN or a
+/// bridge: those are ways to the network.
+fn is_virtual(name: &str) -> bool {
+    let at = |f: &str| p(&format!("/sys/class/net/{name}/{f}"));
+    let kind = sys::read(&at("uevent")).unwrap_or_default().lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string));
+    if at("device").exists() || at("bridge").exists() || at("bonding").exists() {
+        return false;
+    }
+    at("tun_flags").exists() || kind.as_deref() == Some("wireguard") || (kind.is_none() && sys::read(&at("type")).as_deref() == Some("1"))
+}
+
 /// Physical uplinks straight from sysfs (a "device" link and type 1 =
 /// Ethernet-like: Wi-Fi and Ethernet cards, not lo / tunnels / bridges).
 /// Known before NetworkManager starts: the kill switch covers them from the
@@ -117,6 +133,9 @@ pub fn scan() -> Net {
         }
     }
     let mut route_devs = default_route_devs(&sys::run("ip", &["-4", "route", "show", "default"], 3).unwrap_or_default());
+    // The kernel shows the one that counts first.
+    n.taker = route_devs.first().filter(|d| !n.uplinks.contains(d) && **d != crate::conf::load().tunnel && is_virtual(d)).cloned();
+    n.starting = vpn_starting(&sys::run("nmcli", &["-t", "-f", "TYPE,STATE", "connection", "show", "--active"], 3).unwrap_or_default());
     route_devs.extend(default_route_devs(&sys::run("ip", &["-6", "route", "show", "default"], 3).unwrap_or_default()));
     if let Some((dev, wifi, uuid)) = pick_uplink(&connected, &route_devs) {
         n.iface = Some(dev);
@@ -135,6 +154,10 @@ pub fn scan() -> Net {
     let known = state::known_networks();
     n.known = n.ssid.as_ref().is_some_and(|s| known.contains(s));
     n
+}
+
+fn vpn_starting(active: &str) -> bool {
+    active.lines().any(|l| matches!(l.split_once(':'), Some(("vpn" | "wireguard", "activating"))))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -371,6 +394,12 @@ fn endpoints_in_vpn_data(data: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vpn_that_starts_is_seen() {
+        assert!(vpn_starting("802-3-ethernet:activated\nvpn:activating\n") && vpn_starting("wireguard:activating"));
+        assert!(!vpn_starting("802-3-ethernet:activating\nvpn:activated\ndummy:activating\n"));
+    }
 
     #[test]
     fn finds_protun_endpoint_in_vpn_data() {

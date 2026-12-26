@@ -31,6 +31,8 @@ pub struct Facts {
     pub aside: String,
     /// ... and it is another tunnel, not a program that goes out without one.
     pub vpn: bool,
+    /// A tunnel that does not stand (yet, or any more): "CONNECTING", "GONE". WARP waits.
+    pub trying: String,
     /// Our rules are in the kernel.
     pub loaded: bool,
     /// Does a name get an answer? None: not tried yet.
@@ -68,6 +70,7 @@ impl Facts {
             ("up", self.up.to_string()),
             ("aside", self.aside.clone()),
             ("vpn", bit(self.vpn)),
+            ("trying", self.trying.clone()),
             ("loaded", bit(self.loaded)),
             ("dns", self.dns.map(bit).unwrap_or_default()),
             ("held", format!("{} {} {}", self.held.ks, self.held.lan, self.held.dns)),
@@ -97,6 +100,7 @@ pub fn parse(text: &str) -> Facts {
             "up" => f.up = v.parse().unwrap_or(0),
             "aside" => f.aside = v,
             "vpn" => f.vpn = on,
+            "trying" => f.trying = v,
             "loaded" => f.loaded = on,
             "dns" => f.dns = (!v.is_empty()).then_some(on),
             "held" => {
@@ -131,7 +135,7 @@ mod tests {
     fn what_is_written_is_read_again() {
         let f = Facts {
             time: 1000, iface: "wlo1".into(), wifi: true, ssid: "My Cafe".into(), known: true, gateway: "192.168.1.1".into(), real_mac: false,
-            warp: Some(Warp::Connected), said: "Status update: Connected".into(), proto: "MASQUE".into(), up: 900, aside: "proton0".into(), vpn: true, loaded: true,
+            warp: Some(Warp::Connected), said: "Status update: Connected".into(), proto: "MASQUE".into(), up: 900, aside: "proton0".into(), vpn: true, trying: "GONE".into(), loaded: true,
             dns: Some(false), held: Totals { ks: 1, lan: 2, dns: 3 }, panic: true, entries: vec!["CONNECTED".into(), "NEEDS SEVER LAN".into()],
             runs: vec![("skin-run-7.service".into(), "my program".into(), true)],
         };

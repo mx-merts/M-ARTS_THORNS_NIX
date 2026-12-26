@@ -1,10 +1,12 @@
 //! The exceptions: what may pass while SKIN is in SEVER. SKIN knows no names of programs or
-//! companies here, only four kinds of thing, so that something new needs a line on the list
+//! companies here, only five kinds of thing, so that something new needs a line on the list
 //! and no new code:
 //!
 //!   INTERFACE  another tunnel (proton0, wg0, tun0)
 //!   ADDRESS    one address or network, with a port if wanted; a device in the own network too
 //!   SERVICE    one service of the system
+//!   APP        one app of the desktop (the window of a VPN): it may look for its server
+//!              wherever it likes, WARP stays until a tunnel really starts
 //!   PROGRAM    one program, for as long as it runs: `sudo SKIN RUN steam` (launch.rs)
 //!
 //! WARP and its own firewall let nothing but the own network pass beside the tunnel while it
@@ -33,6 +35,8 @@ pub enum What {
     /// The protocol ("tcp", "udp") and the port, if only that.
     Address(Cidr, Option<(&'static str, u16)>),
     Service(String),
+    /// The name of its .desktop file, without the ending: "org.kde.okular".
+    App(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +49,7 @@ pub struct Entry {
 impl What {
     /// "interface proton0", "address 203.0.113.7 udp 51820", "service x.service".
     pub fn parse(words: &[&str]) -> Result<What, String> {
-        let Some((kind, rest)) = words.split_first() else { return Err("INTERFACE, ADDRESS or SERVICE".into()) };
+        let Some((kind, rest)) = words.split_first() else { return Err("INTERFACE, ADDRESS, SERVICE or APP".into()) };
         match (kind.to_ascii_lowercase().as_str(), rest) {
             ("interface", [name]) if is_iface(name) => Ok(What::Interface(name.to_string())),
             ("address", [ip]) => Ok(What::Address(network(ip)?, None)),
@@ -63,8 +67,13 @@ impl What {
                 let good = name.len() < 200 && name.ends_with(".service") && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@:-".contains(&b));
                 if good { Ok(What::Service(name)) } else { Err("NOT A SERVICE".into()) }
             }
+            ("app", [name]) => {
+                let name = name.strip_suffix(".desktop").unwrap_or(name);
+                let good = name.len() < 200 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b));
+                if good { Ok(What::App(name.to_string())) } else { Err("NOT AN APP".into()) }
+            }
             ("program", _) => Err("PROGRAM: sudo SKIN RUN <program>".into()),
-            _ => Err("INTERFACE <name> | ADDRESS <ip> [TCP|UDP <port>] | SERVICE <name>".into()),
+            _ => Err("INTERFACE <name> | ADDRESS <ip> [TCP|UDP <port>] | SERVICE <name> | APP <name>".into()),
         }
     }
 
@@ -73,12 +82,13 @@ impl What {
             What::Interface(_) => "INTERFACE",
             What::Address(..) => "ADDRESS",
             What::Service(_) => "SERVICE",
+            What::App(_) => "APP",
         }
     }
 
     pub fn name(&self) -> String {
         match self {
-            What::Interface(n) | What::Service(n) => n.clone(),
+            What::Interface(n) | What::Service(n) | What::App(n) => n.clone(),
             What::Address(ip, None) => ip.to_string(),
             What::Address(ip, Some((proto, port))) => format!("{ip} {proto} {port}"),
         }
@@ -93,9 +103,10 @@ impl What {
         matches!(self, What::Address(ip, _) if local(ip))
     }
 
-    /// Does WARP step aside while it is in use?
+    /// Does WARP step aside while it is in use? An app may be open all day: only the tunnel
+    /// that it starts moves WARP.
     pub fn moves_warp(&self) -> bool {
-        !matches!(self, What::Address(..))
+        !matches!(self, What::Address(..) | What::App(_))
     }
 }
 
@@ -144,7 +155,26 @@ fn save(list: &[Entry]) -> Result<(), String> {
     sys::write_atomic(&p(FILE), &text)
 }
 
+/// "APP proton" while it is open: its full name. A full name needs no open app.
+fn full(name: &str, open: Vec<String>) -> Result<String, String> {
+    let low = name.to_lowercase();
+    if let Some(n) = open.iter().find(|n| n.to_lowercase() == low) {
+        return Ok(n.clone());
+    }
+    let hits: Vec<String> = open.into_iter().filter(|n| n.to_lowercase().contains(&low)).collect();
+    match &hits[..] {
+        [one] => Ok(one.clone()),
+        [] if name.contains('.') => Ok(name.to_string()),
+        [] => Err("NOT OPEN: open it first, or give its full name".into()),
+        _ => Err(format!("WHICH ONE: {}", hits.join(", "))),
+    }
+}
+
 pub fn add(what: What, conf: &Conf) -> Result<bool, String> {
+    let what = match what {
+        What::App(n) => What::App(full(&n, apps().into_iter().map(|(n, _)| n).collect())?),
+        other => other,
+    };
     if matches!(&what, What::Interface(n) if n == "lo" || is_card(n, &net::scan())) {
         return Err("A CARD, NOT A TUNNEL".into());
     }
@@ -221,6 +251,68 @@ pub fn service_group(name: &str) -> Option<Group> {
     look("", name, 3)
 }
 
+/// "app-proton.vpn.app.gtk@2f7e.service", "app-flatpak-net.lutris.Lutris-24715.scope": how
+/// a desktop names the group of an app (systemd.io/DESKTOP_ENVIRONMENTS). Gives the name
+/// without the launcher, a dash in it written as a dash.
+fn app_name(unit: &str) -> Option<String> {
+    let rest = unit.strip_prefix("app-")?;
+    let rest = match rest.strip_suffix(".service") {
+        Some(r) => r.rsplit_once('@').map_or(r, |(name, _)| name),
+        None => rest.strip_suffix(".scope")?.rsplit_once('-')?.0,
+    };
+    let name = rest.split_once('-').map_or(rest, |(_, name)| name);
+    (!name.is_empty()).then(|| name.replace("\\x2d", "-"))
+}
+
+/// Where the apps of the users have their groups, below /sys/fs/cgroup.
+pub fn app_slices() -> Vec<String> {
+    let names = |dir: &str| std::fs::read_dir(p(&format!("{GROUPS}/{dir}"))).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect::<Vec<_>>();
+    names("user.slice")
+        .into_iter()
+        .filter_map(|u| u.strip_prefix("user-")?.strip_suffix(".slice")?.parse::<u32>().ok())
+        .filter(|uid| *uid >= 1000)
+        .map(|uid| format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice"))
+        .filter(|dir| p(&format!("{GROUPS}/{dir}")).exists())
+        .collect()
+}
+
+/// Where the services and apps of the list show up when they start, and under which name.
+pub fn nests(entries: &[Entry]) -> Vec<(String, Vec<String>)> {
+    let services: Vec<String> = entries.iter().filter_map(|e| if let What::Service(n) = &e.what { Some(n.clone()) } else { None }).collect();
+    let mut out = Vec::new();
+    if !services.is_empty() {
+        out.push((format!("{GROUPS}/system.slice"), services));
+    }
+    if entries.iter().any(|e| matches!(e.what, What::App(_))) {
+        out.extend(app_slices().into_iter().map(|s| (format!("{GROUPS}/{s}"), vec!["app-*".to_string()])));
+    }
+    out
+}
+
+/// The open apps: name and group.
+pub fn apps() -> Vec<(String, Group)> {
+    let mut out = Vec::new();
+    for top in app_slices() {
+        let mut dirs = vec![top.clone()];
+        let below = std::fs::read_dir(p(&format!("{GROUPS}/{top}"))).into_iter().flatten().flatten();
+        dirs.extend(below.filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with("app-") && n.ends_with(".slice")).map(|n| format!("{top}/{n}")));
+        for dir in dirs {
+            for unit in std::fs::read_dir(p(&format!("{GROUPS}/{dir}"))).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()) {
+                if let Some(name) = app_name(&unit) {
+                    out.extend(group(&format!("{dir}/{unit}")).map(|g| (name, g)));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The groups of one app: it may be open twice.
+pub fn app_groups(name: &str) -> Vec<Group> {
+    apps().into_iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, g)| g).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,12 +322,12 @@ mod tests {
     }
 
     #[test]
-    fn four_kinds_and_nothing_that_breaks_a_rule() {
-        for good in ["interface proton0", "address 203.0.113.7 udp 51820", "address 192.168.1.40", "address 2a07:b944::/32", "service tailscaled.service", "service getty@tty1.service"] {
+    fn five_kinds_and_nothing_that_breaks_a_rule() {
+        for good in ["interface proton0", "address 203.0.113.7 udp 51820", "address 192.168.1.40", "address 2a07:b944::/32", "service tailscaled.service", "service getty@tty1.service", "app proton.vpn.app.gtk", "app org.kde.okular"] {
             assert_eq!(what(good).unwrap().line(), good);
         }
         assert_eq!(what("SERVICE tailscaled").unwrap().line(), "service tailscaled.service");
-        for bad in ["", "interface", "interface a\"b", "interface sixteen-letters-x", "address x", "address 0.0.0.0/0", "address ::/0", "address 1.2.3.4 icmp 1", "address 1.2.3.4 udp 0", "address 1.2.3.4 udp 70000", "service a/b.service", "service ../x.service", "service user.slice", "program steam", "proton"] {
+        for bad in ["", "interface", "interface a\"b", "interface sixteen-letters-x", "address x", "address 0.0.0.0/0", "address ::/0", "address 1.2.3.4 icmp 1", "address 1.2.3.4 udp 0", "address 1.2.3.4 udp 70000", "service a/b.service", "service ../x.service", "service user.slice", "program steam", "proton", "app", "app a/b", "app ..", "app a\"b", "app a b"] {
             assert!(what(bad).is_err(), "{bad}");
         }
     }
@@ -244,7 +336,28 @@ mod tests {
     fn only_what_leaves_the_own_network_moves_warp() {
         let w = |t: &str| what(t).unwrap();
         assert!(w("address 192.168.1.40").local() && !w("address 203.0.113.7").local() && w("address fe80::1").local());
-        assert!(!w("address 203.0.113.7").moves_warp() && w("interface wg0").moves_warp() && w("service x").moves_warp());
+        assert!(!w("address 203.0.113.7").moves_warp() && w("interface wg0").moves_warp() && w("service x").moves_warp() && !w("app x").moves_warp());
+    }
+
+    #[test]
+    fn an_app_is_known_by_its_group() {
+        for (unit, name) in [
+            ("app-proton.vpn.app.gtk@2f7eb42be2964210b1a0e0f0b51e9b1d.service", "proton.vpn.app.gtk"),
+            ("app-proton.vpn.app.gtk@autostart.service", "proton.vpn.app.gtk"),
+            ("app-org.kde.amarok.service", "org.kde.amarok"),
+            ("app-flatpak-net.lutris.Lutris-2471528440.scope", "net.lutris.Lutris"),
+            ("app-org.gnome.Evince-12345.scope", "org.gnome.Evince"),
+            ("app-mullvad\\x2dvpn@77.service", "mullvad-vpn"),
+        ] {
+            assert_eq!(app_name(unit).as_deref(), Some(name));
+        }
+        for other in ["app.slice", "app-x.slice", "dbus.service", "init.scope", "app-.service"] {
+            assert_eq!(app_name(other), None, "{other}");
+        }
+        let open = || vec!["org.kde.dolphin".to_string(), "org.kde.okular".into(), "proton.vpn.app.gtk".into()];
+        assert_eq!(full("Proton", open()).unwrap(), "proton.vpn.app.gtk");
+        assert_eq!(full("com.example.vpn", open()).unwrap(), "com.example.vpn");
+        assert!(full("kde", open()).unwrap_err().starts_with("WHICH ONE") && full("mullvad", open()).is_err());
     }
 
     #[test]

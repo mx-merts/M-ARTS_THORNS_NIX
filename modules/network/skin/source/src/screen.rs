@@ -71,6 +71,7 @@ fn row(l: Layer, v: &View) -> Row {
         (Layer::Ks, Mode::Sever) => make(true, "ARMED", &format!("EXCEPTIONS {}", v.entries.len() + f.runs.len()), f.held.ks),
         (Layer::Tun, Mode::Rot) => make(true, "OFF", "", 0),
         (Layer::Tun, _) if !f.aside.is_empty() && f.vpn => make(true, &f.aside.to_uppercase(), "WARP ASIDE", 0),
+        (Layer::Tun, _) if !f.trying.is_empty() => make(true, &f.aside.to_uppercase(), &f.trying, 0),
         (Layer::Tun, _) if !f.aside.is_empty() => make(true, "WARP ASIDE", &format!("FOR {}", f.aside), 0),
         (Layer::Tun, _) => match f.warp {
             Some(Warp::Connected) => {
@@ -98,6 +99,7 @@ fn internet(v: &View) -> (&'static str, Role) {
     }
     match () {
         _ if v.st.mode(Layer::Tun) != Mode::Rot && f.vpn => ("OPEN", Role::Good),
+        _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.trying.is_empty() => ("CLOSED", Role::Warn),
         _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.aside.is_empty() => ("OPEN FOR THE EXCEPTION", Role::Warn),
         _ if v.st.mode(Layer::Tun) != Mode::Rot && f.warp == Some(Warp::Connected) => ("OPEN", Role::Good),
         _ if armed => ("CLOSED", Role::Bad),
@@ -354,6 +356,7 @@ pub fn help(pt: &Paint) -> Vec<String> {
         ("sudo SKIN EXCEPT ADD ADDRESS 192.168.1.40", "one address"),
         ("sudo SKIN EXCEPT ADD ADDRESS 203.0.113.7 UDP 51820", ""),
         ("sudo SKIN EXCEPT ADD SERVICE x.service", "a system service"),
+        ("sudo SKIN EXCEPT ADD APP proton", "an open app: full name found"),
         ("sudo SKIN EXCEPT DEL 2", ""),
         ("sudo SKIN RUN steam", "one program, while it runs"),
         ("sudo SKIN LOGIN", "login page of a cafe, 10:00"),

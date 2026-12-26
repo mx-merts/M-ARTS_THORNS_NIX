@@ -36,8 +36,8 @@ in
 
     exceptions = lib.mkOption {
       type = list;
-      default = [ "interface proton0" ];
-      example = [ "interface wg0" "address 192.168.1.40" "address 203.0.113.7 udp 51820" "service x.service" ];
+      default = [ "interface proton0" "app proton.vpn.app.gtk" ];
+      example = [ "interface wg0" "address 192.168.1.40" "address 203.0.113.7 udp 51820" "service x.service" "app org.example.vpn" ];
       description = ''
         What may pass in SEVER, one per line, written like after `SKIN EXCEPT ADD`.
         For more on this machine only: `sudo SKIN EXCEPT ADD ...` (no rebuild).

@@ -2,7 +2,8 @@
 //! something had changed; now the others say so:
 //!   - the kernel (netlink): interfaces, addresses, routes, and the tables of nft
 //!   - NetworkManager (D-Bus): connections and VPNs, before their first packet
-//!   - files (inotify): a command of SKIN, SPINE PANIC
+//!   - files (inotify): a command of SKIN, SPINE PANIC, a service or an app of the list that
+//!     starts
 //!
 //! Only THAT something happened is used, never what a message says: the watcher looks for
 //! itself. A lost message costs at most 15 seconds (watch.rs looks anyway).
@@ -32,7 +33,7 @@ impl Why {
     }
 }
 
-/// Folders, and the names in them that matter. "" = every name.
+/// Folders, and the names in them that matter. "" = every name, "app-*" = what begins so.
 const FILES: [(&str, &[&str]); 5] = [
     ("/run/skin", &["state"]),
     ("/run/skin/run", &[""]),
@@ -48,9 +49,13 @@ pub struct Events {
     tables: Option<OwnedFd>,
     files: Option<OwnedFd>,
     /// The number of the watch and the names that matter there.
-    watched: Vec<(i32, &'static [&'static str])>,
+    watched: Vec<(i32, Vec<String>)>,
     bus: Option<UnixStream>,
     bus_tried: Option<Instant>,
+}
+
+fn matters(names: &[String], name: &str) -> bool {
+    names.iter().any(|x| x.is_empty() || x == name || x.strip_suffix('*').is_some_and(|start| name.starts_with(start)))
 }
 
 /// A netlink socket that hears the given groups.
@@ -176,16 +181,18 @@ impl Events {
             (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
         };
         let mut e = Events { links: netlink(libc::NETLINK_ROUTE, &[1, 5, 7, 8, 9, 11, 19]), tables: netlink(libc::NETLINK_NETFILTER, &[7]), files, watched: Vec::new(), bus: None, bus_tried: None };
-        e.again();
+        e.again(&[]);
         e
     }
 
-    /// Folders come and go (/run/spine/panic), and the bus starts after us.
-    pub fn again(&mut self) {
+    /// Folders come and go (/run/spine/panic), and the bus starts after us. `more`:
+    /// other folders that matter now.
+    pub fn again(&mut self, more: &[(String, Vec<String>)]) {
         if let Some(fd) = &self.files {
             self.watched.clear();
-            for (dir, names) in FILES {
-                let Ok(path) = CString::new(p(dir).as_os_str().as_bytes()) else { continue };
+            let ours = FILES.iter().map(|(d, n)| (d.to_string(), n.iter().map(|n| n.to_string()).collect()));
+            for (dir, names) in ours.chain(more.iter().cloned()) {
+                let Ok(path) = CString::new(p(&dir).as_os_str().as_bytes()) else { continue };
                 let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR;
                 // SAFETY: the path is a valid C string. The same folder gives the same number.
                 let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) };
@@ -218,7 +225,7 @@ impl Events {
                 let end = (at + HEAD + e.len as usize).min(n);
                 let name = String::from_utf8_lossy(&buf[at + HEAD..end]).trim_end_matches('\0').to_string();
                 hit |= e.mask & libc::IN_Q_OVERFLOW != 0;
-                hit |= self.watched.iter().any(|(wd, names)| *wd == e.wd && names.iter().any(|x| x.is_empty() || *x == name));
+                hit |= self.watched.iter().any(|(wd, names)| *wd == e.wd && matters(names, &name));
                 at = end;
             }
         }
@@ -282,6 +289,13 @@ mod tests {
         assert_eq!(&m[body + 4..], b"type='signal'\0");
         assert_eq!(at(body), 13);
         assert!(call(1, "Hello", None).len() % 8 == 0);
+    }
+
+    #[test]
+    fn only_the_names_that_matter_wake() {
+        let m = |x: &str, name: &str| matters(&[x.to_string()], name);
+        assert!(m("", "x") && m("state", "state") && m("app-*", "app-org.kde.okular@1.service"));
+        assert!(!m("state", "states") && !m("app-*", "background.slice"));
     }
 
     #[test]
