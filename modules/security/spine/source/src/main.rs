@@ -17,6 +17,7 @@
 //!   spine fix-worker started when the gate asks for it (FIX): moves malware into
 //!                    quarantine
 //!   spine panic-worker  started by `SPINE PANIC`: holds everything until it ends
+//!   spine panic-catch   together with it: stops every new program before its first step
 //!   spine panic-scan together with it: reads every file and says what may open
 //!   spine panic-decide  together with it: asks about what stays shut, and locks it
 //!                    away if nobody answers
@@ -28,6 +29,7 @@
 mod allow;
 mod ask;
 mod audit;
+mod catch;
 mod clam;
 mod cli;
 mod daemon;
@@ -58,6 +60,7 @@ mod store;
 mod sweep;
 mod urls;
 mod util;
+mod who;
 mod witness;
 mod yara;
 
@@ -121,7 +124,7 @@ usage: SPINE [command]        (upper or lower case)
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
   daemon, gate, yara, yara-build, yara-scan, fix-worker, panic-worker,
-  panic-scan, panic-decide, scan-all, notify, decoys, paste";
+  panic-catch, panic-scan, panic-decide, scan-all, notify, decoys, paste";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -137,7 +140,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-scan" | "panic-decide" | "scan-all" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-catch" | "panic-scan" | "panic-decide" | "scan-all" | "notify") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -172,6 +175,7 @@ fn main() {
         "fix-worker" => fix::run(rest),
         "notify" => notify::run(),
         "panic-worker" => panic::run(),
+        "panic-catch" => catch::run(),
         "panic-scan" => sweep::panic_scan(rest),
         "panic-decide" => decide::run(rest),
         "scan-all" => sweep::scan_all(rest),

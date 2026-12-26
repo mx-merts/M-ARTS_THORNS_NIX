@@ -220,6 +220,8 @@ struct Gate {
     /// Big files: what was found clean, how many pieces at a time, and those that
     /// wait until nobody writes to them any more, by disk and number.
     big: Memory,
+    /// All the others, for PANIC: what the weekly reading knows does not have to wait.
+    small: Memory,
     slots: Slots,
     large: Mutex<HashMap<(u64, u64), (File, Instant)>>,
     accepted: Memory,
@@ -382,6 +384,12 @@ impl Gate {
             held(&self.known).insert(key, Known::Clean);
             known = Some(Known::Clean);
         }
+        // What is younger than a week is always read again, like in sweep.rs.
+        let old = || util::now() as i64 - meta.ctime() > 7 * 86_400;
+        if known.is_none() && self.strict && !big && old() && self.small.has(&Print::of(&file, &meta), 7) {
+            held(&self.known).insert(key, Known::Clean);
+            known = Some(Known::Clean);
+        }
         match known {
             Some(k @ Known::Closed(_)) => {
                 if asks {
@@ -419,6 +427,9 @@ impl Gate {
                 let since = held(&self.busy).get(&key).map_or_else(Instant::now, |b| b.since);
                 // In PANIC everybody waits, but never long: a "no" is safe.
                 let until = match (self.strict, big) {
+                    // At boot the scanner needs half a minute, and a desktop that asks
+                    // for thirty files one after the other would not come up at all.
+                    (true, _) if !self.scanner_up.load(Relaxed) => Instant::now() + Duration::from_secs(1),
                     (true, _) => Instant::now() + DEADLINE,
                     (_, true) => since + BIG_DEADLINE,
                     _ => since + DEADLINE,
@@ -734,6 +745,10 @@ struct Cover {
     folders: Vec<PathBuf>,
     /// Only while PANIC is on.
     more: BTreeSet<PathBuf>,
+    /// The same: files that a shell runs when it starts, and those of them that are
+    /// guarded already.
+    starts: Vec<PathBuf>,
+    started: HashSet<(u64, u64)>,
     present: BTreeSet<PathBuf>,
     mount_root: Option<PathBuf>,
     /// mount point -> device ("8:17")
@@ -747,7 +762,7 @@ impl Cover {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let more = if gate.strict { visible(Path::new("/home")) } else { BTreeSet::new() };
+        let (more, starts) = if gate.strict { (visible(Path::new("/home")), starts(Path::new("/home"))) } else { Default::default() };
         let more: BTreeSet<PathBuf> = more.into_iter().filter(|f| !cfg.folders.contains(f)).collect();
         Ok(Cover {
             gate,
@@ -756,6 +771,8 @@ impl Cover {
             dirs: HashMap::new(),
             folders: cfg.folders.iter().chain(&more).cloned().collect(),
             more,
+            starts,
+            started: HashSet::new(),
             present: BTreeSet::new(),
             mount_root: cfg.mounts.clone(),
             mounts: BTreeMap::new(),
@@ -843,6 +860,7 @@ impl Cover {
 
     /// A folder can be missing at start (or be deleted and made again).
     fn check_folders(&mut self) {
+        self.check_starts();
         for f in self.folders.clone() {
             let there = fs::symlink_metadata(&f).is_ok_and(|m| m.is_dir());
             if !there {
@@ -858,6 +876,22 @@ impl Cover {
                         format!("{}: {e}", f.display()),
                         "gate-folder",
                     )),
+                }
+            }
+        }
+    }
+
+    /// PANIC: what a shell runs before anybody types. One file at a time and not the
+    /// whole home: the history lies next to them, and changes with every command. An
+    /// editor puts a new file in the place of the old one, so this is asked again and
+    /// again.
+    fn check_starts(&mut self) {
+        for f in self.starts.clone() {
+            let f = outside(&f);
+            let Ok(m) = fs::metadata(&f) else { continue };
+            if m.is_file() && self.started.insert((m.dev(), m.ino())) {
+                if let Err(e) = mark(&self.gate.fan, libc::FAN_MARK_ADD, PERM, &f) {
+                    eprintln!("spine gate: cannot guard {}: {e}", f.display());
                 }
             }
         }
@@ -907,12 +941,35 @@ struct Places {
     mounts: Vec<String>,
 }
 
+/// Hidden folders whose files run as a part of a shell, a terminal or the desktop:
+/// nobody could stop those afterwards.
+const INSIDE: [&str; 6] = [".config/zsh", ".config/fish", ".config/kitty", ".config/plasma-workspace/env", ".local/share/plasma", ".local/share/kwin"];
+
+/// Where a link leads to, for the rest of the computer: that is what the shell runs. This
+/// service has a /tmp of its own.
+fn outside(path: &Path) -> PathBuf {
+    let there = |p: &Path| PathBuf::from("/proc/1/root").join(p.strip_prefix("/").unwrap_or(p));
+    let mut at = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(to) = fs::read_link(there(&at)) else { break };
+        at = at.parent().unwrap_or(Path::new("/")).join(to);
+    }
+    there(&at)
+}
+
+fn starts(homes: &Path) -> Vec<PathBuf> {
+    let homes = fs::read_dir(homes).into_iter().flatten().flatten().map(|e| e.path());
+    homes.flat_map(|h| crate::look::START.map(|s| h.join(s))).collect()
+}
+
 /// Every folder of every home that is not hidden. Hidden ones belong to programs,
-/// also to the desktop, which must not wait.
+/// also to the desktop, which must not wait; except `INSIDE`.
 fn visible(homes: &Path) -> BTreeSet<PathBuf> {
     let list = |p: &Path| fs::read_dir(p).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect::<Vec<_>>();
     let shown = |p: &PathBuf| p.file_name().is_some_and(|n| !n.as_bytes().starts_with(b"."));
-    list(homes).iter().flat_map(|h| list(h)).filter(shown).collect()
+    let inside = |h: &PathBuf| INSIDE.map(|i| h.join(i)).into_iter().filter(|p| p.is_dir());
+    let homes = list(homes);
+    homes.iter().flat_map(|h| list(h)).filter(shown).chain(homes.iter().flat_map(inside)).collect()
 }
 
 /// Mount points below `root`, without the file system THORNS itself runs from.
@@ -1208,6 +1265,7 @@ fn serve(cfg: Config) -> io::Result<()> {
         max_bytes: cfg.max_bytes,
         strict: paths.panic_on.exists(),
         big: Memory::new(&paths.clean_big),
+        small: Memory::new(&paths.clean),
         slots: Slots::new(3),
         large: Mutex::default(),
         accepted: Memory::new(&paths.accepted),

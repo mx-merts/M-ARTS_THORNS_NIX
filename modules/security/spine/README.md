@@ -1,4 +1,4 @@
-# SPINE-0.6.6 — Security Spine
+# SPINE-0.6.7 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -143,8 +143,8 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 | --- | --- |
 | Who talks to the internet | Written down first, before it is cut |
 | Internet | Cut in both directions, also for the system. `localhost` goes on. It comes back with the first program that opens, and only for those |
-| Programs | Stand still (`SIGSTOP`), new ones as well. They keep their memory. Each goes on when all of it was read |
-| Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS |
+| Programs | Stand still (`SIGSTOP`) and keep their memory. New ones stop before their first step. Each goes on when all of it was read |
+| Desktop, terminals, sound | Go on. What you type into a terminal runs, if it comes from THORNS and has no window of its own |
 | USB | New devices are refused. Connected ones are switched off, except the system disk, keyboard, mouse, sound, Bluetooth and hubs. A stick is unmounted first; if it is in use, it stays |
 | Bluetooth | Paired headphones stay connected, nobody new can pair |
 | Windows of stopped programs | Minimised in KDE, and back afterwards |
@@ -167,7 +167,8 @@ Safety comes first here, comfort does not count. **Nothing is left out** for its
 | Its own file was deleted while it ran | It stays shut until PANIC ends |
 
 - **Only what was read goes on.** Another program or script that an open program starts stands still until it was read as well, usually for one or two seconds.
-- **All visible folders of the home are guarded** meanwhile, not just Downloads and Desktop: a file that was not read yet does not open. Touching it puts it first in line. Try again after a moment.
+- **Firefox typed into a terminal waits like Firefox from the menu**, and so does a script of your own: the shell says "suspended". `ls`, an editor or `SPINE` run at once, and a command that is not typed (a background loop, a timer) counts like every other program.
+- **All visible folders of the home are guarded** meanwhile, not just Downloads and Desktop: a file that was not read yet does not open. The same goes for what a shell runs when it starts (`~/.zshrc`). Touching it puts it first in line. Try again after a moment.
 - **How long?** ClamAV manages up to 81 MB a second on THORNS (25 Dec 2026): Firefox a few minutes, a game of 130 GB about half an hour, the whole computer some hours. What was clean and has not changed is not read again (small files for 7 days, big ones for 30), except small files that run or are open right now, that start by themselves, or that are newer than a week.
 - **PANIC does not end when everything was read.** You end it.
 - If the service that reads is ended or hangs, nothing opens; it starts again and knows what it has read.
@@ -219,14 +220,33 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 2. If that fails: `sudo spine-panic-open`. This small script needs nothing of SPINE.
 3. If nobody can log in: restart, press `e` in GRUB, add `spine.hold` to the end of the line that starts with `linux`, and press `F10`. This boot starts with `HOLD`.
 
-- **What goes on, and why:** a name is not enough. A program has to come from a generation of THORNS, be part of the desktop, and not have been started with foreign code (`LD_PRELOAD`). `sudo SPINE PANIC TEST` lists both sides and changes nothing.
+- **What goes on, and why:** neither a name nor a place is enough, both can be had by anybody (`who.rs`). A program has to come from a generation of THORNS, be a part of the desktop, a service that THORNS has written down and nobody has changed, or typed by a hand into a real terminal. And it must not have been told to run or load something else (`kitty +runpy`, `LD_PRELOAD`, `QT_PLUGIN_PATH`). `sudo SPINE PANIC TEST` lists both sides and changes nothing.
+- **Before the first step** (`catch.rs`): the kernel asks SPINE about every program that starts. One that lives for a hundredth of a second and starts again and again is stopped like any other. If this service ends, PANIC looks for new programs once a second until it is back.
 - **Side effects:** downloads and online games lose their connection. A program in a terminal (`nano`) is shown as suspended; `fg` brings it back afterwards.
 - **SKIN waits:** while the internet is cut it does not report the missing WARP and does not try to repair it. The moment the first program may talk again it reconnects WARP. The kill switch stays closed all the time, so nothing leaves outside the tunnel.
 - **A mouse or keyboard you plug in now is refused.** Leave PANIC first.
 - **Hyprland:** windows are not minimised there, and a question only makes a sound. Do not move the mouse over a stopped one: it does not read that, and after about 1 MB the desktop closes it.
-- **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop that was made to run foreign code after its start. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
-- Hidden folders of the home are read, but not guarded: the desktop needs them and must not wait. A program that begins during PANIC shows only later which ones it uses. If nobody has read them yet it stops again, within about a second, until that is done; what it read in that second it has read.
+- **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop whose memory was taken over before PANIC, without a file. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
+- **What the scanners do not recognise opens**, also a command of a few words that deletes your files: every word of it is a clean program. Backups are the answer to that, not PANIC.
+- **A terminal inside another program** (an editor, a file manager) is a part of that program: during PANIC what you type there waits. Use kitty.
+- Hidden folders of the home are read, but not guarded (except code that runs inside a shell, a terminal or the desktop): the desktop needs them and must not wait. A program that begins during PANIC shows only later which ones it uses. If nobody has read them yet it stops again, within about a second, until that is done; what it read in that second it has read.
 - Off: `programs.spine.panic.enable = false`.
+
+### Attacked by its own author
+
+On 26 Dec 2026 the lock was attacked in a lab with harmless programs that behave like malware of a normal user, about 25 ways. These got through 0.6.6 and are closed since 0.6.7; most of them are unit tests now.
+
+| What it did | Why it got through |
+| --- | --- |
+| Live for a moment, and be started again and again by a service or a timer | PANIC looked once a second |
+| Start a browser or a script language as `session.slice`, or as a service called `plasma-x` | That place counted as the desktop |
+| Hand a foreign program to a good one: `ld.so ./x`, `php`, `awk`, a folder of plugins | Only the good one was looked at |
+| Call itself `app-firefox@x`, once Firefox was open | The name decided whose part it is |
+| Go on as a background loop of a shell, or hold the other end of a terminal and type | It looked like somebody who types |
+| Firefox typed into a terminal | Whatever was typed was let through |
+| Load a library from `/dev/shm`, with a virus in it | This folder was not read |
+
+Held: ending SPINE six times in a row, a new file in the place of one that was read, services that start with the login, folders swapped for links while a file goes into quarantine, a full disk. It was no proof that there is no way left, only that these are closed.
 
 ## Decoys
 
@@ -302,7 +322,7 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 
 | File | What |
 | --- | --- |
-| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-scan`, `spine-panic-decide`, `spine-scan-all`, `spine-notify`) and options |
+| `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-catch`, `spine-panic-scan`, `spine-panic-decide`, `spine-scan-all`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
 | `decoys.nix`, `decoys/make.py` | The decoy files |
 | `source/src/gate.rs` | The gate |
@@ -313,9 +333,10 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
 | `source/src/paste.rs`, `paste.nix` | Pastes |
+| `source/src/catch.rs`, `who.rs` | PANIC: every program before its first step, and who may go on unread |
 | `source/src/panic.rs`, `screen.rs`, `decide.rs`, `panic.nix` | PANIC, what it shows, what it asks, the script that opens everything again |
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (173 tests).
+Tests: `cd source && cargo test` (186 tests).

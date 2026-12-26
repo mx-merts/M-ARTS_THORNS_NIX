@@ -203,6 +203,51 @@ in
       };
     };
 
+    # Every new program is stopped before its first step, and spine-panic decides
+    # (catch.rs). While it thinks nothing can be started, so it does nothing else, and
+    # if it hangs it is ended: then PANIC looks for new programs once a second.
+    systemd.services.spine-panic-catch = {
+      description = "SPINE PANIC stops new programs before their first step";
+      wantedBy = [ "spine-panic.service" ];
+      after = [ "spine-panic.service" ];
+      # At boot: before anybody can log in.
+      before = [ "display-manager.service" ];
+      unitConfig.ConditionPathExists = "/var/lib/spine/panic-on";
+      restartIfChanged = false;
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "notify";
+        NotifyAccess = "main";
+        ExecStart = "${spine}/bin/spine panic-catch";
+        # When PANIC is over it ends by itself.
+        Restart = "on-failure";
+        RestartSec = 1;
+        TimeoutStartSec = 15;
+        WatchdogSec = 10;
+        WatchdogSignal = "SIGKILL";
+        OOMScoreAdjust = -900;
+        # One open file for every program that starts at this moment.
+        LimitNOFILE = 65536;
+        RuntimeDirectory = "spine";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = "read-only";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictSUIDSGID = true;
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        # SYS_ADMIN: ask the kernel (fanotify). KILL: stop. SYS_PTRACE and
+        # DAC_READ_SEARCH: who is that, and who has started it?
+        CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_KILL" "CAP_SYS_PTRACE" "CAP_DAC_READ_SEARCH" ];
+      };
+    };
+
     # The way out when nothing else works: spine.hold on the kernel's command line.
     systemd.services.spine-panic-rescue = {
       description = "SPINE starts with HOLD (spine.hold)";

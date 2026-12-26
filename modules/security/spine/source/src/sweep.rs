@@ -27,13 +27,15 @@ use crate::event::{Hub, Recorded, Threat};
 use crate::freeze::{self, package, proc_file, Proc};
 use crate::gate::{self, Config, KEEP_BIG};
 use crate::grade;
+use crate::look;
 use crate::memory::{Memory, Print};
 use crate::pace::{Pace, Slots, Turn};
-use crate::panic::{mounts, own_view, scripts, ticket};
+use crate::panic::{mounts, own_view, ticket};
 use crate::paths::Paths;
 use crate::scan::{self, CLOSED_FROM, PIECE};
 use crate::store;
 use crate::util;
+use crate::who::{self, named_files, Rules};
 use crate::witness::{path_of, Verdict, Witness};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -63,10 +65,10 @@ const NOT_READ: [&str; 10] = [
 ];
 /// Below a home: whatever lies here starts by itself, or is started by something that
 /// does.
-const STARTS: [&str; 24] = [
-    ".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".xprofile", ".xinitrc", ".pam_environment",
+const STARTS: [&str; 30] = [
+    ".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bash_logout", ".xprofile", ".xinitrc", ".pam_environment",
     ".ssh", ".local/bin", "bin", ".config/autostart", ".config/autostart-scripts", ".config/systemd", ".config/environment.d", ".config/plasma-workspace",
-    ".config/zsh", ".config/hypr", ".local/share/applications", ".local/share/systemd", ".local/share/dbus-1",
+    ".config/zsh", ".config/fish", ".config/kitty", ".local/share/plasma", ".local/share/kwin", ".config/hypr", ".local/share/applications", ".local/share/systemd", ".local/share/dbus-1",
 ];
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -155,6 +157,8 @@ struct Belongings {
     files: BTreeSet<PathBuf>,
     packages: BTreeSet<PathBuf>,
     ghost: Option<String>,
+    /// Its order itself is suspicious: there is no file to blame.
+    order: Option<String>,
 }
 
 /// A file somewhere: its folder is a number, or a million paths would be too much.
@@ -233,6 +237,7 @@ struct Sweep {
     small: Memory,
     big: Memory,
     accepted: Memory,
+    rules: Mutex<(Option<(u64, i64, i64)>, Arc<Rules>)>,
     /// Days a small file is remembered; 0 = read all of them again.
     keep_small: u32,
     first: Vec<String>,
@@ -306,7 +311,17 @@ pub fn files_of(p: &Proc) -> BTreeSet<PathBuf> {
             }
         }
     }
-    all.into_iter().filter(|f| !["/dev", "/proc", "/sys", "/memfd:", "/SYSV"].iter().any(|n| f.to_string_lossy().starts_with(n))).collect()
+    // /dev/shm is a folder like every other one: a library can lie there.
+    let odd = |f: &str| ["/dev", "/proc", "/sys", "/memfd:", "/SYSV"].iter().any(|n| f.starts_with(n)) && !f.starts_with("/dev/shm/");
+    all.into_iter().filter(|f| !odd(&f.to_string_lossy())).collect()
+}
+
+/// Files outside the Nix store whose code this process has in its memory.
+fn code_of(p: &Proc) -> BTreeSet<PathBuf> {
+    let maps = proc_file(p.pid, "maps").unwrap_or_default();
+    let code = maps.lines().filter(|l| l.split(' ').nth(1).is_some_and(|r| r.contains('x'))).filter_map(|l| l.find('/').map(|i| PathBuf::from(&l[i..])));
+    let all: BTreeSet<PathBuf> = code.filter(|f| package(f).is_none()).collect();
+    all.into_iter().filter(|f| fs::symlink_metadata(f).is_ok_and(|m| regular(&m))).collect()
 }
 
 /// "app-path=/var/lib/flatpak/app/x/files" in the file every Flatpak has at its root.
@@ -372,6 +387,7 @@ impl Sweep {
             small: Memory::new(&paths.clean),
             big: Memory::new(&paths.clean_big),
             accepted: Memory::new(&paths.accepted),
+            rules: Mutex::default(),
             keep_small,
             first,
             plan: Mutex::default(),
@@ -753,7 +769,7 @@ impl Sweep {
         }
         let homes: Vec<PathBuf> = homes().into_iter().filter(|h| fs::metadata(h).is_ok_and(|m| p.uids.contains(&m.uid()))).collect();
         let cwd = fs::read_link(format!("/proc/{}/cwd", p.pid)).unwrap_or_default();
-        for f in files_of(p).into_iter().chain([exe.clone(), cwd.join(".")]).chain(scripts(p)) {
+        for f in files_of(p).into_iter().chain([exe.clone(), cwd.join(".")]).chain(named_files(p)) {
             if let Some(p) = package(&f) {
                 b.packages.insert(p);
                 continue;
@@ -764,6 +780,21 @@ impl Sweep {
                 b.files.insert(seen);
             }
         }
+        // What it is made to load, and a service that its user has made himself: neither
+        // is open yet when it is stopped at its first step.
+        let rules = self.rules();
+        let unit = proc_file(p.pid, "cgroup").and_then(|c| Some(c.lines().next()?.rsplit('/').next()?.to_string())).unwrap_or_default();
+        let made = p.uids.first().map_or_else(Vec::new, |u| who::own_unit(&rules, &unit, *u));
+        for f in who::foreign_code(&rules, &who::environ(p.pid), who::runs_others(p)).into_iter().chain(made) {
+            match fs::metadata(&f) {
+                Ok(m) if m.is_dir() => drop(b.areas.insert(f)),
+                Ok(m) if m.is_file() => drop(b.files.insert(f)),
+                _ => {}
+            }
+        }
+        if who::runs_others(p) {
+            b.order = look::order(&p.args().join("\n")).map(|what| format!("its order {what}"));
+        }
         // The folders that carry its name.
         let name = exe.file_name().map(|n| n.to_string_lossy().trim_start_matches('.').trim_end_matches("-wrapped").to_string());
         for n in name.into_iter().chain([program.to_string()]).filter(|n| !n.is_empty() && !n.contains('/')) {
@@ -773,6 +804,17 @@ impl Sweep {
             b.areas.extend(known.flat_map(|p| homes.iter().map(move |h| h.join(p))).filter(|p| p.is_dir()));
         }
         b
+    }
+
+    /// What PANIC knows about THORNS; read again only when it is new.
+    fn rules(&self) -> Arc<Rules> {
+        let file = self.paths.panic.join("rules");
+        let stamp = fs::metadata(&file).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
+        let mut r = held(&self.rules);
+        if stamp != r.0 {
+            *r = (stamp, Arc::new(Rules::load(&file).unwrap_or_default()));
+        }
+        Arc::clone(&r.1)
     }
 
     /// Everything in this folder was read, and is as it was then.
@@ -791,17 +833,20 @@ impl Sweep {
     /// can see which folders it is going to use. Once it is open and uses one that was
     /// not read, it stops again until that is done.
     fn further(&self) {
-        let open: Vec<(String, Vec<(i32, u64)>, BTreeSet<PathBuf>)> =
-            held(&self.plan).programs.iter().filter(|(_, p)| !p.open.is_empty()).map(|(n, p)| (n.clone(), p.procs.iter().copied().collect(), p.areas.clone())).collect();
-        for (name, procs, areas) in open {
-            let live = procs.iter().filter_map(|(pid, start)| Proc::read(*pid).filter(|p| p.start == *start));
-            let more: BTreeSet<PathBuf> = live.flat_map(|p| self.belongings(&name, &p).areas).filter(|a| !areas.contains(a)).collect();
-            if more.is_empty() {
+        let open: Vec<(String, Vec<(i32, u64)>, BTreeSet<PathBuf>, BTreeSet<PathBuf>)> =
+            held(&self.plan).programs.iter().filter(|(_, p)| !p.open.is_empty()).map(|(n, p)| (n.clone(), p.procs.iter().copied().collect(), p.areas.clone(), p.files.clone())).collect();
+        for (name, procs, areas, files) in open {
+            let live: Vec<Proc> = procs.iter().filter_map(|(pid, start)| Proc::read(*pid).filter(|p| p.start == *start)).collect();
+            let more: BTreeSet<PathBuf> = live.iter().flat_map(|p| self.belongings(&name, p).areas).filter(|a| !areas.contains(a)).collect();
+            // And code it has loaded from somewhere else since it opened.
+            let code: BTreeSet<PathBuf> = live.iter().filter(|p| !own_view(p.pid)).flat_map(code_of).filter(|f| !files.contains(f)).collect();
+            if more.is_empty() && code.is_empty() {
                 continue;
             }
-            let known = more.iter().all(|a| self.all_known(a));
+            let known = more.iter().chain(&code).all(|a| self.all_known(a));
             if let Some(p) = held(&self.plan).programs.get_mut(&name) {
                 p.areas.extend(more);
+                p.files.extend(code);
                 if !known {
                     p.open.clear();
                     (p.new, p.again) = (true, true);
@@ -821,9 +866,13 @@ impl Sweep {
     fn programs(&self, round: u64) {
         self.further();
         for (name, procs) in self.standing() {
-            let seen = held(&self.plan).programs.get(&name).map(|p| p.procs.clone()).unwrap_or_default();
-            for (id, pretends) in procs.into_iter().filter(|(id, _)| !seen.contains(id)) {
+            let (seen, tickets) = held(&self.plan).programs.get(&name).map(|p| (p.procs.clone(), p.tickets.clone())).unwrap_or_default();
+            for (id, pretends) in procs {
                 let Some(proc) = Proc::read(id.0).filter(|p| p.start == id.1) else { continue };
+                // The same process can become another program, or its script a new one.
+                if seen.contains(&id) && (proc.state != 'T' || tickets.contains(&ticket(&name, &proc))) {
+                    continue;
+                }
                 let b = self.belongings(&name, &proc);
                 let exe = proc.exe().unwrap_or_default();
                 let ghost = match b.ghost {
@@ -835,7 +884,7 @@ impl Sweep {
                         let why = "has the name of a part of the desktop, but does not come from THORNS";
                         Some((id, Arc::new(self.problem(Kind::Poses, &exe, why.into(), print, 0))))
                     }
-                    None => None,
+                    None => b.order.map(|why| (id, Arc::new(self.problem(Kind::Bad, &exe, why, None, 0)))),
                 };
                 let mut plan = held(&self.plan);
                 let p = plan.programs.entry(name.clone()).or_default();
@@ -939,7 +988,7 @@ impl Sweep {
         let mut packages = BTreeSet::new();
         for p in freeze::everybody() {
             let own = own_view(p.pid);
-            for f in files_of(&p).into_iter().chain(p.exe()).chain(scripts(&p)) {
+            for f in files_of(&p).into_iter().chain(p.exe()).chain(named_files(&p)) {
                 match package(&f) {
                     Some(k) => drop(packages.insert(k)),
                     None if own => drop(files.insert(PathBuf::from(format!("/proc/{}/root{}", p.pid, f.display())))),

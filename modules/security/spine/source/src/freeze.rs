@@ -34,6 +34,11 @@ pub const KEEP: [&str; 21] = [
 const INTERPRETERS: [&str; 10] = ["sh", "bash", "dash", "zsh", "fish", "nu", "python", "perl", "node", "ruby"];
 const FAMILY_MAX: usize = 500;
 
+/// "python3.13" -> python
+pub fn is_interpreter(name: &str) -> bool {
+    INTERPRETERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
 /// One stopped process. A number alone could be another program later, so the
 /// time it was started belongs to it.
 #[derive(Clone, Debug, Eq)]
@@ -59,12 +64,21 @@ pub enum Outcome {
     Not(&'static str),
 }
 
+#[derive(Clone, Default)]
 pub struct Proc {
     pub pid: i32,
     pub parent: i32,
     pub start: u64,
     pub state: char,
     pub uids: Vec<u32>,
+    /// Its piece of work (process group), its session, the terminal of that, and the
+    /// piece of work that has the terminal now.
+    pub group: i32,
+    pub session: i32,
+    pub tty: i32,
+    pub fore: i32,
+    /// Where its stack began: a copy that never became another program has the same.
+    pub stack: u64,
 }
 
 /// A file of /proc. The name a process gives itself can hold any bytes, and one
@@ -86,6 +100,11 @@ impl Proc {
             parent: rest.get(1)?.parse().ok()?,
             start: rest.get(19)?.parse().ok()?,
             uids: uids.split_whitespace().filter_map(|u| u.parse().ok()).collect(),
+            group: rest.get(2)?.parse().ok()?,
+            session: rest.get(3)?.parse().ok()?,
+            tty: rest.get(4)?.parse().ok()?,
+            fore: rest.get(5)?.parse().ok()?,
+            stack: rest.get(25)?.parse().unwrap_or(0),
         })
     }
 
@@ -121,9 +140,7 @@ impl Proc {
 
     /// Runs a script? None = no interpreter; Some(false) = somebody types into it.
     pub fn script(&self) -> Option<bool> {
-        let name = program_of(self.pid);
-        let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        if !INTERPRETERS.contains(&plain) {
+        if !is_interpreter(&program_of(self.pid)) {
             return None;
         }
         let args = self.args();
