@@ -70,6 +70,11 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const BIG_DEADLINE: Duration = Duration::from_secs(120);
 /// A big file is read when nobody has written to it for this long.
 const QUIET: Duration = Duration::from_secs(60);
+/// ... and twice as long every time it was changed in the middle of it, up to an hour.
+fn pause(broken_off: u32) -> Duration {
+    QUIET * (1 << broken_off.min(6)).min(60)
+}
+
 /// So many days a big file stays clean without another look.
 pub const KEEP_BIG: u32 = 30;
 /// After three files in a row that missed it nobody waits for this long.
@@ -220,6 +225,13 @@ struct Gate {
     /// Big files: what was found clean, how many pieces at a time, and those that
     /// wait until nobody writes to them any more, by disk and number.
     big: Memory,
+    /// Big ones that were read, and nobody can look into.
+    sealed: Memory,
+    /// For big files nobody waits for: one piece at a time.
+    behind: Slots,
+    /// How often a big file changed while it was being read: a download that takes days
+    /// must not be read from the beginning every minute.
+    broken_off: Mutex<HashMap<(u64, u64), u32>>,
     /// All the others, for PANIC: what the weekly reading knows does not have to wait.
     small: Memory,
     slots: Slots,
@@ -308,14 +320,21 @@ impl Gate {
         }
     }
 
-    /// Big files: does the memory on the disk know it?
-    fn remembered(&self, file: &File, m: &fs::Metadata) -> bool {
-        self.big.has(&Print::of(file, m), KEEP_BIG)
+    /// Big files: does the memory on the disk know it? Until 0.6.7 only the clean ones were
+    /// written down: the packed 18.6 GB of a game were read again after every start.
+    fn remembered(&self, file: &File, m: &fs::Metadata) -> Option<Known> {
+        let print = Print::of(file, m);
+        if self.big.has(&print, KEEP_BIG) {
+            return Some(Known::Clean);
+        }
+        self.sealed.has(&print, KEEP_BIG).then_some(Known::Closed(print))
     }
 
     fn look_later(&self, file: File) {
         if let Ok(m) = file.metadata() {
-            held(&self.large).insert((m.dev(), m.ino()), (file, Instant::now()));
+            // Opened again and again is no reason to wait again and again: only writing
+            // is, and that is seen by its time.
+            held(&self.large).entry((m.dev(), m.ino())).or_insert_with(|| (file, Instant::now()));
         }
     }
 
@@ -327,20 +346,21 @@ impl Gate {
             if !self.scanner_up.load(Relaxed) {
                 continue;
             }
-            let quiet = |(f, since): &(File, Instant)| {
-                let old = f.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_none_or(|t| t >= QUIET);
+            let quiet = |(f, since): &(File, Instant), pause: Duration| {
+                let old = f.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_none_or(|t| t >= pause);
                 since.elapsed() >= if self.strict { Duration::ZERO } else { QUIET } && old
             };
             let next = {
-                let mut all = held(&self.large);
-                let id = all.iter().find(|(_, x)| quiet(x)).map(|(id, _)| *id);
+                let (mut all, broken) = (held(&self.large), held(&self.broken_off));
+                let id = all.iter().find(|(id, x)| quiet(x, pause(broken.get(id).copied().unwrap_or(0)))).map(|(id, _)| *id);
                 id.and_then(|id| all.remove(&id))
             };
             let Some((file, _)) = next else { continue };
             let Ok(m) = file.metadata() else { continue };
             // Deleted meanwhile, or read by the big scan.
             self.big.refresh();
-            if m.nlink() > 0 && !self.remembered(&file, &m) {
+            self.sealed.refresh();
+            if m.nlink() > 0 && self.remembered(&file, &m).is_none() {
                 self.process(Job { wait: None, file, key: Key::of(&m), pid: 0, big: true });
             }
         }
@@ -380,9 +400,9 @@ impl Gate {
         let key = Key::of(&meta);
         let big = meta.size() > self.max_bytes;
         let mut known = held(&self.known).get(&key).cloned();
-        if known.is_none() && big && self.remembered(&file, &meta) {
-            held(&self.known).insert(key, Known::Clean);
-            known = Some(Known::Clean);
+        if let (None, true, Some(k)) = (&known, big, self.remembered(&file, &meta)) {
+            held(&self.known).insert(key, k.clone());
+            known = Some(k);
         }
         // What is younger than a week is always read again, like in sweep.rs.
         let old = || util::now() as i64 - meta.ctime() > 7 * 86_400;
@@ -557,6 +577,17 @@ impl Gate {
     }
 
     fn verdict(&self, job: &Job) -> Verdict {
+        // Nobody waits for it: quietly, one piece at a time. As soon as somebody does, as fast
+        // as ever.
+        if job.big && !self.strict && job.wait.is_none() {
+            let turn = || {
+                let waits = held(&self.busy).get(&job.key).is_some_and(|b| !b.waiters.is_empty());
+                self.behind.set(if waits { self.behind.most } else { 1 });
+                Turn::Program
+            };
+            self.behind.set(1);
+            return scan::examine(&job.file, &self.witnesses, &self.behind, &turn, &|_| self.same(job));
+        }
         if job.big || self.strict {
             return scan::examine(&job.file, &self.witnesses, &self.slots, &|| Turn::Program, &|_| self.same(job));
         }
@@ -576,6 +607,16 @@ impl Gate {
             });
             self.witnesses.iter().map(|w| w.name()).zip(heard).collect()
         }))
+    }
+
+    fn count_broken_off(&self, job: &Job, again: bool) {
+        let Ok(m) = job.file.metadata() else { return };
+        let (id, mut b) = ((m.dev(), m.ino()), held(&self.broken_off));
+        match again && job.big {
+            true if b.len() < BACKLOG_MAX => *b.entry(id).or_default() += 1,
+            true => {}
+            false => drop(b.remove(&id)),
+        }
     }
 
     fn examine(&self, job: &Job) -> Option<Known> {
@@ -604,8 +645,10 @@ impl Gate {
         };
         // Changed while it was being read: the answer is about something else.
         if !self.same(job) {
+            self.count_broken_off(job, true);
             return matches!(known, Known::Bad(_)).then_some(known);
         }
+        self.count_broken_off(job, false);
         let odd_free = odd.is_none();
         if let Some(o) = odd.filter(|o| !self.is_allowed(o)) {
             self.report(Report::Threat(o, false));
@@ -620,10 +663,15 @@ impl Gate {
                 self.report(Report::Threat(Arc::clone(bad), self.hold.load(Relaxed)));
             }
         }
-        if let (true, Known::Clean, Ok(m)) = (job.big && odd_free, &known, job.file.metadata()) {
-            self.big.add(Print::of(&job.file, &m));
-            if let Err(e) = self.big.save() {
-                eprintln!("spine gate: {}: {e}", self.paths.clean_big.display());
+        let kept = match &known {
+            Known::Clean => Some((&self.big, &self.paths.clean_big)),
+            Known::Closed(_) => Some((&self.sealed, &self.paths.closed_big)),
+            Known::Bad(_) => None,
+        };
+        if let (true, Some((memory, path)), Ok(m)) = (job.big && odd_free, kept, job.file.metadata()) {
+            memory.add(Print::of(&job.file, &m));
+            if let Err(e) = memory.save() {
+                eprintln!("spine gate: {}: {e}", path.display());
             }
         }
         let mut k = held(&self.known);
@@ -1265,6 +1313,9 @@ fn serve(cfg: Config) -> io::Result<()> {
         max_bytes: cfg.max_bytes,
         strict: paths.panic_on.exists(),
         big: Memory::new(&paths.clean_big),
+        sealed: Memory::new(&paths.closed_big),
+        behind: Slots::new(3),
+        broken_off: Mutex::default(),
         small: Memory::new(&paths.clean),
         slots: Slots::new(3),
         large: Mutex::default(),
@@ -1426,6 +1477,11 @@ mod tests {
         }
         fs::write(home.join("file"), "x").unwrap();
         assert_eq!(visible(&p.quarantine), BTreeSet::from([home.join("Documents"), home.join("Games")]));
+    }
+
+    #[test]
+    fn a_slow_download_is_not_read_every_minute() {
+        assert_eq!([0, 1, 3, 6, 40].map(|n| pause(n).as_secs() / 60), [1, 2, 8, 60, 60]);
     }
 
     #[test]

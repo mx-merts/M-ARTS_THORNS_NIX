@@ -34,6 +34,7 @@ use crate::panic::{mounts, own_view, ticket};
 use crate::paths::Paths;
 use crate::scan::{self, CLOSED_FROM, PIECE};
 use crate::store;
+use crate::uses::Uses;
 use crate::util;
 use crate::who::{self, named_files, Rules};
 use crate::witness::{path_of, Verdict, Witness};
@@ -51,9 +52,17 @@ use std::time::{Duration, Instant};
 
 /// The weekly reading never does more at the same time.
 const WEEKLY: usize = 5;
-/// A reader that is there for the programs only takes other files up to this size: it
-/// has to be back when a program needs it.
+/// Up to here a file is no hindrance: some readers never take a bigger one.
 const SHORT: u64 = 8 << 20;
+/// So much of what a program used the last time is read before it opens, folder by folder.
+/// The rest has its turn when it really is used.
+const EXPECTED: u64 = 1 << 30;
+/// Big files of programs have readers of their own, which are gone for as long as such a
+/// file takes. On 26 Dec 2026 the others did that as well: three packages of a game kept
+/// them, and one small file that a program still needed waited for minutes.
+const BIG_READERS: usize = 12;
+/// The pieces of one file already fill all slots.
+const BIG_AT_ONCE: usize = 2;
 /// So many days a small file stays clean without another look.
 const KEEP_SMALL: u32 = 7;
 const WEEK: i64 = 7 * 86_400;
@@ -65,10 +74,16 @@ const NOT_READ: [&str; 10] = [
 ];
 /// Below a home: whatever lies here starts by itself, or is started by something that
 /// does.
-const STARTS: [&str; 30] = [
+pub const STARTS: [&str; 30] = [
     ".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".bash_logout", ".xprofile", ".xinitrc", ".pam_environment",
     ".ssh", ".local/bin", "bin", ".config/autostart", ".config/autostart-scripts", ".config/systemd", ".config/environment.d", ".config/plasma-workspace",
     ".config/zsh", ".config/fish", ".config/kitty", ".local/share/plasma", ".local/share/kwin", ".config/hypr", ".local/share/applications", ".local/share/systemd", ".local/share/dbus-1",
+];
+/// Below a home: what nearly every program with a window uses, and the desktop writes to
+/// all the time. Read early, so that nobody has to stop for it later.
+const SHARED: [&str; 16] = [
+    ".cache/fontconfig", ".cache/mesa_shader_cache", ".cache/mesa_shader_cache_db", ".cache/nvidia", ".cache/dconf", ".cache/gstreamer-1.0", ".config/dconf", ".config/fontconfig",
+    ".config/gtk-3.0", ".config/gtk-4.0", ".config/pulse", ".config/ibus", ".local/share/mime", ".local/share/fonts", ".local/share/glib-2.0", ".icons",
 ];
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,11 +145,17 @@ struct Program {
     tickets: BTreeSet<String>,
     open: BTreeSet<String>,
     areas: BTreeSet<PathBuf>,
+    /// Folders it used the last time (uses.rs). They are read before it opens, but what
+    /// lies there says nothing about it until it really uses them.
+    expected: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
     packages: BTreeSet<PathBuf>,
     queue: VecDeque<Task>,
-    /// Taken by a worker and not finished.
+    /// Files above PIECE.
+    large: VecDeque<Task>,
+    /// Taken by a reader and not finished; and how many of them are large.
     out: usize,
+    out_large: usize,
     left: u64,
     bytes: u64,
     count: usize,
@@ -143,10 +164,19 @@ struct Program {
     new: bool,
     /// It was open, and uses a folder now that nobody has read: it stops until then.
     again: bool,
+    /// Which one that was.
+    because: String,
     state: State,
     problems: Vec<Arc<Problem>>,
     /// Processes whose own file is gone: nobody can read what they are.
     ghosts: Vec<((i32, u64), Arc<Problem>)>,
+}
+
+impl Program {
+    /// Nothing left to hand out, and nobody still reads for it.
+    fn idle(&self) -> bool {
+        self.queue.is_empty() && self.large.is_empty() && self.out == 0
+    }
 }
 
 /// What belongs to a process.
@@ -203,10 +233,16 @@ struct Plan {
 /// Whom a reader looks after.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
-    /// The program that is wanted first, then the one with the least left.
+    /// The program that is wanted first, then the one with the least left. If there is
+    /// none it waits: a reader that takes something else meanwhile stands in the row for
+    /// a slot, and is not there when a program comes.
     First,
-    /// Always the one with the least left.
+    /// The same, always for the one with the least left.
     Smallest,
+    /// The big files of programs, and nothing else.
+    Large,
+    /// Everything else, but no big files: something always goes on beside them.
+    Short,
     /// Everything else. Programs only when there is nothing else.
     Danger,
 }
@@ -236,6 +272,9 @@ struct Sweep {
     pace: Pace,
     small: Memory,
     big: Memory,
+    /// Big ones that were read, and nobody can look into.
+    sealed: Memory,
+    uses: Uses,
     accepted: Memory,
     rules: Mutex<(Option<(u64, i64, i64)>, Arc<Rules>)>,
     /// Days a small file is remembered; 0 = read all of them again.
@@ -247,8 +286,10 @@ struct Sweep {
     once: Mutex<HashSet<PathBuf>>,
     packages: Mutex<HashMap<PathBuf, Option<Arc<Problem>>>>,
     busy: Mutex<BTreeMap<Print, PathBuf>>,
-    /// Being read already when a program came to need them.
-    wanted: Mutex<HashSet<Print>>,
+    /// Being read already when these programs came to need them.
+    wanted: Mutex<HashMap<Print, BTreeSet<String>>>,
+    /// Programs that are next to open: their big files go before those of others.
+    lead: Mutex<Vec<String>>,
     disks: Mutex<HashMap<u64, u64>>,
     tries: Mutex<HashMap<PathBuf, u32>>,
     /// Bytes read of files that are not finished, for every program.
@@ -386,6 +427,8 @@ impl Sweep {
             pace,
             small: Memory::new(&paths.clean),
             big: Memory::new(&paths.clean_big),
+            sealed: Memory::new(&paths.closed_big),
+            uses: Uses::load(&paths.uses),
             accepted: Memory::new(&paths.accepted),
             rules: Mutex::default(),
             keep_small,
@@ -396,6 +439,7 @@ impl Sweep {
             packages: Mutex::default(),
             busy: Mutex::default(),
             wanted: Mutex::default(),
+            lead: Mutex::default(),
             disks: Mutex::default(),
             tries: Mutex::default(),
             doing: Mutex::default(),
@@ -480,13 +524,26 @@ impl Sweep {
             self.known.fetch_add(1, Relaxed);
             if rest {
                 self.in_time(&print);
+            } else {
+                held(&self.once).insert(path.into());
             }
             return true;
         }
         if held(&self.busy).insert(print, path.into()).is_some() {
             // Somebody else reads it. For a program that must not take its time.
-            if program.is_some() {
-                held(&self.wanted).insert(print);
+            if let Some(p) = program {
+                held(&self.wanted).entry(print).or_default().insert(p.into());
+            }
+            return true;
+        }
+        // Read not long ago, and nobody could look into it: that has not changed.
+        if m.size() > PIECE && self.sealed.has(&print, KEEP_BIG) {
+            self.set(print, self.problem(Kind::Closed, path, scan::why_closed(&file, m.size()).into(), Some(print), m.size()));
+            self.known.fetch_add(1, Relaxed);
+            held(&self.busy).remove(&print);
+            held(&self.wanted).remove(&print);
+            if rest {
+                self.in_time(&print);
             }
             return true;
         }
@@ -501,10 +558,17 @@ impl Sweep {
             let same = file.metadata().is_ok_and(|now| Print::of(&file, &now) == print);
             same && !self.stop.load(Relaxed)
         };
-        let turn = || match program.is_some() || held(&self.wanted).contains(&print) {
-            true if m.size() <= PIECE => Turn::Program,
-            true => Turn::Piece,
-            false => Turn::Rest,
+        let turn = || {
+            let wanted = held(&self.wanted).get(&print).cloned().unwrap_or_default();
+            let mut of = program.into_iter().chain(wanted.iter().map(String::as_str)).peekable();
+            match of.peek().is_some() {
+                false => Turn::Rest,
+                true if m.size() <= PIECE => Turn::Program,
+                true => {
+                    let lead = held(&self.lead);
+                    if of.any(|p| lead.iter().any(|l| l == p)) { Turn::Piece } else { Turn::Later }
+                }
+            }
         };
         let verdict = scan::examine(&file, &self.witnesses, &self.slots, &turn, &on);
         let same = file.metadata().is_ok_and(|now| Print::of(&file, &now) == print);
@@ -534,12 +598,21 @@ impl Sweep {
                     self.closed.fetch_add(1, Relaxed);
                     held(&self.answers).insert(print, Answer::Clean);
                 } else {
+                    if same && m.size() > PIECE {
+                        self.sealed.add(print);
+                    }
                     let why = why.split_once(": ").map_or(why.clone(), |(_, w)| w.to_string());
                     self.set(print, self.problem(Kind::Closed, path, why, Some(print), m.size()));
                 }
             }
-            Verdict::Bad { says, grade, kind } => self.record(&file, print, &m, says, grade, kind, false),
-            Verdict::Odd { says, grade, kind } => self.record(&file, print, &m, says, grade, kind, true),
+            Verdict::Bad { says, grade, kind } => {
+                self.record(&file, print, &m, says, grade, kind, false);
+                self.found_in(path);
+            }
+            Verdict::Odd { says, grade, kind } => {
+                self.record(&file, print, &m, says, grade, kind, true);
+                self.found_in(path);
+            }
             Verdict::Unknown(why) => {
                 // Three times, and then it is no hiccup. A scanner that is away does
                 // not count: then everybody waits.
@@ -555,6 +628,14 @@ impl Sweep {
             }
         }
         true
+    }
+
+    /// Malware turned up in this file. Programs that are open and use its folder are judged
+    /// again: it was clean when they opened, or lies there only since then.
+    fn found_in(&self, path: &Path) {
+        for p in held(&self.plan).programs.values_mut().filter(|p| !p.open.is_empty()) {
+            p.new |= p.files.contains(path) || p.areas.iter().any(|a| path.starts_with(a));
+        }
     }
 
     /// The turn of this one has come, and it was read already.
@@ -674,7 +755,11 @@ impl Sweep {
     /// The next piece of work, and the program it is for.
     fn next(&self, job: Job) -> Option<(Task, Option<String>)> {
         let mut plan = held(&self.plan);
-        for danger in [job == Job::Danger, job != Job::Danger] {
+        let rest = matches!(job, Job::Danger | Job::Short);
+        for danger in [true, false] {
+            if danger && !rest {
+                continue;
+            }
             if danger {
                 let short = |size: u64| job == Job::Danger || size <= SHORT;
                 if plan.danger.front().is_some_and(|t| if let Task::File { size, .. } = t { short(*size) } else { true }) {
@@ -694,18 +779,33 @@ impl Sweep {
                     return Some((Task::Packages(r.packages.split_off(from)), None));
                 }
             } else {
-                let place = |name: &String| self.first.iter().position(|f| name.to_lowercase().contains(&f.to_lowercase())).unwrap_or(usize::MAX);
-                let rank = |n: &String| if job == Job::Smallest { 0 } else { place(n) };
-                let best = plan.programs.iter().filter(|(_, p)| !p.queue.is_empty()).min_by_key(|(n, p)| (rank(n), p.left, (*n).clone())).map(|(n, _)| n.clone());
+                let has = |p: &Program| if job == Job::Large { !p.large.is_empty() && p.out_large < BIG_AT_ONCE } else { !p.queue.is_empty() };
+                let rank = |n: &String| if job == Job::Smallest { 0 } else { self.place(n) };
+                let best = plan.programs.iter().filter(|(_, p)| has(p)).min_by_key(|(n, p)| (rank(n), p.left, (*n).clone())).map(|(n, _)| n.clone());
                 if let Some((name, p)) = best.and_then(|n| plan.programs.get_mut(&n).map(|p| (n, p))) {
-                    if let Some(t) = p.queue.pop_front() {
+                    if let Some(t) = if job == Job::Large { p.large.pop_front() } else { p.queue.pop_front() } {
                         p.out += 1;
+                        p.out_large += usize::from(job == Job::Large);
                         return Some((t, Some(name)));
                     }
                 }
             }
         }
         None
+    }
+
+    /// Where it stands in the list of those that are wanted first.
+    fn place(&self, name: &str) -> usize {
+        self.first.iter().position(|f| name.to_lowercase().contains(&f.to_lowercase())).unwrap_or(usize::MAX)
+    }
+
+    /// Who opens next: the one that is wanted first, and the one with the least left.
+    fn leaders(&self) -> Vec<String> {
+        let plan = held(&self.plan);
+        let reads: Vec<(&String, &Program)> = plan.programs.iter().filter(|(_, p)| p.state == State::Reading && !p.idle()).collect();
+        let first = reads.iter().min_by_key(|(n, p)| (self.place(n), p.left)).map(|(n, _)| (*n).clone());
+        let least = reads.iter().min_by_key(|(_, p)| p.left).map(|(n, _)| (*n).clone());
+        first.into_iter().chain(least).collect()
     }
 
     fn work(&self, job: Job) {
@@ -736,6 +836,7 @@ impl Sweep {
                 let mut plan = held(&self.plan);
                 if let Some(p) = program.and_then(|n| plan.programs.get_mut(&n)) {
                     p.out -= 1;
+                    p.out_large -= usize::from(job == Job::Large);
                     p.left = p.left.saturating_sub(size);
                 }
             }
@@ -780,12 +881,23 @@ impl Sweep {
                 b.files.insert(seen);
             }
         }
+        // A program that somebody has put into his home loads its libraries one after the
+        // other, and would have to stop for every one of them.
+        if let (None, Some(dir)) = (package(&exe), exe.parent()) {
+            let beside = fs::read_dir(dir).into_iter().flatten().flatten().take(5000).map(|e| e.path());
+            b.files.extend(beside.filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy().contains(".so")) && fs::symlink_metadata(f).is_ok_and(|m| m.is_file())));
+        }
         // What it is made to load, and a service that its user has made himself: neither
         // is open yet when it is stopped at its first step.
         let rules = self.rules();
         let unit = proc_file(p.pid, "cgroup").and_then(|c| Some(c.lines().next()?.rsplit('/').next()?.to_string())).unwrap_or_default();
         let made = p.uids.first().map_or_else(Vec::new, |u| who::own_unit(&rules, &unit, *u));
         for f in who::foreign_code(&rules, &who::environ(p.pid), who::runs_others(p)).into_iter().chain(made) {
+            // Checked against the fingerprint of Nix, like every other package.
+            if let Some(p) = package(&f) {
+                b.packages.insert(p);
+                continue;
+            }
             match fs::metadata(&f) {
                 Ok(m) if m.is_dir() => drop(b.areas.insert(f)),
                 Ok(m) if m.is_file() => drop(b.files.insert(f)),
@@ -818,14 +930,32 @@ impl Sweep {
     }
 
     /// Everything in this folder was read, and is as it was then.
-    fn all_known(&self, folder: &Path) -> bool {
+    ///
+    /// Or, in the folders nearly all programs share, it was read during this PANIC, found
+    /// clean, and only changed since: the caches of the graphics card change every second.
+    /// Whoever writes there is part of the desktop, or was read himself. Such a file is read
+    /// once more, but nobody stops for it. Where it is about code (`strict`), there is no
+    /// such exception.
+    fn all_known(&self, folder: &Path, strict: bool) -> bool {
         let known = std::cell::Cell::new(true);
+        let mut later = Vec::new();
+        let shared = !strict && homes().iter().any(|h| folder.strip_prefix(h).is_ok_and(|r| SHARED.iter().any(|s| r == Path::new(s))));
         // The first one is enough: then nothing more is listed.
         walk(folder, &|_| !known.get(), &mut |f, m| {
-            if known.get() && self.print(&f, m).is_some_and(|p| self.answer(&p, m, false).is_none()) {
-                known.set(false);
+            let Some(print) = self.print(&f, m).filter(|_| known.get()) else { return };
+            match self.answer(&print, m, false) {
+                Some(Answer::Clean) => {}
+                // Something is wrong with this one: then it is a question for the program, too.
+                Some(Answer::Not(p)) => known.set(p.kind == Kind::Mention || self.settled(&p)),
+                None if shared && held(&self.once).contains(&f) => later.push(Task::File { path: f, size: m.size(), fresh: false, rest: false }),
+                None => known.set(false),
             }
         });
+        if known.get() {
+            // Before everything else: a program is using it.
+            let mut plan = held(&self.plan);
+            later.into_iter().for_each(|t| plan.danger.push_front(t));
+        }
         known.get()
     }
 
@@ -833,23 +963,32 @@ impl Sweep {
     /// can see which folders it is going to use. Once it is open and uses one that was
     /// not read, it stops again until that is done.
     fn further(&self) {
-        let open: Vec<(String, Vec<(i32, u64)>, BTreeSet<PathBuf>, BTreeSet<PathBuf>)> =
-            held(&self.plan).programs.iter().filter(|(_, p)| !p.open.is_empty()).map(|(n, p)| (n.clone(), p.procs.iter().copied().collect(), p.areas.clone(), p.files.clone())).collect();
-        for (name, procs, areas, files) in open {
+        type Open = (String, BTreeSet<(i32, u64)>, BTreeSet<String>, BTreeSet<PathBuf>, BTreeSet<PathBuf>);
+        let open: Vec<Open> =
+            held(&self.plan).programs.iter().filter(|(_, p)| !p.open.is_empty()).map(|(n, p)| (n.clone(), p.procs.clone(), p.tickets.clone(), p.areas.clone(), p.files.clone())).collect();
+        let homes = homes();
+        for (name, procs, tickets, areas, files) in open {
             let live: Vec<Proc> = procs.iter().filter_map(|(pid, start)| Proc::read(*pid).filter(|p| p.start == *start)).collect();
+            // The script that starts Firefox becomes Firefox: from then on it is that one's
+            // business. PANIC stops everything whose ticket it does not know, so nobody gets
+            // away like this.
+            let live: Vec<Proc> = live.into_iter().filter(|p| tickets.contains(&ticket(&name, p))).collect();
             let more: BTreeSet<PathBuf> = live.iter().flat_map(|p| self.belongings(&name, p).areas).filter(|a| !areas.contains(a)).collect();
             // And code it has loaded from somewhere else since it opened.
             let code: BTreeSet<PathBuf> = live.iter().filter(|p| !own_view(p.pid)).flat_map(code_of).filter(|f| !files.contains(f)).collect();
             if more.is_empty() && code.is_empty() {
                 continue;
             }
-            let known = more.iter().chain(&code).all(|a| self.all_known(a));
+            self.uses.add(&name, &homes, &more);
+            let unknown: Vec<&PathBuf> = more.iter().map(|a| (a, false)).chain(code.iter().map(|a| (a, true))).filter(|(a, strict)| !self.all_known(a, *strict)).map(|(a, _)| a).collect();
+            let because = unknown.iter().take(3).map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ");
+            let known = unknown.is_empty();
             if let Some(p) = held(&self.plan).programs.get_mut(&name) {
                 p.areas.extend(more);
                 p.files.extend(code);
                 if !known {
                     p.open.clear();
-                    (p.new, p.again) = (true, true);
+                    (p.new, p.again, p.because) = (true, true, because);
                 }
             }
         }
@@ -874,6 +1013,10 @@ impl Sweep {
                     continue;
                 }
                 let b = self.belongings(&name, &proc);
+                // And what it used the last time.
+                let homes: Vec<PathBuf> = homes().into_iter().filter(|h| fs::metadata(h).is_ok_and(|m| proc.uids.contains(&m.uid()))).collect();
+                self.uses.add(&name, &homes, &b.areas);
+                let expected = self.uses.of(&name, &homes);
                 let exe = proc.exe().unwrap_or_default();
                 let ghost = match b.ghost {
                     Some(why) => Some((id, Arc::new(self.problem(Kind::Bad, &exe, why, None, 0)))),
@@ -888,25 +1031,31 @@ impl Sweep {
                 };
                 let mut plan = held(&self.plan);
                 let p = plan.programs.entry(name.clone()).or_default();
-                // The same as one that may go on already: nothing new to read.
-                p.new |= !p.open.contains(&b.ticket) || ghost.is_some();
+                // The same as one that may go on already: nothing new to read. If it uses
+                // a folder the others do not, `further` has to see that.
+                let same = p.open.contains(&b.ticket) && ghost.is_none();
                 p.procs.insert(id);
                 p.tickets.insert(b.ticket);
-                p.areas.extend(b.areas);
-                p.files.extend(b.files);
-                p.packages.extend(b.packages);
                 p.ghosts.extend(ghost);
+                if !same {
+                    p.new = true;
+                    p.areas.extend(b.areas);
+                    p.expected.extend(expected);
+                    p.files.extend(b.files);
+                    p.packages.extend(b.packages);
+                }
             }
         }
         let names: Vec<String> = held(&self.plan).programs.keys().cloned().collect();
         for n in names {
             self.judge(&n, round);
         }
+        *held(&self.lead) = self.leaders();
     }
 
     /// Is there anything left to read for this program? If not: may it open?
     fn judge(&self, name: &str, round: u64) {
-        let (areas, files, packages, rounds) = {
+        let (areas, expected, files, packages, rounds) = {
             let mut plan = held(&self.plan);
             let Some(p) = plan.programs.get_mut(name) else { return };
             if p.state == State::Held && !p.new && round % 5 == 0 {
@@ -914,15 +1063,14 @@ impl Sweep {
                 let ghosts: Vec<_> = p.ghosts.iter().map(|(_, g)| Arc::clone(g)).collect();
                 p.new = p.problems.iter().any(|x| if x.print.is_none() { !ghosts.iter().any(|g| Arc::ptr_eq(g, x)) } else { self.settled(x) });
             }
-            let read = p.state == State::Reading && p.queue.is_empty() && p.out == 0;
-            if !(p.new && p.queue.is_empty() && p.out == 0 || read) {
+            if !p.idle() || !(p.new || p.state == State::Reading) {
                 return;
             }
             p.rounds = if p.new { 0 } else { p.rounds + 1 };
             p.new = false;
-            (p.areas.clone(), p.files.clone(), p.packages.clone(), p.rounds)
+            (p.areas.clone(), p.expected.clone(), p.files.clone(), p.packages.clone(), p.rounds)
         };
-        let (mut queue, mut problems) = (VecDeque::new(), Vec::new());
+        let (mut queue, mut large, mut problems) = (VecDeque::new(), VecDeque::new(), Vec::new());
         let (mut count, mut bytes, mut left) = (0usize, 0u64, 0u64);
         let mut seen: HashSet<Print> = HashSet::new();
         let mut one = |path: PathBuf, m: &Metadata, fresh: bool| {
@@ -940,7 +1088,8 @@ impl Sweep {
                 None if rounds > 5 && held(&self.once).contains(&path) => {}
                 None => {
                     left += m.size();
-                    queue.push_back(Task::File { path, size: m.size(), fresh, rest: false });
+                    let row = if m.size() > PIECE { &mut large } else { &mut queue };
+                    row.push_back(Task::File { path, size: m.size(), fresh, rest: false });
                 }
             }
         };
@@ -951,8 +1100,26 @@ impl Sweep {
                 }
             }
         }
-        for a in areas {
-            walk(&a, &|_| false, &mut |f, m| one(f, m, false));
+        for a in &areas {
+            walk(a, &|_| false, &mut |f, m| one(f, m, false));
+        }
+        // Somebody could have put anything there: no question because of it, and no waiting
+        // for more than a little.
+        let mut more = EXPECTED;
+        for a in expected.difference(&areas) {
+            let (mut size, mut all) = (0, Vec::new());
+            walk(a, &|_| false, &mut |f, m| {
+                size += m.size();
+                if size <= more && self.print(&f, m).is_some_and(|p| self.answer(&p, m, false).is_none()) && !(rounds > 5 && held(&self.once).contains(&f)) {
+                    all.push((f, m.size()));
+                }
+            });
+            if size <= more {
+                more -= size;
+                bytes += size;
+                left += all.iter().map(|(_, size)| size).sum::<u64>();
+                queue.extend(all.into_iter().filter(|(_, size)| *size <= PIECE).map(|(path, size)| Task::File { path, size, fresh: false, rest: false }));
+            }
         }
         {
             let known = held(&self.packages);
@@ -964,12 +1131,14 @@ impl Sweep {
         let Some(p) = plan.programs.get_mut(name) else { return };
         problems.extend(p.ghosts.iter().map(|(_, g)| Arc::clone(g)).filter(|g| !self.settled(g)));
         (p.count, p.bytes, p.left) = (count, bytes, left);
-        p.state = match (queue.is_empty(), problems.is_empty()) {
+        p.state = match (queue.is_empty() && large.is_empty(), problems.is_empty()) {
             (false, _) => State::Reading,
             (_, true) => State::Open,
             _ => State::Held,
         };
-        p.queue = queue;
+        // The small ones among the big first: another program may need one of them.
+        large.make_contiguous().sort_by_key(|t| if let Task::File { size, .. } = t { *size } else { 0 });
+        (p.queue, p.large) = (queue, large);
         p.again &= p.state == State::Reading;
         match p.state {
             State::Open => p.open = p.tickets.clone(),
@@ -997,7 +1166,7 @@ impl Sweep {
             }
         }
         for home in homes() {
-            for s in STARTS {
+            for s in STARTS.iter().chain(&SHARED) {
                 walk(&home.join(s), &|_| false, &mut |f, _| _ = files.insert(f));
             }
         }
@@ -1100,7 +1269,7 @@ impl Sweep {
             .map(|(n, p)| {
                 let left = p.left.saturating_sub(doing.get(n).copied().unwrap_or(0));
                 let live = p.procs.iter().any(|(pid, start)| Proc::read(*pid).is_some_and(|q| q.start == *start && !q.dead()));
-                json!({"name": n, "live": live, "again": p.again, "busy": p.out > 0, "to_do": p.queue.len(), "state": word(if p.new { State::Reading } else { p.state }), "files": p.count, "bytes": p.bytes, "left": left, "open": p.open,
+                json!({"name": n, "live": live, "again": p.again, "because": p.because, "busy": p.out > 0, "to_do": p.queue.len() + p.large.len(), "state": word(if p.new { State::Reading } else { p.state }), "files": p.count, "bytes": p.bytes, "left": left, "open": p.open,
                     "problems": p.problems.iter().map(|x| line(x)).collect::<Vec<_>>()})
             })
             .collect();
@@ -1163,7 +1332,10 @@ impl Sweep {
     }
 
     fn save(&self) {
-        for m in [&self.small, &self.big] {
+        if let Err(e) = self.uses.save() {
+            eprintln!("spine: which folders programs use cannot be remembered: {e}");
+        }
+        for m in [&self.small, &self.big, &self.sealed] {
             if let Err(e) = m.save() {
                 eprintln!("spine: what was read cannot be remembered: {e}");
             }
@@ -1179,6 +1351,12 @@ impl Sweep {
             let n = self.pace.full();
             for i in 0..n.max(2) {
                 s.spawn(move || self.work(if !programs { Job::Danger } else if i % 2 == 0 { Job::First } else { Job::Smallest }));
+            }
+            for _ in 0..if programs { BIG_READERS } else { 0 } {
+                s.spawn(|| self.work(Job::Large));
+            }
+            for _ in 0..if programs { n.max(2) } else { 0 } {
+                s.spawn(|| self.work(Job::Short));
             }
             for _ in 0..(n / 2).max(2) {
                 s.spawn(|| self.work(Job::Danger));
@@ -1282,7 +1460,7 @@ pub fn scan_all(args: &[String]) -> i32 {
     // PANIC reads the same files, and it is in a hurry.
     s.run(false, &|| !paths.panic_on.exists(), &|v| *held(&last) = v.clone());
     let v = held(&last).clone();
-    for m in [&s.small, &s.big] {
+    for m in [&s.small, &s.big, &s.sealed] {
         if let Err(e) = m.tidy(KEEP_BIG) {
             eprintln!("spine scan-all: {e}");
         }
@@ -1334,13 +1512,76 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("a"), "x").unwrap();
         let s = Sweep::new(paths, &cfg, Vec::new(), 7, pace);
-        assert!(!s.all_known(&folder));
+        assert!(!s.all_known(&folder, false));
         let m = fs::symlink_metadata(folder.join("a")).unwrap();
         let print = s.print(&folder.join("a"), &m).unwrap();
         held(&s.answers).insert(print, Answer::Clean);
-        assert!(s.all_known(&folder));
-        fs::write(folder.join("b"), "y").unwrap();
-        assert!(!s.all_known(&folder));
+        assert!(s.all_known(&folder, false));
+        // A cache that was read, and is written to all the time; code is another matter.
+        fs::write(folder.join("a"), "changed").unwrap();
+        assert!(!s.all_known(&folder, false));
+        held(&s.once).insert(folder.join("a"));
+        assert!(!s.all_known(&folder, true) && !s.all_known(&folder, false), "it is none of the folders all programs share");
+        let print = s.print(&folder.join("a"), &fs::symlink_metadata(folder.join("a")).unwrap()).unwrap();
+        held(&s.answers).insert(print, Answer::Not(Arc::new(s.problem(Kind::Mention, &folder.join("a"), "x".into(), Some(print), 7))));
+        assert!(s.all_known(&folder, false));
+        held(&s.answers).insert(print, Answer::Not(Arc::new(s.problem(Kind::Closed, &folder.join("a"), "x".into(), Some(print), 7))));
+        assert!(!s.all_known(&folder, false), "known, but nobody can look into it");
+    }
+
+    /// Found by an independent review: one packed file in a folder that many programs had
+    /// used once kept all of them shut.
+    #[test]
+    fn what_lies_in_an_expected_folder_keeps_nobody_shut() {
+        let paths = Paths::temp("expected");
+        let cfg = gate::parse_args(&["--folder".into(), "/a".into()]).unwrap();
+        let s = Sweep::new(paths.clone(), &cfg, Vec::new(), 7, Pace::new(4, 2, true, paths.panic.join("boost-off")));
+        let (small, huge) = (paths.quarantine.join("a"), paths.quarantine.join("b"));
+        for d in [&small, &huge] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(small.join("x"), "x").unwrap();
+        File::create(huge.join("y")).unwrap().set_len(EXPECTED + 1).unwrap();
+        {
+            let mut plan = held(&s.plan);
+            let p = plan.programs.entry("kate".into()).or_default();
+            (p.new, p.expected, p.tickets) = (true, [small.clone(), huge].into(), ["t".to_string()].into());
+        }
+        s.judge("kate", 0);
+        assert_eq!(held(&s.plan).programs["kate"].queue.len(), 1, "the small one is read before, the huge one is not waited for");
+        let print = s.print(&small.join("x"), &fs::symlink_metadata(small.join("x")).unwrap()).unwrap();
+        held(&s.answers).insert(print, Answer::Not(Arc::new(s.problem(Kind::Bad, &small.join("x"), "x".into(), Some(print), 1))));
+        held(&s.plan).programs.get_mut("kate").unwrap().queue.clear();
+        s.judge("kate", 1);
+        assert_eq!(held(&s.plan).programs["kate"].state, State::Open);
+        assert!(!s.all_known(&small, false), "but it stops as soon as it really uses it");
+        // It uses it, and the file turns out to be bad only now.
+        held(&s.plan).programs.get_mut("kate").unwrap().areas.insert(small.clone());
+        s.found_in(&paths.quarantine.join("elsewhere"));
+        assert!(!held(&s.plan).programs["kate"].new);
+        s.found_in(&small.join("x"));
+        assert!(held(&s.plan).programs["kate"].new);
+        s.judge("kate", 2);
+        let plan = held(&s.plan);
+        assert!(plan.programs["kate"].state == State::Held && plan.programs["kate"].open.is_empty());
+    }
+
+    #[test]
+    fn what_nobody_can_look_into_is_read_once() {
+        let paths = Paths::temp("sealed");
+        let cfg = gate::parse_args(&["--folder".into(), "/a".into()]).unwrap();
+        let s = Sweep::new(paths.clone(), &cfg, Vec::new(), 7, Pace::new(4, 2, true, paths.panic.join("boost-off")));
+        let f = File::create(&paths.state).unwrap();
+        f.set_len(PIECE + 1).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, b"ArC\x01", 0).unwrap();
+        let m = fs::symlink_metadata(&paths.state).unwrap();
+        let print = s.print(&paths.state, &m).unwrap();
+        s.sealed.add(print);
+        assert!(s.answer(&print, &m, false).is_none(), "it does not count as clean");
+        assert!(s.look_at(&paths.state, false, false, Some("game")));
+        let Some(Answer::Not(p)) = s.answer(&print, &m, false) else { panic!() };
+        assert_eq!((p.kind, p.what.as_str(), s.read.load(Relaxed)), (Kind::Closed, "packed with FreeArc", 0));
+        assert!(!s.settled(&p) && held(&s.busy).is_empty());
     }
 
     #[test]
@@ -1393,11 +1634,39 @@ mod tests {
         assert_eq!(who(Job::First).unwrap().0, "firefox");
         assert_eq!(who(Job::Smallest).unwrap().0, "obex");
         assert_eq!(who(Job::Smallest).unwrap().0, "firefox");
-        // The programs are done. Their readers leave the huge one to the others.
-        assert_eq!(who(Job::First), None);
+        // The programs are done. Their readers stay there for the next one.
+        assert_eq!([Job::First, Job::Smallest, Job::Large].map(who), [None, None, None]);
+        assert_eq!(who(Job::Short), None, "it never takes the huge one");
         assert_eq!(who(Job::Danger).unwrap().1, Path::new("/huge"));
-        assert_eq!(who(Job::First).unwrap().1, Path::new("/script"));
+        assert_eq!(who(Job::Short).unwrap().1, Path::new("/script"));
         assert_eq!(who(Job::Danger), None);
+    }
+
+    /// 26 Dec 2026: qBittorrent had three packages of a game open, 18.6 GB.
+    #[test]
+    fn huge_files_keep_no_reader_from_a_small_one() {
+        let paths = Paths::temp("large");
+        let cfg = gate::parse_args(&["--folder".into(), "/a".into()]).unwrap();
+        let pace = Pace::new(16, 8, true, paths.panic.join("boost-off"));
+        let s = Sweep::new(paths, &cfg, vec!["firefox".into()], 7, pace);
+        let file = |path: &str, size| Task::File { path: path.into(), size, fresh: false, rest: false };
+        {
+            let mut plan = held(&s.plan);
+            let q = plan.programs.entry("qbittorrent".into()).or_default();
+            (q.left, q.large) = (19 << 30, (0..3).map(|i| file(&format!("/fg/{i}"), 6 << 30)).collect());
+        }
+        let who = |job| s.next(job).and_then(|(_, p)| p);
+        // The readers of small files never touch them, and one program gets two readers.
+        assert_eq!([Job::First, Job::Smallest, Job::Danger].map(who), [None, None, None]);
+        assert_eq!([Job::Large; 3].map(who), [Some("qbittorrent".into()), Some("qbittorrent".into()), None]);
+        assert_eq!(s.leaders(), ["qbittorrent"; 2]);
+        {
+            let mut plan = held(&s.plan);
+            let f = plan.programs.entry("firefox".into()).or_default();
+            (f.left, f.queue, f.large) = (1 << 30, [file("/profile", 100)].into(), [file("/storage", 500 << 20)].into());
+        }
+        assert_eq!([Job::First, Job::Large].map(who), [Some("firefox".into()), Some("firefox".into())]);
+        assert_eq!(s.leaders(), ["firefox"; 2]);
     }
 
     #[test]

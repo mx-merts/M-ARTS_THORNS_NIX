@@ -14,6 +14,10 @@ pub struct Paths {
     /// the others.
     pub clean_big: PathBuf,
     pub clean: PathBuf,
+    /// Big files nobody can look into, read like all others.
+    pub closed_big: PathBuf,
+    /// Folders that programs use (uses.rs).
+    pub uses: PathBuf,
     /// Files nobody can look into, which the user opened anyway.
     pub accepted: PathBuf,
     /// SHA-256 sums of the decoys that were seen intact.
@@ -54,6 +58,8 @@ impl Paths {
             allowed: dir.join("allowed"),
             clean_big: dir.join("clean-big"),
             clean: dir.join("clean"),
+            closed_big: dir.join("closed-big"),
+            uses: dir.join("uses.json"),
             accepted: dir.join("accepted"),
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),
@@ -87,6 +93,8 @@ impl Paths {
             allowed: dir.join("allowed"),
             clean_big: dir.join("clean-big"),
             clean: dir.join("clean"),
+            closed_big: dir.join("closed-big"),
+            uses: dir.join("uses.json"),
             accepted: dir.join("accepted"),
             decoys: dir.join("decoys.json"),
             quarantine: dir.join("quarantine"),

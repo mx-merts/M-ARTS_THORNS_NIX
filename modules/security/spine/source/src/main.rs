@@ -59,6 +59,7 @@ mod state;
 mod store;
 mod sweep;
 mod urls;
+mod uses;
 mod util;
 mod who;
 mod witness;

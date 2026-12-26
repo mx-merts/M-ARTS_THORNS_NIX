@@ -530,7 +530,15 @@ pub fn set_mode(m: Mode) -> i32 {
         ),
     }
     println!("  A restart goes on with {}.", m.name());
-    let gate = GateView::read(&paths);
+    let mut gate = GateView::read(&paths);
+    // After PANIC the gate begins again, and asks the scanner once more: a few seconds.
+    for _ in 0..20 {
+        if !m.blocks() || gate.ready {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+        gate = GateView::read(&paths);
+    }
     if m == Mode::Fix {
         // What was found before is dealt with too.
         let folders: Vec<PathBuf> = gate.folders.iter().map(PathBuf::from).collect();

@@ -1133,6 +1133,10 @@ fn stop_programs(paths: &Paths, rules: &Rules, caller: &Caller, cleared: &Cleare
             if what.known && ticks().saturating_sub(p.start) <= hz() / 10 && doubt.insert((p.pid, p.start)) {
                 continue;
             }
+            // It sleeps inside the kernel, waiting for a file, and stops as soon as it wakes.
+            if done.contains(&(p.pid, p.start)) && freeze::will_stop(p.pid) {
+                continue;
+            }
             let Ok(fd) = freeze::hold(p.pid) else { continue };
             if !Proc::read(p.pid).is_some_and(|q| q.start == p.start) {
                 continue;
@@ -1245,7 +1249,8 @@ impl Findings {
             // have been ended, and then it knows nothing yet.
             if p["again"] == true {
                 if self.cleared.0.remove(name).is_some() {
-                    lines.push(format!("stops {name} again: it uses a folder that nobody has read yet"));
+                    let what = p["because"].as_str().filter(|b| !b.is_empty()).unwrap_or("a folder");
+                    lines.push(format!("stops {name} again until this is read, too: {}", printable(what)));
                     self.again.push(name.into());
                 }
             } else if p["state"] == "reading" && !tickets.is_empty() {

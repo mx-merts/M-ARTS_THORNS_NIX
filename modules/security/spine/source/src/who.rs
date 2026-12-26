@@ -246,7 +246,8 @@ pub fn own_unit(rules: &Rules, unit: &str, uid: u32) -> Vec<PathBuf> {
 }
 
 fn own_unit_in(rules: &Rules, unit: &str, places: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let names = unit_names(unit);
+    // A process that belongs to no service: an empty name would mean the whole folder.
+    let names = if unit.is_empty() { Vec::new() } else { unit_names(unit) };
     let mut out = Vec::new();
     for dir in places.filter(|p| p.is_absolute()) {
         for n in &names {
@@ -464,6 +465,7 @@ mod tests {
         fs::create_dir_all(own.join("plasma-kded6.service.d")).unwrap();
         fs::create_dir_all(own.join("app-x@.service.d")).unwrap();
         let find = |unit: &str| own_unit_in(&r, unit, [own.clone()].into_iter()).len();
+        assert_eq!(find(""), 0, "no service, not all of them");
         assert_eq!(find("plasma-kded6.service"), 0, "an empty folder changes nothing");
         fs::write(own.join("plasma-kded6.service.d/o.conf"), "x").unwrap();
         fs::write(own.join("app-x@.service.d/o.conf"), "x").unwrap();

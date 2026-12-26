@@ -401,7 +401,7 @@ pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, turn:
         }
     } else {
         if packed && size <= WHOLE {
-            let _slot = slots.take(turn);
+            let _slot = slots.take_long(turn);
             // At least 1 MB a second, or something is wrong.
             let limit = Duration::from_secs(600 + (size >> 20));
             said.extend(witnesses.iter().filter(|w| w.whole()).map(|w| (w.name(), w.examine(file, limit))));
@@ -412,15 +412,28 @@ pub fn examine(file: &File, witnesses: &[Box<dyn Witness>], slots: &Slots, turn:
             said.push(("SPINE", Opinion::NoAnswer("stopped".into())));
         }
     }
-    if size >= CLOSED_FROM {
-        match form {
-            Form::Sealed(what) => said.push(("SPINE", Opinion::Closed(what.into()))),
-            Form::Archive if size > WHOLE => said.push(("SPINE", Opinion::Closed("an archive above 2 GB".into()))),
-            Form::Other if is_noise(file, size) => said.push(("SPINE", Opinion::Closed("packed or encrypted".into()))),
-            _ => {}
-        }
+    if let Some(what) = sealed(file, size, &form) {
+        said.push(("SPINE", Opinion::Closed(what.into())));
     }
     judge(once_each(said))
+}
+
+/// Why nobody can look inside this one, however well it is read.
+fn sealed(file: &File, size: u64, form: &Form) -> Option<&'static str> {
+    match form {
+        _ if size < CLOSED_FROM => None,
+        Form::Sealed(what) => Some(*what),
+        Form::Archive if size > WHOLE => Some("an archive above 2 GB"),
+        Form::Other if is_noise(file, size) => Some("packed or encrypted"),
+        _ => None,
+    }
+}
+
+/// The same for a file that was read before, and is remembered as one of these.
+pub fn why_closed(file: &File, size: u64) -> &'static str {
+    let mut head = [0u8; 512];
+    let n = file.read_at(&mut head, 0).unwrap_or(0);
+    sealed(file, size, &form(&head[..n])).unwrap_or("packed or encrypted")
 }
 
 #[cfg(test)]

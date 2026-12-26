@@ -1,4 +1,4 @@
-# SPINE-0.6.7 — Security Spine
+# SPINE-0.6.8 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -84,6 +84,10 @@ Tried with files of 3 GB and a harmless mark at the end, across a border, and in
 
 **Not everything that is read can be judged.** Encrypted files, and packed ones of a kind nobody here can open (game data, installers, disk images), look like noise. From 16 MB on SPINE says so instead of calling them clean. On normal days they open; PANIC keeps them shut and asks. What a program inside them does shows only when it is unpacked, and those files are read again. A signature that needs the whole of a file above 2 GB does not fit either.
 
+**Read once is enough.** What a big file is, clean or closed to everybody, is remembered for 30 days in `/var/lib/spine/clean-big` and `closed-big`, until one byte of it changes. Remembered as closed is not trusted: PANIC still asks. (Until 0.6.7 only the clean ones were written down. On 26 Dec 2026 ClamAV was busy for a quarter of an hour after a restart, with the packed 18.6 GB of a game that a torrent program had open.)
+
+**On normal days a big file is read quietly**, one piece at a time, once nobody has written to it for a minute. If a program waits for it, three at a time. A file that is changed in the middle of it, like a slow download, gets twice as long a rest every time, up to an hour.
+
 ### The weekly scan
 
 `spine-scan-all` reads every file of the computer on Sunday, by all witnesses, also games, Steam, Flatpaks, the trash and caches. It only reports. Left out are the Nix store (checked monthly against its own fingerprints), SPINE's quarantine and the lists of malware. Small files are read every week, files above 64 MB that have not changed every 30 days. While you use the computer it reads gently (see [Pace](#how-hard-does-it-push)).
@@ -155,7 +159,7 @@ ClamAV's own folder watcher (`clamonacc`) is off since 0.4.1. It covered the sam
 
 Safety comes first here, comfort does not count. **Nothing is left out** for its size, kind or place. Two rows are read at the same time (`sweep.rs`), and the first one always goes before the second:
 
-1. **Programs that stand still.** Half of the readers begin with Firefox (`programs.spine.panic.first`), the other half with whoever has the least to read, so that nobody waits for Firefox. A program opens when **every** file that belongs to it was read: what it runs and has open, its folders (`~/.config/x`, `~/Games/x` ...), its Flatpak, and its packages in the Nix store, which are compared with the fingerprints Nix has written down (`store.rs`).
+1. **Programs that stand still.** Half of the readers begin with Firefox (`programs.spine.panic.first`), the other half with whoever has the least to read, so that nobody waits for Firefox. They read nothing else, and files above 64 MB have readers of their own: a huge one must never keep a program with one small file waiting. The big files of whoever opens next go before those of all others. A program opens when **every** file that belongs to it was read: what it runs and has open, its folders (`~/.config/x`, `~/Games/x` ...), its Flatpak, and its packages in the Nix store, which are compared with the fingerprints Nix has written down (`store.rs`).
 2. **Everything else.** What runs right now and what starts by itself, then all other files, the newest first. "New" goes by a time that a program cannot choose.
 
 | What came out | What happens |
@@ -229,7 +233,7 @@ The numbers fit themselves to the processor of the computer the disk is plugged 
 - **What it cannot stop:** programs that run as root (the scanners do too), and a part of the desktop whose memory was taken over before PANIC, without a file. Both are without internet, and `SPINE PANIC SHOW` lists what of yours goes on. Whoever is root can end PANIC like you can.
 - **What the scanners do not recognise opens**, also a command of a few words that deletes your files: every word of it is a clean program. Backups are the answer to that, not PANIC.
 - **A terminal inside another program** (an editor, a file manager) is a part of that program: during PANIC what you type there waits. Use kitty.
-- Hidden folders of the home are read, but not guarded (except code that runs inside a shell, a terminal or the desktop): the desktop needs them and must not wait. A program that begins during PANIC shows only later which ones it uses. If nobody has read them yet it stops again, within about a second, until that is done; what it read in that second it has read.
+- Hidden folders of the home are read, but not guarded (except code that runs inside a shell, a terminal or the desktop): the desktop needs them and must not wait. A program that begins during PANIC shows only later which ones it uses. If nobody has read them yet it stops again, within about a second, until that is done, and the report names the folder; what it read in that second it has read. Which settings and caches a program uses is remembered for 60 days (`uses.rs`, `/var/lib/spine/uses.json`), and the next time they are read before it opens (up to 1 GB). That only adds something to read: nobody opens because of it, and nobody stays shut because of what somebody has put there, until the program really uses that folder. What nearly all programs share (fonts, `dconf`, the caches of the graphics card) is read early; if the desktop writes to such a file after it was read and clean, it is read once more, at once, but nobody stops for that; if something is found in it, whoever uses the folder stops. For code there is no such exception.
 - Off: `programs.spine.panic.enable = false`.
 
 ### Attacked by its own author
@@ -247,6 +251,15 @@ On 26 Dec 2026 the lock was attacked in a lab with harmless programs that behave
 | Load a library from `/dev/shm`, with a virus in it | This folder was not read |
 
 Held: ending SPINE six times in a row, a new file in the place of one that was read, services that start with the login, folders swapped for links while a file goes into quarantine, a full disk. It was no proof that there is no way left, only that these are closed.
+
+For 0.6.8 it was tried again, also by a reviewer who had not seen it being written, and with a real browser (28,000 files) next to a program with 18 GB open:
+
+| What happened | Since when |
+| --- | --- |
+| A second window of a program that was open already used a folder nobody had read, with a virus in it, and went on | 0.6.6, closed in 0.6.8 |
+| One packed file in a shared folder kept many programs shut that never touched it | Never released |
+| On normal days, a big file in Downloads that some program opened every few seconds was never read, and never blocked | 0.6.2, closed in 0.6.8 |
+| Readers for programs were busy with huge files, or stood in a row for something nobody waited for | 0.6.3, closed in 0.6.8 |
 
 ## Decoys
 
@@ -328,7 +341,7 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/gate.rs` | The gate |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/scan.rs`, `memory.rs`, `sweep.rs` | Big files in pieces, what was clean before, reading the whole computer |
-| `source/src/pace.rs`, `store.rs` | Who is read first and how hard it pushes, packages of the Nix store |
+| `source/src/pace.rs`, `store.rs`, `uses.rs` | Who is read first and how hard it pushes, packages of the Nix store, which folders a program uses |
 | `source/src/engine.rs` | The YARA engine, a process of its own |
 | `source/src/decoy.rs`, `freeze.rs`, `ask.rs` | Decoys, freezing, VirusTotal |
 | `source/src/quarantine.rs`, `fix.rs` | Quarantine, FIX |
@@ -339,4 +352,4 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 
-Tests: `cd source && cargo test` (186 tests).
+Tests: `cd source && cargo test` (194 tests).

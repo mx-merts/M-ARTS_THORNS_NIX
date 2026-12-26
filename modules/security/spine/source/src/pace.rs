@@ -4,7 +4,8 @@
 //! that stands still go first, then its big ones, then everything else (`Turn`). On
 //! 25 Dec 2026 nobody went first: the pieces of a few huge game files took every slot,
 //! 28,256 small files of Firefox had to queue behind them one by one, and after four
-//! minutes nothing was open.
+//! minutes nothing was open. A day later the big files of all programs were equal: the
+//! 1.3 GB of Firefox queued with the 18.6 GB that qBittorrent held open, for ten minutes.
 //!
 //! Pace: how many slots there are changes all the time.
 //!
@@ -62,16 +63,20 @@ pub enum Turn {
     /// A piece of a big file that a program needs. Every one takes seconds, and one
     /// program must not hold up all others with it.
     Piece = 1,
+    /// The same for a program that is not the next one to open.
+    Later = 2,
     /// Nobody is waiting for it.
-    Rest = 2,
+    Rest = 3,
 }
 
 #[derive(Default)]
 struct Used {
     /// By `Turn`: who has a slot, who waits for one, and when it was last needed.
-    has: [usize; 3],
-    waits: [usize; 3],
-    last: [Option<Instant>; 3],
+    has: [usize; 4],
+    waits: [usize; 4],
+    last: [Option<Instant>; 4],
+    /// Of those that have one: how many keep it for minutes.
+    long: usize,
 }
 
 impl Used {
@@ -91,7 +96,7 @@ impl Used {
         let share = match turn {
             Turn::Program => limit,
             Turn::Piece => (limit / 2).max(1),
-            Turn::Rest => limit / 4,
+            Turn::Later | Turn::Rest => limit / 4,
         };
         self.all() < limit && (!hurry || self.has[turn as usize..].iter().sum::<usize>() < share)
     }
@@ -105,14 +110,15 @@ pub struct Slots {
     bell: Condvar,
 }
 
-pub struct Slot<'a>(&'a Slots, Turn);
+pub struct Slot<'a>(&'a Slots, Turn, bool);
 
 impl Slots {
     pub fn new(most: usize) -> Slots {
         Slots { most, limit: AtomicUsize::new(most), used: Mutex::default(), bell: Condvar::new() }
     }
 
-    /// Whoever has a slot keeps it until the piece is done, a few seconds.
+    /// Whoever has a slot keeps it until the piece is done, a few seconds. (Archives that
+    /// are read as a whole take minutes: `take_long`.)
     pub fn set(&self, limit: usize) {
         self.limit.store(limit.clamp(1, self.most), Relaxed);
         self.bell.notify_all();
@@ -120,12 +126,23 @@ impl Slots {
 
     /// `turn` is asked again and again: the answer can change while it waits.
     pub fn take(&self, turn: &dyn Fn() -> Turn) -> Slot<'_> {
+        self.wait_for(turn, false)
+    }
+
+    /// For something that takes minutes: never more than half of the slots, or a program
+    /// that comes now would find none for as long.
+    pub fn take_long(&self, turn: &dyn Fn() -> Turn) -> Slot<'_> {
+        self.wait_for(turn, true)
+    }
+
+    fn wait_for(&self, turn: &dyn Fn() -> Turn, long: bool) -> Slot<'_> {
         let mut u = held(&self.used);
         loop {
-            let turn = turn();
-            if u.free(turn, self.limit.load(Relaxed)) {
+            let (turn, limit) = (turn(), self.limit.load(Relaxed));
+            if u.free(turn, limit) && (!long || u.long < (limit / 2).max(1)) {
                 u.has[turn as usize] += 1;
-                return Slot(self, turn);
+                u.long += usize::from(long);
+                return Slot(self, turn, long);
             }
             u.waits[turn as usize] += 1;
             u = self.bell.wait_timeout(u, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner()).0;
@@ -138,6 +155,7 @@ impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let (mut u, turn) = (held(&self.0.used), self.1 as usize);
         u.has[turn] -= 1;
+        u.long -= usize::from(self.2);
         u.last[turn] = Some(Instant::now());
         self.0.bell.notify_all();
     }
@@ -394,21 +412,37 @@ mod tests {
     fn everybody_gets_a_share() {
         let mut u = Used::default();
         let many = |u: &Used, turn: Turn, limit| {
-            let mut u = Used { has: u.has, waits: u.waits, last: u.last };
+            let mut u = Used { has: u.has, waits: u.waits, last: u.last, long: 0 };
             let begin = u.has[turn as usize];
             while u.free(turn, limit) {
                 u.has[turn as usize] += 1;
             }
             u.has[turn as usize] - begin
         };
-        assert_eq!([Turn::Program, Turn::Piece, Turn::Rest].map(|t| many(&u, t, 8)), [8, 8, 8]);
-        u.waits[0] = 3; // Firefox has small files left
-        assert_eq!([Turn::Piece, Turn::Rest].map(|t| many(&u, t, 8)), [4, 2]);
+        assert_eq!([Turn::Program, Turn::Piece, Turn::Later, Turn::Rest].map(|t| many(&u, t, 8)), [8, 8, 8, 8]);
+        u.waits[1] = 3; // Firefox has big files left, and a game as well
+        assert_eq!([Turn::Program, Turn::Piece, Turn::Later].map(|t| many(&u, t, 8)), [8, 8, 2]);
+        u.waits[0] = 3; // and small ones
+        assert_eq!([Turn::Piece, Turn::Later, Turn::Rest].map(|t| many(&u, t, 8)), [4, 2, 2]);
         assert_eq!([Turn::Program, Turn::Piece, Turn::Rest].map(|t| many(&u, t, 2)), [2, 1, 0]);
         assert_eq!(many(&u, Turn::Piece, 1), 1, "never for ever");
         // Pieces and the rest together do not take more than the share of the pieces.
-        u.has = [0, 0, 2];
+        u.has = [0, 0, 0, 2];
         assert_eq!(many(&u, Turn::Piece, 8), 2);
+    }
+
+    #[test]
+    fn archives_leave_half_of_it_free() {
+        let s = Slots::new(4);
+        let two = [s.take_long(&|| Turn::Rest), s.take_long(&|| Turn::Rest)];
+        thread::scope(|t| {
+            let third = t.spawn(|| drop(s.take_long(&|| Turn::Rest)));
+            thread::sleep(Duration::from_millis(100));
+            let _program = [s.take(&|| Turn::Program), s.take(&|| Turn::Program)];
+            assert!(!third.is_finished());
+            drop(two);
+        });
+        assert_eq!(held(&s.used).long, 0);
     }
 
     #[test]

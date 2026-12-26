@@ -219,6 +219,17 @@ pub fn signal(p: &OwnedFd, sig: i32) -> io::Result<()> {
     }
 }
 
+/// Has it been told to stop, and has not noticed yet?
+pub fn will_stop(pid: i32) -> bool {
+    stop_waits(&proc_file(pid, "status").unwrap_or_default())
+}
+
+/// "ShdPnd:\t0000000000040000": signal 19 waits for the whole process.
+fn stop_waits(status: &str) -> bool {
+    let waits = |l: &str| l.strip_prefix("ShdPnd:").or_else(|| l.strip_prefix("SigPnd:")).and_then(|v| u64::from_str_radix(v.trim(), 16).ok());
+    status.lines().filter_map(waits).any(|v| v & (1 << (libc::SIGSTOP - 1)) != 0)
+}
+
 pub fn everybody() -> Vec<Proc> {
     let list = fs::read_dir("/proc").into_iter().flatten().flatten();
     list.filter_map(|e| Proc::read(e.file_name().to_str()?.parse().ok()?)).collect()
@@ -379,6 +390,13 @@ mod tests {
 
     fn state(pid: i32) -> char {
         Proc::read(pid).map_or('-', |p| p.state)
+    }
+
+    #[test]
+    fn sees_a_stop_that_has_not_arrived() {
+        assert!(stop_waits("SigPnd:\t0000000000000000\nShdPnd:\t0000000000040000\nSigBlk:\t0"));
+        assert!(!stop_waits("SigPnd:\t0000000000000000\nShdPnd:\t0000000000020000\nSigBlk:\t0000000000040000"));
+        assert!(!stop_waits(""));
     }
 
     #[test]
