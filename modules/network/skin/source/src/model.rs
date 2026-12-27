@@ -46,7 +46,8 @@ impl Layer {
 pub enum Mode {
     /// Full strength (the default at every boot).
     Seal,
-    /// As closed as SEAL, but what the user has put on his list may pass (except.rs).
+    /// For other VPNs and tools: WARP is off and everybody free, only the guarded programs
+    /// stay inside a tunnel (guard.rs).
     Sever,
     /// Every protection dropped (last resort).
     Rot,
@@ -89,7 +90,7 @@ impl Mode {
     /// Minutes until the whole membrane seals itself again.
     pub fn whole_timer_min(self) -> Option<u64> {
         match self {
-            // SEVER is closed too, and a timer would cut a VPN in the middle.
+            // In SEVER a timer would cut a VPN in the middle.
             Mode::Seal | Mode::Sever => None,
             Mode::Rot => Some(30),
         }

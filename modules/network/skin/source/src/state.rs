@@ -6,11 +6,10 @@
 //!   live     what the watcher last saw, for every screen (facts.rs)
 //!   held     what was refused (held.rs)
 //!   tunnel   for SPINE PANIC: "ready" or "waits", and why (watch.rs)
-//!   run/     one file per program started with SKIN RUN (launch.rs)
+//!   run/     one file per browser of SKIN LOGIN (launch.rs)
 //!
 //! /etc/skin/skin.conf (written by the NixOS module): conf.rs.
 //! /var/lib/skin/known (sudo SKIN TRUST, not in git): one SSID per line.
-//! /var/lib/skin/exceptions (sudo SKIN EXCEPT): except.rs.
 //! /var/lib/skin/log: what was done and what happened, kept over a reboot, without the
 //! names of networks: they would tell where this computer has been.
 

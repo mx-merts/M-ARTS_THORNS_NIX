@@ -6,8 +6,8 @@
 //! without root and never starts a program.
 
 use crate::conf;
-use crate::except::{self, Entry};
 use crate::facts::{self, Facts};
+use crate::guard;
 use crate::held;
 use crate::model::{Layer, Mode};
 use crate::net::Warp;
@@ -22,12 +22,13 @@ const WAY: [Layer; 5] = [Layer::Id, Layer::Lan, Layer::Dns, Layer::Ks, Layer::Tu
 pub struct View {
     pub st: State,
     pub f: Facts,
-    pub entries: Vec<Entry>,
+    /// Programs that only go through a tunnel in SEVER.
+    pub guarded: Vec<String>,
     pub now: u64,
 }
 
 pub fn view() -> View {
-    View { st: state::load(), f: facts::load(), entries: except::load(&conf::load()).0, now: sys::now() }
+    View { st: state::load(), f: facts::load(), guarded: conf::load().guarded, now: sys::now() }
 }
 
 /// What only the live screen or a moment of waiting can tell.
@@ -59,20 +60,21 @@ fn row(l: Layer, v: &View) -> Row {
         (Layer::Id, _) if f.real_mac => make(false, "REAL MAC", "HOSTNAME HIDDEN", 0),
         (Layer::Id, _) => make(true, "MASKED", "HOSTNAME HIDDEN", 0),
         (Layer::Lan, Mode::Rot) => make(true, "OPEN", "", f.held.lan),
+        (Layer::Lan, Mode::Sever) => make(true, "OPEN", "GUARDED: GATEWAY", f.held.lan),
         (Layer::Lan, _) if f.known => make(true, "OPEN", "KNOWN NETWORK", f.held.lan),
         (Layer::Lan, _) => make(true, "GATEWAY ONLY", &f.gateway, f.held.lan),
         (Layer::Dns, Mode::Rot) => make(true, "PLAIN", "NETWORK", f.held.dns),
-        (Layer::Dns, _) if f.vpn => make(true, "THROUGH VPN", &f.aside.to_uppercase(), f.held.dns),
         (Layer::Dns, _) if f.dns == Some(false) && network && !f.panic => make(false, "NO ANSWER", "dnscrypt", f.held.dns),
         (Layer::Dns, _) => make(true, "ENCRYPTED", "dnscrypt", f.held.dns),
         (Layer::Ks, _) if !f.loaded => make(false, "NOT LOADED", "sudo SKIN SEAL KS", f.held.ks),
         (Layer::Ks, Mode::Rot) => make(true, "OFF", "", f.held.ks),
         (Layer::Ks, Mode::Seal) => make(true, "ARMED", "TUNNEL ONLY", f.held.ks),
-        (Layer::Ks, Mode::Sever) => make(true, "ARMED", &format!("EXCEPTIONS {}", v.entries.len() + f.runs.len()), f.held.ks),
+        (Layer::Ks, Mode::Sever) if !f.unguarded.is_empty() => make(false, "NOT GUARDED", &f.unguarded.join(" ").to_uppercase(), f.held.ks),
+        (Layer::Ks, Mode::Sever) => make(true, "GUARDED ONLY", &format!("{} PROGRAMS", v.guarded.len()), f.held.ks),
         (Layer::Tun, Mode::Rot) => make(true, "OFF", "", 0),
-        (Layer::Tun, _) if !f.aside.is_empty() && f.vpn => make(true, &f.aside.to_uppercase(), "WARP ASIDE", 0),
-        (Layer::Tun, _) if !f.trying.is_empty() => make(true, &f.aside.to_uppercase(), &f.trying, 0),
-        (Layer::Tun, _) if !f.aside.is_empty() => make(true, "WARP ASIDE", &format!("FOR {}", f.aside), 0),
+        (Layer::Tun, Mode::Sever) if !network => make(true, "NO NETWORK", "", 0),
+        (Layer::Tun, Mode::Sever) if f.tunnel.is_empty() => make(true, "NO TUNNEL", "WARP OFF", 0),
+        (Layer::Tun, Mode::Sever) => make(true, &f.tunnel.to_uppercase(), if f.warp == Some(Warp::Connected) { "" } else { "WARP OFF" }, 0),
         (Layer::Tun, _) => match f.warp {
             Some(Warp::Connected) => {
                 let name = if f.proto.is_empty() { "WARP".into() } else { format!("WARP · {}", f.proto) };
@@ -87,7 +89,7 @@ fn row(l: Layer, v: &View) -> Row {
 /// Does something reach the internet, and through what? (word, role)
 fn internet(v: &View) -> (&'static str, Role) {
     let f = &v.f;
-    let armed = v.st.mode(Layer::Ks) != Mode::Rot;
+    let sealed = v.st.mode(Layer::Ks) == Mode::Seal;
     if f.panic {
         return ("CUT BY SPINE PANIC", Role::Bad);
     }
@@ -97,16 +99,28 @@ fn internet(v: &View) -> (&'static str, Role) {
     if f.iface.is_empty() {
         return ("CLOSED", Role::Bad);
     }
-    match () {
-        // The tunnel has the way, and nobody answers through it.
-        _ if v.st.mode(Layer::Tun) != Mode::Rot && f.vpn && f.dns == Some(false) => ("NO ANSWER", Role::Warn),
-        _ if v.st.mode(Layer::Tun) != Mode::Rot && f.vpn => ("OPEN", Role::Good),
-        _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.trying.is_empty() => ("CLOSED", Role::Warn),
-        _ if v.st.mode(Layer::Tun) != Mode::Rot && !f.aside.is_empty() => ("OPEN FOR THE EXCEPTION", Role::Warn),
-        _ if v.st.mode(Layer::Tun) != Mode::Rot && f.warp == Some(Warp::Connected) => ("OPEN", Role::Good),
-        _ if armed => ("CLOSED", Role::Bad),
-        _ => ("OPEN", Role::Bad),
+    match v.st.mode(Layer::Tun) {
+        Mode::Seal if f.warp == Some(Warp::Connected) => ("OPEN", Role::Good),
+        Mode::Sever | Mode::Rot if !f.tunnel.is_empty() && (!sealed || f.tunnel == conf::load().tunnel) => {
+            // It has the way, and nobody answers through it.
+            if f.dns == Some(false) { ("NO ANSWER", Role::Warn) } else { ("OPEN", Role::Good) }
+        }
+        _ if sealed => ("CLOSED", Role::Bad),
+        _ => ("OPEN, REAL ADDRESS", Role::Bad),
     }
+}
+
+/// The guarded programs while the others are free: (word, role).
+fn guarded(v: &View) -> Option<(&'static str, Role)> {
+    if v.guarded.is_empty() || !guard::counts(&v.st) || v.st.mode(Layer::Ks) != Mode::Sever {
+        return None;
+    }
+    Some(match () {
+        _ if v.f.panic || !v.f.fresh() => ("UNKNOWN", Role::Bad),
+        _ if !v.f.unguarded.is_empty() => ("NOT GUARDED", Role::Bad),
+        _ if v.f.tunnel.is_empty() => ("CLOSED, NO TUNNEL", Role::Warn),
+        _ => ("OPEN", Role::Good),
+    })
 }
 
 /// The word at the top. Asked for SEAL is not sealed yet: until 0.2.4 it said SEALED above
@@ -173,6 +187,9 @@ fn way(pt: &Paint, v: &View) -> Vec<String> {
     out.push(format!("  {}", pt.c(role, if v.st.whole().is_some() { "│" } else { "┊" })));
     let (word, role) = internet(v);
     out.push(format!(" {} {} {}", pt.c(Role::Strong, "INTERNET"), pt.c(Role::Dim, ":"), pt.c(role, word)));
+    if let Some((word, role)) = guarded(v) {
+        out.push(format!(" {} {} {}  {}", pt.c(Role::Strong, "GUARDED "), pt.c(Role::Dim, ":"), pt.c(role, word), pt.c(Role::Plain, &v.guarded.join(", ").to_uppercase())));
+    }
     out
 }
 
@@ -220,7 +237,7 @@ pub fn title(pt: &Paint, page: &str) -> String {
 /// SKIN: at least the ping is worth a moment.
 pub fn status(pt: &Paint) -> String {
     let v = view();
-    let extra = Extra { ping: if internet(&v).0 == "OPEN" { crate::net::ping() } else { None }, ..Extra::default() };
+    let extra = Extra { ping: if internet(&v).0.starts_with("OPEN") { crate::net::ping() } else { None }, ..Extra::default() };
     let mut out = vec![title(pt, ""), String::new()];
     out.extend(body(pt, &v, &extra, false, 3));
     out.join("\n")
@@ -229,10 +246,10 @@ pub fn status(pt: &Paint) -> String {
 /// The three modes of one layer: what each lets through.
 fn table(l: Layer) -> ([&'static str; 3], [[&'static str; 3]; 3]) {
     match l {
-        Layer::Dns => (["ENCRYPTED", "EXCEPTIONS", "PLAIN"], [["OPEN", "CLOSED", "CLOSED"], ["OPEN", "OPEN", "CLOSED"], ["OFF", "OPEN", "OPEN"]]),
-        Layer::Tun => (["WARP", "EXCEPTION IN USE", ""], [["ON", "WARP STAYS", ""], ["ON", "WARP ASIDE", ""], ["OFF", "-", ""]]),
-        Layer::Ks => (["WARP", "EXCEPTIONS", "EVERYTHING ELSE"], [["OPEN", "CLOSED", "CLOSED"], ["OPEN", "OPEN", "CLOSED"], ["OPEN", "OPEN", "OPEN"]]),
-        Layer::Lan => (["GATEWAY", "EXCEPTIONS", "OTHER DEVICES"], [["OPEN", "CLOSED", "KNOWN NETWORK"], ["OPEN", "OPEN", "KNOWN NETWORK"], ["OPEN", "OPEN", "OPEN"]]),
+        Layer::Dns => (["ENCRYPTED", "PLAIN: SYSTEM", "PLAIN: OWN DNS"], [["OPEN", "CLOSED", "CLOSED"], ["OPEN", "CLOSED", "OPEN"], ["OFF", "OPEN", "OPEN"]]),
+        Layer::Tun => (["WARP", "OTHER TUNNELS", ""], [["ON", "CLOSED", ""], ["OFF", "FREE", ""], ["OFF", "FREE", ""]]),
+        Layer::Ks => (["TUNNEL", "OUTSIDE: GUARDED", "OUTSIDE: OTHERS"], [["WARP", "CLOSED", "CLOSED"], ["ANY", "CLOSED", "OPEN"], ["ANY", "OPEN", "OPEN"]]),
+        Layer::Lan => (["GATEWAY", "DEVICES: GUARDED", "DEVICES: OTHERS"], [["OPEN", "KNOWN NETWORK", "KNOWN NETWORK"], ["OPEN", "KNOWN NETWORK", "OPEN"], ["OPEN", "OPEN", "OPEN"]]),
         Layer::Id => (["MAC", "HOSTNAME", ""], [["MASKED", "HIDDEN", ""], ["MASKED", "HIDDEN", ""], ["REAL", "SENT", ""]]),
     }
 }
@@ -251,7 +268,10 @@ pub fn layer(pt: &Paint, v: &View, l: Layer) -> Vec<String> {
             more.push(("WARP SAYS", if v.f.said.is_empty() { "-".into() } else { v.f.said.clone() }));
             more.push(("SEEN", format!("{} AGO", sys::duration(v.now.saturating_sub(v.f.time)))));
         }
-        Layer::Ks => more.push(("RULES", format!("sudo nft list table {}", crate::firewall::TABLE))),
+        Layer::Ks => {
+            more.push(("GUARDED", if v.guarded.is_empty() { "-".into() } else { v.guarded.join(", ") }));
+            more.push(("RULES", format!("sudo nft list table {}", crate::firewall::TABLE)));
+        }
         Layer::Lan => {
             more.push(("GATEWAY", if v.f.gateway.is_empty() { "-".into() } else { v.f.gateway.clone() }));
             let known: Vec<String> = state::known_networks().iter().map(|s| sys::printable(s)).collect();
@@ -267,9 +287,7 @@ pub fn layer(pt: &Paint, v: &View, l: Layer) -> Vec<String> {
         }
     }
     if matches!(l, Layer::Ks | Layer::Dns) {
-        let (_, mut bad) = except::load(&conf::load());
-        bad.extend(conf::load().bad);
-        more.extend(bad.into_iter().map(|b| ("BAD LINE", sys::printable(&b))));
+        more.extend(conf::load().bad.into_iter().map(|b| ("BAD LINE", sys::printable(&b))));
     }
     out.extend(more.iter().map(|(k, t)| pair(pt, (k, t, Role::Plain), ("", "", Role::Plain))));
     out.push(String::new());
@@ -291,31 +309,6 @@ pub fn log(pt: &Paint, most: usize) -> Vec<String> {
 fn head(pt: &Paint, cols: &[(&str, usize)]) -> String {
     let line: String = cols.iter().map(|(t, w)| pad(t, *w)).collect();
     format!(" {}", pt.c(Role::Dim, line.trim_end()))
-}
-
-/// SKIN EXCEPT
-pub fn exceptions(pt: &Paint, v: &View) -> Vec<String> {
-    let mut out = vec![head(pt, &[("#", 4), ("TYPE", 11), ("NAME", 32), ("WARP", 8), ("STATE", 0)])];
-    let mut add = |number: &str, kind: &str, name: &str, moves: bool, word: &str| {
-        let role = match word {
-            "CONNECTED" | "OPEN" => Role::Good,
-            "OFF" | "THROUGH WARP" | "LOCAL ONLY" => Role::Dim,
-            _ => Role::Warn,
-        };
-        out.push(format!(" {}{}{}{}{}", pt.c(Role::Dim, &pad(number, 4)), pad(kind, 11), pt.c(Role::Strong, &pad(name, 32)), pt.c(Role::Dim, &pad(if moves { "ASIDE" } else { "STAYS" }, 8)), pt.c(role, word)));
-    };
-    for (i, e) in v.entries.iter().enumerate() {
-        let word = if v.f.fresh() { v.f.entries.get(i).map(String::as_str).unwrap_or("-") } else { "NOT WATCHED" };
-        add(&(i + 1).to_string(), e.what.kind(), &e.what.name(), e.what.moves_warp(), word);
-    }
-    for (_, name, open) in &v.f.runs {
-        let word = if *open { "OPEN" } else { except::blocked(None, &v.st).unwrap_or("STARTS") };
-        add("-", "PROGRAM", name, true, word);
-    }
-    if out.len() == 1 {
-        out.push(format!(" {}", pt.c(Role::Dim, "NOTHING")));
-    }
-    out
 }
 
 /// SKIN HELD
@@ -347,40 +340,31 @@ pub fn help(pt: &Paint) -> Vec<String> {
         ("SKIN LIVE", "the same screen, live"),
         ("SKIN LOG", "what happened"),
         ("SKIN HELD", "what was refused"),
-        ("SKIN EXCEPT", "exceptions of SEVER"),
         ("", ""),
         ("sudo SKIN SEAL [LAYERS]", "closed"),
-        ("sudo SKIN SEVER [LAYERS]", "closed, except the exceptions"),
+        ("sudo SKIN SEVER [LAYERS]", "WARP off, VPNs and tools free"),
         ("sudo SKIN ROT [LAYERS]", "open; all layers: 30:00"),
         ("", ""),
-        ("sudo SKIN EXCEPT ADD 3", "number 3 of SKIN HELD"),
-        ("sudo SKIN EXCEPT ADD INTERFACE wg0", "another tunnel"),
-        ("sudo SKIN EXCEPT ADD ADDRESS 192.168.1.40", "one address"),
-        ("sudo SKIN EXCEPT ADD ADDRESS 203.0.113.7 UDP 51820", ""),
-        ("sudo SKIN EXCEPT ADD SERVICE x.service", "a system service"),
-        ("sudo SKIN EXCEPT ADD APP proton", "an open app: full name found"),
-        ("sudo SKIN EXCEPT DEL 2", ""),
-        ("sudo SKIN RUN steam", "one program, while it runs"),
-        ("sudo SKIN LOGIN", "login page of a cafe, 10:00"),
+        ("sudo SKIN ROT KS", "in SEVER: guarded programs free too"),
+        ("sudo SKIN LOGIN", "in SEVER: login page of a cafe, 10:00"),
         ("", ""),
         ("sudo SKIN TRUST | DISTRUST", "this Wi-Fi: LAN open"),
     ];
     let mut out = vec![format!(" {} {}", pt.c(Role::Dim, "VERSION"), VERSION), String::new()];
-    out.extend(rows.iter().map(|(cmd, what)| format!(" {}  {}", pt.c(Role::Strong, &pad(cmd, 51)), pt.c(Role::Dim, what)).trim_end().to_string()));
+    out.extend(rows.iter().map(|(cmd, what)| format!(" {}  {}", pt.c(Role::Strong, &pad(cmd, 28)), pt.c(Role::Dim, what)).trim_end().to_string()));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::except::What;
     use crate::held::Totals;
 
     fn at(modes: &[(Layer, Mode)]) -> View {
         let mut st = State::default();
         modes.iter().for_each(|(l, m)| st.modes[l.index()] = *m);
         let f = Facts { time: sys::now(), iface: "enp4s0".into(), gateway: "192.168.1.1".into(), warp: Some(Warp::Connected), proto: "MASQUE".into(), up: sys::now() - 308, loaded: true, dns: Some(true), held: Totals { ks: 12, lan: 3, dns: 0 }, ..Facts::default() };
-        View { st, f, entries: vec![Entry { what: What::Interface("proton0".into()), nix: true }], now: sys::now() }
+        View { st, f, guarded: vec!["firefox".into(), "qbittorrent".into()], now: sys::now() }
     }
 
     fn text(v: &View) -> String {
@@ -423,14 +407,19 @@ mod tests {
     fn the_internet_is_what_really_is() {
         let word = |v: &View| internet(v).0;
         assert_eq!(word(&at(&[(Layer::Tun, Mode::Rot)])), "CLOSED", "no tunnel, and the kill switch holds");
-        assert_eq!(word(&at(&[(Layer::Tun, Mode::Rot), (Layer::Ks, Mode::Rot)])), "OPEN");
-        let mut v = at(&[(Layer::Tun, Mode::Sever), (Layer::Ks, Mode::Sever)]);
-        (v.f.warp, v.f.aside, v.f.vpn) = (Some(Warp::Disconnected), "proton0".into(), true);
-        assert!(word(&v) == "OPEN" && text(&v).contains("PROTON0") && !text(&v).contains("BROKEN"));
-        v.f.vpn = false;
-        assert_eq!(word(&v), "OPEN FOR THE EXCEPTION");
+        assert_eq!(word(&at(&[(Layer::Tun, Mode::Rot), (Layer::Ks, Mode::Rot)])), "OPEN, REAL ADDRESS");
+        let mut v = at(&Layer::ALL.map(|l| (l, Mode::Sever)));
+        v.f.warp = Some(Warp::Disconnected);
+        let t = text(&v);
+        assert!(t.contains("NO TUNNEL          WARP OFF") && t.contains("INTERNET : OPEN, REAL ADDRESS") && t.contains("GUARDED  : CLOSED, NO TUNNEL  FIREFOX, QBITTORRENT") && !t.contains("BROKEN"), "{t}");
+        v.f.tunnel = "proton0".into();
+        let t = text(&v);
+        assert!(t.contains("PROTON0            WARP OFF") && t.contains("INTERNET : OPEN\n") && t.contains("GUARDED  : OPEN  FIREFOX"), "{t}");
+        v.f.unguarded = vec!["firefox".into()];
+        assert!(text(&v).contains("SEVERED, KILLSWITCH BROKEN") && text(&v).contains("GUARDED  : NOT GUARDED"));
         v.f.panic = true;
         assert_eq!(word(&v), "CUT BY SPINE PANIC");
+        assert!(guarded(&at(&[])).is_none() && !text(&at(&[])).contains("GUARDED"), "SEAL holds everybody");
     }
 
     #[test]
@@ -439,7 +428,5 @@ mod tests {
             let t = layer(&Paint::plain(), &at(&[]), l).join("\n");
             assert!(["\n SEAL ", "\n SEVER ", "\n ROT "].iter().all(|m| t.contains(m)), "{t}");
         }
-        let v = at(&[]);
-        assert!(exceptions(&Paint::plain(), &v)[1].starts_with(" 1   INTERFACE  proton0"));
     }
 }

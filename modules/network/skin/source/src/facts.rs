@@ -27,22 +27,18 @@ pub struct Facts {
     pub proto: String,
     /// Since when the tunnel is up (0: it is not).
     pub up: u64,
-    /// WARP has stepped aside for this one.
-    pub aside: String,
-    /// ... and it is another tunnel, not a program that goes out without one.
-    pub vpn: bool,
-    /// A tunnel that does not stand (yet, or any more): "CONNECTING", "GONE". WARP waits.
-    pub trying: String,
+    /// The tunnel that carries the internet, whichever it is.
+    pub tunnel: String,
     /// Our rules are in the kernel.
     pub loaded: bool,
     /// Does a name get an answer? None: not tried yet.
     pub dns: Option<bool>,
     pub held: Totals,
     pub panic: bool,
-    /// One word per exception, in the order of the list.
-    pub entries: Vec<String>,
-    /// Programs started with SKIN RUN: (unit, name, open?).
-    pub runs: Vec<(String, String, bool)>,
+    /// Guarded programs that no rule reaches (guard.rs).
+    pub unguarded: Vec<String>,
+    /// Browsers of SKIN LOGIN: (unit, open?).
+    pub logins: Vec<(String, bool)>,
 }
 
 impl Facts {
@@ -68,16 +64,14 @@ impl Facts {
             ("said", self.said.clone()),
             ("proto", self.proto.clone()),
             ("up", self.up.to_string()),
-            ("aside", self.aside.clone()),
-            ("vpn", bit(self.vpn)),
-            ("trying", self.trying.clone()),
+            ("tunnel", self.tunnel.clone()),
             ("loaded", bit(self.loaded)),
             ("dns", self.dns.map(bit).unwrap_or_default()),
             ("held", format!("{} {} {}", self.held.ks, self.held.lan, self.held.dns)),
             ("panic", bit(self.panic)),
         ];
-        rows.extend(self.entries.iter().map(|e| ("entry", e.clone())));
-        rows.extend(self.runs.iter().map(|(unit, name, open)| ("run", format!("{unit} {} {name}", bit(*open)))));
+        rows.extend(self.unguarded.iter().map(|n| ("unguarded", n.clone())));
+        rows.extend(self.logins.iter().map(|(unit, open)| ("login", format!("{unit} {}", bit(*open)))));
         rows.iter().map(|(k, v)| format!("{k}\t{}\n", printable(v))).collect()
     }
 }
@@ -98,9 +92,7 @@ pub fn parse(text: &str) -> Facts {
             "said" => f.said = v,
             "proto" => f.proto = v,
             "up" => f.up = v.parse().unwrap_or(0),
-            "aside" => f.aside = v,
-            "vpn" => f.vpn = on,
-            "trying" => f.trying = v,
+            "tunnel" => f.tunnel = v,
             "loaded" => f.loaded = on,
             "dns" => f.dns = (!v.is_empty()).then_some(on),
             "held" => {
@@ -110,13 +102,8 @@ pub fn parse(text: &str) -> Facts {
                 }
             }
             "panic" => f.panic = on,
-            "entry" => f.entries.push(v),
-            "run" => {
-                let mut w = v.splitn(3, ' ');
-                if let (Some(unit), Some(open), Some(name)) = (w.next(), w.next(), w.next()) {
-                    f.runs.push((unit.into(), name.into(), open == "1"));
-                }
-            }
+            "unguarded" => f.unguarded.push(v),
+            "login" => f.logins.extend(v.split_once(' ').map(|(unit, open)| (unit.to_string(), open == "1"))),
             _ => {}
         }
     }
@@ -135,9 +122,9 @@ mod tests {
     fn what_is_written_is_read_again() {
         let f = Facts {
             time: 1000, iface: "wlo1".into(), wifi: true, ssid: "My Cafe".into(), known: true, gateway: "192.168.1.1".into(), real_mac: false,
-            warp: Some(Warp::Connected), said: "Status update: Connected".into(), proto: "MASQUE".into(), up: 900, aside: "proton0".into(), vpn: true, trying: "GONE".into(), loaded: true,
-            dns: Some(false), held: Totals { ks: 1, lan: 2, dns: 3 }, panic: true, entries: vec!["CONNECTED".into(), "NEEDS SEVER LAN".into()],
-            runs: vec![("skin-run-7.service".into(), "my program".into(), true)],
+            warp: Some(Warp::Connected), said: "Status update: Connected".into(), proto: "MASQUE".into(), up: 900, tunnel: "proton0".into(), loaded: true,
+            dns: Some(false), held: Totals { ks: 1, lan: 2, dns: 3 }, panic: true, unguarded: vec!["firefox".into(), "qbittorrent".into()],
+            logins: vec![("skin-run-7.service".into(), true)],
         };
         assert_eq!(parse(&f.text()), f);
         assert_eq!(parse(&Facts::default().text()), Facts::default());

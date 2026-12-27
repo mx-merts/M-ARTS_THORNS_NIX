@@ -21,15 +21,13 @@ pub struct Net {
     /// An interface without hardware that has taken the default route from the card and is no
     /// tunnel: with one a VPN swallows everything while it connects.
     pub taker: Option<String>,
-    /// Interfaces besides WARP and the cards that want to carry the internet, and the one
-    /// that does.
+    /// Interfaces besides WARP and the cards that want to carry the internet, and the one that
+    /// does, whichever it is.
     pub claims: Vec<String>,
     pub way: Option<String>,
     /// The routing tables of WARP.
     pub tables4: Vec<String>,
     pub tables6: Vec<String>,
-    /// NetworkManager is starting a VPN.
-    pub starting: bool,
 }
 
 /// nmcli -t escapes ':' and '\' inside values.
@@ -119,9 +117,8 @@ pub fn scan() -> Net {
     n.taker = route_devs.first().filter(|d| !n.uplinks.contains(d) && **d != tunnel && is_dummy(d)).cloned();
     n.claims = route::claims(&[&r4[..], &r6[..]].concat(), &tunnel, &n.uplinks);
     n.claims.retain(|c| !is_dummy(c));
-    n.way = if n.claims.is_empty() { None } else { route::way() };
+    n.way = route::way();
     (n.tables4, n.tables6) = (route::tables(&r4, &tunnel), route::tables(&r6, &tunnel));
-    n.starting = vpn_starting(&sys::run("nmcli", &["-t", "-f", "TYPE,STATE", "connection", "show", "--active"], 3).unwrap_or_default());
     route_devs.extend(route::defaults(&r6));
     if let Some((dev, wifi, uuid)) = pick_uplink(&connected, &route_devs) {
         n.iface = Some(dev);
@@ -142,24 +139,17 @@ pub fn scan() -> Net {
     n
 }
 
-/// Surely a tunnel, and no way to the network like a bridge or a PPP link.
+/// A tunnel, and no way to the network like a bridge or a PPP link: the kinds that the
+/// firewall lets pass in SEVER, as sysfs shows them.
 pub fn is_tunnel(name: &str) -> bool {
     let at = |f: &str| p(&format!("/sys/class/net/{name}/{f}"));
-    at("tun_flags").exists() || sys::read(&at("uevent")).is_some_and(|t| t.lines().any(|l| l == "DEVTYPE=wireguard"))
+    let kind = sys::read(&at("uevent")).unwrap_or_default().lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string));
+    at("tun_flags").exists() || kind.is_some_and(|k| crate::firewall::KINDS.contains(&k.as_str()))
 }
 
-/// The kernel never gives the same number twice.
-pub fn number(name: &str) -> String {
-    sys::read(&p(&format!("/sys/class/net/{name}/ifindex"))).unwrap_or_default().trim().to_string()
-}
-
-/// Bytes that have come in through these interfaces.
-pub fn received(names: &[String]) -> u64 {
-    names.iter().filter_map(|n| sys::read(&p(&format!("/sys/class/net/{n}/statistics/rx_bytes")))?.trim().parse::<u64>().ok()).sum()
-}
-
-fn vpn_starting(active: &str) -> bool {
-    active.lines().any(|l| matches!(l.split_once(':'), Some(("vpn" | "wireguard", "activating"))))
+/// The tunnel that carries the internet now.
+pub fn tunnel(net: &Net) -> Option<String> {
+    net.way.clone().filter(|w| is_tunnel(w))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -218,7 +208,7 @@ pub fn warp_protocol() -> String {
 }
 
 pub fn dnscrypt_active() -> bool {
-    crate::except::service_group("dnscrypt-proxy.service").is_some()
+    crate::guard::service_group("dnscrypt-proxy.service").is_some()
 }
 
 /// The DNS servers the network itself gives (for a login page).
@@ -281,76 +271,6 @@ fn parse_default_route(out: &str) -> Option<bool> {
     }
 }
 
-/// Outer endpoints of the VPN tunnels the kill switch must let through:
-///   - kernel WireGuard (Proton's classic WireGuard): `wg show`
-///   - Proton protocols (Smart / Wireguard UDP-TCP / Stealth, NetworkManager
-///     plugin "nm-protun"): a userspace tun device, invisible to `wg`. Its
-///     server is in the active VPN connection's settings JSON ("endpoint"),
-///     which NetworkManager publishes while the connection is still
-///     activating, so the rule is in place before the first packet.
-///
-/// Endpoints stay allowed for STICKY_SECS after they were last seen: when
-/// the Proton app reconnects it tears the connection down and creates a new
-/// one, and for a moment no VPN connection is active. Without the grace
-/// period the watcher would drop the rule exactly then and block the
-/// reconnect's handshake (seen 22 Nov 2026: 4 s of failed handshakes).
-/// Sorted and deduplicated, so the ruleset only changes when an endpoint does.
-/// `tunnels`: the interfaces on the exception list. A WireGuard tunnel that nobody has put
-/// there gets no way out.
-pub fn vpn_endpoints(tunnels: &[String]) -> Vec<String> {
-    let mut live = wg_endpoints(tunnels);
-    live.extend(protun_endpoints());
-    let path = p(&format!("{}/vpn-endpoints", state::DIR));
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let (eps, text) = remember_endpoints(&old, &live, sys::now());
-    if text != old {
-        let _ = sys::write_atomic(&path, &text);
-    }
-    eps
-}
-
-const STICKY_SECS: u64 = 120;
-
-/// Merges the endpoints seen now into the remembered list ("<ip> <time>"
-/// per line), forgets the ones not seen for STICKY_SECS. Returns the
-/// endpoints to allow and the new file content.
-fn remember_endpoints(old: &str, live: &[String], now: u64) -> (Vec<String>, String) {
-    let mut seen: Vec<(String, u64)> = old
-        .lines()
-        .filter_map(|l| {
-            let (ip, t) = l.split_once(' ')?;
-            Some((ip.to_string(), t.parse().ok()?))
-        })
-        .collect();
-    for ip in live {
-        match seen.iter_mut().find(|(s, _)| s == ip) {
-            Some(e) => e.1 = now,
-            None => seen.push((ip.clone(), now)),
-        }
-    }
-    seen.retain(|(_, t)| now.saturating_sub(*t) <= STICKY_SECS);
-    seen.sort();
-    let text = seen.iter().map(|(ip, t)| format!("{ip} {t}\n")).collect();
-    let mut eps: Vec<String> = seen.into_iter().map(|(ip, _)| ip).collect();
-    eps.dedup();
-    (eps, text)
-}
-
-fn wg_endpoints(tunnels: &[String]) -> Vec<String> {
-    let out = sys::run("wg", &["show", "all", "endpoints"], 3).unwrap_or_default();
-    out.lines()
-        .filter(|l| l.split_whitespace().next().is_some_and(|i| tunnels.iter().any(|t| t == i)))
-        .filter_map(|l| l.split_whitespace().nth(2))
-        .filter_map(|ep| {
-            let host = match ep.strip_prefix('[') {
-                Some(rest) => rest.split(']').next()?,
-                None => ep.rsplit_once(':')?.0,
-            };
-            (!host.is_empty() && host != "(none)").then(|| host.to_string())
-        })
-        .collect()
-}
-
 /// Asks NetworkManager to end its VPNs, and whatever else it has on these interfaces.
 pub fn vpns_down(ifaces: &[String]) {
     let active = sys::run("nmcli", &["-t", "-f", "UUID,TYPE,DEVICE", "connection", "show", "--active"], 3).unwrap_or_default();
@@ -361,70 +281,9 @@ pub fn vpns_down(ifaces: &[String]) {
     }
 }
 
-fn protun_endpoints() -> Vec<String> {
-    let active = sys::run("nmcli", &["-t", "-f", "UUID,TYPE", "connection", "show", "--active"], 3)
-        .unwrap_or_default();
-    active
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(_, kind)| *kind == "vpn")
-        .flat_map(|(uuid, _)| {
-            let data = sys::run("nmcli", &["-g", "vpn.data", "connection", "show", "uuid", uuid], 3)
-                .unwrap_or_default();
-            endpoints_in_vpn_data(&data)
-        })
-        .collect()
-}
-
-/// `vpn.data` holds a JSON blob, escaped by nmcli (`\:`, `\\`), e.g.
-/// `"endpoint"\: "185.107.56.69"`. Splitting on quotes is enough: the value
-/// is the first of the next few tokens that parses as an IP address.
-fn endpoints_in_vpn_data(data: &str) -> Vec<String> {
-    let toks: Vec<&str> = data.split('"').collect();
-    let mut out = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        if *t != "endpoint" {
-            continue;
-        }
-        if let Some(ip) = toks.iter().skip(i + 1).take(3).find_map(|v| v.trim().parse::<std::net::IpAddr>().ok()) {
-            out.push(ip.to_string());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_vpn_that_starts_is_seen() {
-        assert!(vpn_starting("802-3-ethernet:activated\nvpn:activating\n") && vpn_starting("wireguard:activating"));
-        assert!(!vpn_starting("802-3-ethernet:activating\nvpn:activated\ndummy:activating\n"));
-    }
-
-    #[test]
-    fn finds_protun_endpoint_in_vpn_data() {
-        // Real nmcli -g vpn.data output of a Proton protocols connection.
-        let data = r#"settings = {"version"\: 1\\\, "peers"\: [{"id"\: "NL-FREE#126"\\\, "endpoint"\: "185.107.56.69"\\\, "udp-ports"\: [1224\\\, 443]\\\, "tcp-ports"\: [443]\\\, "tls-ports"\: [443]\\\, "priority"\: 0}]\\\, "pcap-file"\: null}"#;
-        assert_eq!(endpoints_in_vpn_data(data), vec!["185.107.56.69"]);
-        let v6 = r#""endpoint"\: "2a07:b944::2:2""#;
-        assert_eq!(endpoints_in_vpn_data(v6), vec!["2a07:b944::2:2"]);
-        assert!(endpoints_in_vpn_data("remote = 1.2.3.4").is_empty());
-    }
-
-    #[test]
-    fn endpoints_stay_for_a_grace_period() {
-        let live = vec!["185.107.56.69".to_string()];
-        let (eps, text) = remember_endpoints("", &live, 1000);
-        assert_eq!(eps, vec!["185.107.56.69"]);
-        // Reconnect gap: nothing active, still allowed.
-        let (eps, text) = remember_endpoints(&text, &[], 1030);
-        assert_eq!(eps, vec!["185.107.56.69"]);
-        // Long gone: forgotten.
-        let (eps, _) = remember_endpoints(&text, &[], 1000 + STICKY_SECS + 1);
-        assert!(eps.is_empty());
-    }
 
     #[test]
     fn reads_default_route() {

@@ -71,7 +71,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **SPINE - güvenlik omurgası (Rust).** `modules/security/spine/` altındadır. LKRG, AIDE, auditd ve ClamAV'dan gelen olayları toplar, derecelendirir, dört deftere yazar ve bildirir. `HOLD` modunda (varsayılan; bilgisayar hep son kullanılan modla açılır) İndirilenler, Masaüstü ve USB'deki virüslü dosyanın **açılmasını engeller**; hiçbir şeyi silmez, taşımaz, kapatmaz. `SPINE` yazınca rapor verir. Ayrıntılar için [kendi README dosyasına](modules/security/spine/README.md) bakın.
 - **NOCER - NixOS sertifika yöneticisi (Rust).** `modules/security/nocer/` altındadır. Okul (MEB) gibi kurumların ağ sertifikalarını rebuild yapmadan açıp kapatır; Firefox politikalarını da buna göre günceller. Ayrıntılar için [kendi README dosyasına](modules/security/nocer/README.md) bakın.
 - **NERV - donanım sinir sistemi (Rust).** `modules/hardware/nerv/` altındadır. Açılışta bütün donanımı tarar, sürücüsü eksik parçaları bağlar; girişte hangi GRUB girdisinin uygun olduğunu ve bağlanamayan parçaları bildirir. `NERV` komutu bağlı parçaları listeler, `NERV <PARÇA> <N> ENABLE | DISABLE | INFO | RESET` ile parçalar yönetilir. Ayrıntılar için [kendi README dosyasına](modules/hardware/nerv/README.md) bakın.
-- **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (SEAL kadar kapalı, yalnız istisna listesindekiler geçer: başka bir VPN, bir adres, bir servis, bir uygulama, bir program) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. `SKIN LIVE` aynı ekranı canlı gösterir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
+- **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (başka VPN ve ağ araçları için: WARP kapalı, herkes serbest, korunan programlar olan Firefox ve qBittorrent yalnız tünelden çıkar) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. `SKIN LIVE` aynı ekranı canlı gösterir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
 - **thorns-aide - dosya bütünlüğü denetimi.** `modules/security/aide/` altındadır. AIDE'yi sadece `/nix/store` ve git'in kapsamadığı yerlerde çalıştırır: `/boot` ve oturum açılışında çalışan "kalıcılık noktaları".
 - **CSCAN - elle virüs tarama.** `modules/programs/cscan.nix` dosyasındadır. ClamAV ile `/`, `/home`, `/boot` ya da verilen yolu paralel olarak tarar. `--SKIP <yol>` ile istediğin klasör (ve altındakiler) taranmaz, birden fazla kez verilebilir; `--FAST` ise `/nix/store` ile Flatpak kurulum klasörlerini atlayan kısayoldur. Bayrak verilmezse hiçbir şey atlanmaz. Atlanan yollar ve dosya sayısı taramanın başında ve özetinde yazılır; ilerleme çubuğunun altındaki `su an` satırı taramanın yaklaşık hangi dosyada olduğunu gösterir.
 - **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir. Varsayılan olarak kalkanlı: ev dizinini görmez (`modules/programs/run-shield.nix`).
@@ -103,7 +103,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). Ses soketleri (PipeWire / Pulse) kısıtsız verilir: program ses çalar, **mikrofonu da kaydedebilir** (LRUN ile açılan oyunlarda sesli sohbet çalışsın diye; CELL'deki gibi kısıtlı soket yok). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
 - **Disk şifreleme (LUKS) yok, bilinçli karar.** Değerli kişisel veri bu diskte tutulmuyor ve şifreleme her açılışta zaman alır. Ama şifresiz diskte giriş şifresi dosyaları korumaz: SSD başka bir bilgisayara takılınca bir flash bellek gibi okunur. Disk kaybolur ya da çalınırsa hemen: tarayıcı oturumlarını kapat, GitHub deploy key'ini sil, kayıtlı Wi-Fi şifrelerini değiştir.
 - **USBGuard yok.** Sistemin kendi SSD'sini kilitliyordu.
-- **SKIN istisnaları (SEVER) tünelin dışından çıkar.** Listedeki adresi, servisi ya da `SKIN RUN` ile başlatılan programı bağlı olduğun ağ görür; `SKIN RUN` ile başlatılan program çalışırken WARP kenara çekilir ve diğer programların interneti durur. Kill switch tek başına kapatılırsa (`sudo SKIN ROT KS`, `sudo SKIN ROT TUN KS`) zamanlayıcı yoktur, kendisi kapanmaz; kapalı kaldıkça bekçi 30 dk sonra, sonra saatte bir `KILLSWITCH STILL OFF` bildirimi gönderir.
+- **SEVER'da korunmayan programlar tünel yokken gerçek IP ile çıkar.** Yalnız korunanlar (`programs.skin.guarded`: Firefox, qBittorrent) tünelsiz çıkamaz. SKIN tünelin IP'yi gizleyip gizlemediğini bilemez. SEAL'da herkes WARP'tan geçer. Kill switch tek başına kapatılırsa (`sudo SKIN ROT KS`, `sudo SKIN ROT TUN KS`) zamanlayıcı yoktur, kendisi kapanmaz; kapalı kaldıkça bekçi 30 dk sonra, sonra saatte bir `KILLSWITCH STILL OFF` bildirimi gönderir.
 
 ### Yanlış alarmlar
 
@@ -124,9 +124,9 @@ sudo CSCAN -HOME               # /home'u elle tara
 sudo CSCAN -RAW --FAST         # her yeri tara, /nix/store ve Flatpak kurulum klasörleri hariç (çok daha hızlı)
 sudo CSCAN -HOME --SKIP /home/m-arts/Games  # istediğin klasörü atla (birden fazla --SKIP verilebilir)
 SKIN                           # Ağ zarı: beş katmanın durumu (SKIN <KATMAN>: ayrıntı)
-sudo SKIN SEVER                # Kapalı kal, istisnalara yer ver (VPN: bağlan, WARP kendisi çekilir)
+sudo SKIN SEVER                # Başka VPN ve araçlar: WARP kapanır, Firefox yalnız tünelden çıkar
 sudo SKIN LOGIN                # SEVER'dayken: kafe/otel giriş sayfası (sonra: sudo SKIN SEAL)
-SKIN HELD                      # Neler tutuldu (izin: sudo SKIN EXCEPT ADD <numara>)
+SKIN HELD                      # Neler tutuldu
 sudo SKIN ROT KS               # Acil: kill switch'i kapat (geri: sudo SKIN SEAL KS)
 ```
 
@@ -136,7 +136,7 @@ sudo SKIN ROT KS               # Acil: kill switch'i kapat (geri: sudo SKIN SEAL
 - **Cloudflare WARP (`warp.nix`):** **Her açılışta kendiliğinden bağlanır.** Modem, okul ağı ve internet sağlayıcı hangi sitelere girildiğini göremez; sağlayıcı yasakları aşılır. `tunnel_only` modunda çalıştığı için DNS'e dokunmaz; DNS yine `dnscrypt-proxy`'den geçer. Konum Türkiye görünmeye devam eder; WARP bir gizlilik VPN'i değildir. Hız kaybı yaklaşık %15-20 (16.3 → 13.5 Mbit/s ölçüldü). SKIN'in kill switch'i açıkken trafik **sadece** WARP'tan çıkar.
   - Geçici kapatmak için: `sudo SKIN ROT TUN KS` (tünel ve kill switch birlikte; geri: `sudo SKIN SEAL`). **`warp-cli disconnect` tek başına interneti keser:** kill switch tünelin dışını tutar.
   - Durum: `SKIN TUN` ya da `warp-cli status`
-- **Proton VPN (`vpn.nix`):** Ülke seçimi ve gerçek gizlilik için (sürüm 4.19). Ayarlarda **Use Proton protocols** işaretliyken protokoller **Smart**, **Wireguard UDP**, **Wireguard TCP** ve **Stealth**: Smart, engelsiz ağda en hızlısını seçer, engel varsa Stealth'e (WireGuard'ı TLS içine saran, engellenmesi zor protokol) geçer. Proton protocols, NetworkManager eklentisi `nm-protun` ile çalışır; eklenti `vpn.nix`'te `networking.networkmanager.plugins` ile kayıtlıdır. **WARP ile aynı anda açılmaz:** `sudo SKIN SEVER` → Proton'u bağla: WARP kendisi çekilir, kill switch diğer programlara hiç açılmaz. `proton0` ve Proton'un uygulaması istisna listesindedir: bağlanırken istedikleri sunucuyu, portu ve protokolü deneyebilirler (SKIN 0.3.1). Proton kapanınca WARP 8 saniye sonra geri gelir; `sudo SKIN SEAL` Proton'u da kapatır.
+- **Proton VPN (`vpn.nix`):** Ülke seçimi ve gerçek gizlilik için (sürüm 4.19). Ayarlarda **Use Proton protocols** işaretliyken protokoller **Smart**, **Wireguard UDP**, **Wireguard TCP** ve **Stealth**: Smart, engelsiz ağda en hızlısını seçer, engel varsa Stealth'e (WireGuard'ı TLS içine saran, engellenmesi zor protokol) geçer. Proton protocols, NetworkManager eklentisi `nm-protun` ile çalışır; eklenti `vpn.nix`'te `networking.networkmanager.plugins` ile kayıtlıdır. **WARP ile aynı anda açılmaz:** `sudo SKIN SEVER` → Proton'u bağla. SKIN SEVER'da WARP'ı kapatır ve hiçbir aracın yoluna karışmaz (0.4.0). İşin bitince `sudo SKIN SEAL` Proton'u da kapatır.
 - **SKIN (`skin/`):** Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) birlikte yönetir. Kafe ya da otel giriş sayfası: `sudo SKIN SEVER` → `sudo SKIN LOGIN` → giriş yap → `sudo SKIN SEAL`. WARP'ın çalışmadığı ağda: `sudo SKIN ROT TUN KS`. Ayrıntılar: [SKIN README](modules/network/skin/README.md).
 
 ## Specialisation'lar
@@ -221,7 +221,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
 | Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler |
 | Nix store bütünlük kontrolü | Ayın ilk Pazarı 15:30 | Bütün `/nix/store`'u okur |
-| SKIN bekçisi (`skin-watch`) | Sürekli (bir şey değişince uyanır, en geç 15 sn) | Kill switch kurallarını durumla eşit tutar, istisnalar için WARP'ı çekip geri getirir, ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
+| SKIN bekçisi (`skin-watch`) | Sürekli (bir şey değişince uyanır, en geç 15 sn) | Kill switch kurallarını durumla eşit tutar, SEAL'da WARP'ı yeniden bağlar, SEVER'da hangi tünelin çalıştığını ve koruma dışında kalan programı bildirir, ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
 | NERV açılış taraması (`nerv-boot`) | Her açılış | Sürücüsü eksik parçaları bağlar, girişte uygun GRUB girdisini bildirir |
 | NERV ağ kartı kurtarma (`nerv-rescue`) | Her açılış | Takılı açılan ethernet kartını (link var, hiç paket gelmiyor) bir kez sıfırlar, girişte haber verir |
 
@@ -253,7 +253,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 - **Dosya açılmıyor, `Operation not permitted`:** SPINE onu virüs sayıyor. `SPINE` yaz, numarasına bak: `SPINE SHOW <no>`. Yanlış alarmsa `sudo SPINE ALLOW <no>`; acil çıkış `sudo SPINE WATCH`, o da olmazsa `sudo systemctl stop spine-gate`.
 - **WARP'ın günlüğü nerede?** Ayrı: `sudo journalctl --namespace=warp` (`warp.nix`, 50 MB). Ana günlüğü günde ~50 bin satırla dolduruyordu.
 - **Proton'da Stealth / Smart görünmüyor:** Proton protocols, NetworkManager eklentisi `nm-protun` ister; nixpkgs eklentiyi pakete koyar ama kaydetmez. `vpn.nix`: `networking.networkmanager.plugins = [ pkgs.python3Packages.proton-vpn-api-core ];` Ardından uygulamada **Use Proton protocols** işaretlenir.
-- **Proton protocols `wg show`'da görünmez:** bağlantı kernel WireGuard değil, kullanıcı alanında çalışan bir tun aygıtı (`proton0`). SKIN 0.0.5'ten beri kill switch sunucu adresini etkin VPN bağlantısının ayarlarından (`nmcli -g vpn.data`, `"endpoint"`) okur; 0.0.6'dan beri adres yeniden bağlanma arasında düşmesin diye 2 dk hatırlanır. 0.3.1'den beri SEVER'da Proton'un uygulaması ve NetworkManager doğrudan istisnadır: uygulama tünelden önce sunucuya TCP yoklaması yapıyor, 0.3.0 bunu reddediyordu ve Proton "timeout" diyordu. Kill switch'in neyi tuttuğu: `sudo journalctl -k -g skin-ks`.
+- **Proton protocols `wg show`'da görünmez:** bağlantı kernel WireGuard değil, kullanıcı alanında çalışan bir tun aygıtı (`proton0`). SKIN 0.4.0'a kadar VPN'leri tek tek tanımaya çalışıyordu (sunucu adresi, uygulama, NetworkManager) ve her yeni araçta takılıyordu; artık SEVER'da kimseyi tanıması gerekmiyor, yalnız korunan programlar tutulur. Kill switch'in neyi tuttuğu: `sudo journalctl -k -g skin-ks`.
 
 ## Yeni bir host eklemek
 
@@ -270,7 +270,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 `modules/` klasörüne hiç dokunmanız gerekmez; taşıma yalnızca `hosts/` düzeyinde yapılır. WARP kaydı ve modu yeni kurulumda kendiliğinden yapılır.
 
-SKIN'in bilinen ağ listesi (`/var/lib/skin/known`) ve bu makinede eklenen istisnalar (`/var/lib/skin/exceptions`) git'te olmadığı için taşınmaz: yeni kurulumda evde bir kez `sudo SKIN TRUST`.
+SKIN'in bilinen ağ listesi (`/var/lib/skin/known`) git'te olmadığı için taşınmaz: yeni kurulumda evde bir kez `sudo SKIN TRUST`.
 
 ## Henüz deklaratif olmayan kısımlar
 

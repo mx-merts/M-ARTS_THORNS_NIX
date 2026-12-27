@@ -3,20 +3,20 @@
 //!
 //!   SKIN                               state
 //!   SKIN <LAYER>                       one layer
-//!   SKIN LIVE | LOG | HELD | EXCEPT    live screen, history, what was refused, exceptions
+//!   SKIN LIVE | LOG | HELD             live screen, history, what was refused
 //!   SKIN SEAL | SEVER | ROT [LAYER..]  change (root)
-//!   SKIN EXCEPT ADD .. | DEL n         the exceptions of SEVER (root)
-//!   SKIN RUN <program> | LOGIN         one program beside the tunnel (sudo)
+//!   SKIN LOGIN                         login page of a cafe, in SEVER (sudo)
 //!   SKIN TRUST | DISTRUST              this Wi-Fi is home (root)
 //!   SKIN WATCH / NOTIFY / GATE         the services
+//!   SKIN GUARDED <id> <program>        starts a guarded program (the wrapper of NixOS)
 //!
 //! Every word works in small letters too.
 
 mod conf;
 mod events;
-mod except;
 mod facts;
 mod firewall;
+mod guard;
 mod held;
 mod launch;
 mod layers;
@@ -31,7 +31,6 @@ mod sys;
 mod tui;
 mod watch;
 
-use except::What;
 use model::{Layer, Mode};
 use paint::{Paint, Role};
 use std::env;
@@ -91,6 +90,15 @@ fn act(pt: &Paint, mode: Mode, asked: Vec<Layer>, yes: bool) -> i32 {
             Err(e) => return no(pt, &format!("LOCK: {e}")),
         };
         let mut st = state::load();
+        let mut new = st.clone();
+        targets.iter().for_each(|l| new.set(*l, mode));
+        // It would keep the real address, and nobody would know.
+        if guard::counts(&new) && !guard::counts(&st) {
+            let loose = guard::unguarded(&conf::load());
+            if !loose.is_empty() {
+                return no(pt, &format!("CLOSE FIRST, STARTED PAST SKIN: {}", loose.join(", ").to_uppercase()));
+            }
+        }
         // When closing, the timer of ROT is the last thing to go: whatever interrupts this,
         // it still seals.
         if whole && mode == Mode::Rot {
@@ -139,48 +147,14 @@ fn trust(pt: &Paint, on: bool) -> i32 {
     0
 }
 
-/// SKIN EXCEPT ADD .. / DEL n. The names keep their letters as typed.
-fn except(pt: &Paint, args: &[String]) -> i32 {
+fn login(pt: &Paint) -> i32 {
     if !sys::is_root() {
-        return no(pt, &format!("sudo SKIN {}", args.join(" ")));
+        return no(pt, "sudo SKIN LOGIN");
     }
-    let conf = conf::load();
-    let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
-    let done = if args[1].eq_ignore_ascii_case("ADD") {
-        let what = match rest[..] {
-            [n] if n.parse::<u32>().is_ok() => {
-                let list = held::load();
-                match list.iter().find(|h| h.number.to_string() == n) {
-                    Some(h) => What::parse(&["address", &h.ip, h.proto, &h.port.to_string()]),
-                    None => Err(format!("NO NUMBER {n} IN SKIN HELD")),
-                }
-            }
-            _ => What::parse(&rest),
-        };
-        what.and_then(|w| Ok((format!("SKIN EXCEPT ADD {}", w.name()), except::add(w, &conf)?)))
-    } else {
-        rest.first().and_then(|n| n.parse().ok()).ok_or("A NUMBER OF SKIN EXCEPT".to_string()).and_then(|n| except::remove(n, &conf)).map(|w| (format!("SKIN EXCEPT DEL {}", w.name()), true))
-    };
-    match done {
-        Err(e) => return no(pt, &e),
-        Ok((line, true)) => {
-            state::log(&line);
-            seen(std::time::Instant::now());
-        }
-        Ok((_, false)) => {}
-    }
-    show(pt, "EXCEPTIONS", screen::exceptions(pt, &screen::view()));
-    0
-}
-
-fn launch(pt: &Paint, words: &[String]) -> i32 {
-    if !sys::is_root() {
-        return no(pt, if words.is_empty() { "sudo SKIN LOGIN" } else { "sudo SKIN RUN <program>" });
-    }
-    if let Some(why) = except::blocked(None, &state::load()) {
+    if let Some(why) = launch::blocked(&state::load()) {
         return no(pt, why);
     }
-    launch::start(words).unwrap_or_else(|e| no(pt, &e))
+    launch::start().unwrap_or_else(|e| no(pt, &e))
 }
 
 /// Rust ignores SIGPIPE, so `SKIN | head -n 5` would panic when `head` closes
@@ -224,13 +198,8 @@ fn main() {
             show(&pt, "HELD", screen::held(&pt, 30));
             0
         }
-        ["EXCEPT"] => {
-            show(&pt, "EXCEPTIONS", screen::exceptions(&pt, &screen::view()));
-            0
-        }
-        ["EXCEPT", "ADD" | "DEL", ..] => except(&pt, &args),
-        ["RUN", _, ..] => launch(&pt, &args[1..]),
-        ["LOGIN"] => launch(&pt, &[]),
+        ["LOGIN"] => login(&pt),
+        ["GUARDED", _, _, ..] => guard::start(&args[1], &args[2..]),
         ["LOGIN-PAGE"] => launch::login_page(),
         ["GATE", _] => launch::gate(&args[1]),
         ["GATE-DONE", _] => {

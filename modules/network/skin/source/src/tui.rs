@@ -23,7 +23,6 @@ enum Page {
     Layer(Layer),
     Log,
     Held,
-    Except,
     Help,
 }
 
@@ -53,7 +52,6 @@ fn understand(line: &str) -> Do {
         ["EXIT"] | ["QUIT"] | ["Q"] | ["X"] => Do::Exit,
         ["LOG"] => Do::Go(Page::Log),
         ["HELD"] => Do::Go(Page::Held),
-        ["EXCEPT"] => Do::Go(Page::Except),
         ["HELP"] => Do::Go(Page::Help),
         ["ROT"] => Do::Ask,
         [one] if Layer::parse(one).is_some() => Do::Go(Page::Layer(Layer::parse(one).unwrap())),
@@ -62,9 +60,8 @@ fn understand(line: &str) -> Do {
             None if Mode::parse(mode) == Some(Mode::Rot) && Layer::ALL.iter().all(|l| rest.iter().any(|r| Layer::parse(r) == Some(*l))) => Do::Ask,
             None => Do::Change(own(&words)),
         },
-        ["EXCEPT", "ADD" | "DEL", _, ..] => Do::Change(own(&words)),
         ["TRUST"] | ["DISTRUST"] => Do::Change(own(&words)),
-        ["RUN", ..] | ["LOGIN"] => Do::No(format!("IN A TERMINAL OF ITS OWN: sudo skin {}", words.join(" "))),
+        ["LOGIN"] => Do::No(format!("IN A TERMINAL OF ITS OWN: sudo skin {}", words.join(" "))),
         _ => Do::No(format!("NO COMMAND {}", words.join(" "))),
     }
 }
@@ -235,7 +232,6 @@ pub fn run(pt: &Paint) -> i32 {
             Page::Layer(l) => (l.name(), screen::layer(pt, &v, l)),
             Page::Log => ("LOG", screen::log(pt, 2000)),
             Page::Held => ("HELD", screen::held(pt, 200)),
-            Page::Except => ("EXCEPTIONS", screen::exceptions(pt, &v)),
             Page::Help => ("HELP", screen::help(pt)),
         };
         let space = rows.saturating_sub(5).max(1);
@@ -319,7 +315,7 @@ pub fn run(pt: &Paint) -> i32 {
             Do::Exit => break,
             Do::No(why) => said = sys::printable(&why),
             Do::Change(words) => {
-                page = if words[0].eq_ignore_ascii_case("except") { Page::Except } else { Page::Main };
+                page = Page::Main;
                 said = sys::printable(&change(&words, &mut raw));
                 if raw.is_none() {
                     return 1;
@@ -347,11 +343,10 @@ mod tests {
         assert_eq!(understand("sever tun ks"), change(&["sever", "tun", "ks"]));
         assert_eq!(understand("skin seal"), change(&["seal"]));
         assert_eq!(understand("rot ks"), change(&["rot", "ks"]));
-        assert_eq!(understand("except add interface wg0"), change(&["except", "add", "interface", "wg0"]));
         assert_eq!(understand("ks"), Do::Go(Page::Layer(Layer::Ks)));
         assert_eq!((understand(""), understand("log"), understand("exit")), (Do::Go(Page::Main), Do::Go(Page::Log), Do::Exit));
         assert_eq!((understand("rot"), understand("rot dns tun ks lan id")), (Do::Ask, Do::Ask));
-        for bad in ["sever x", "watch", "gate x", "rot --yes", "seal; id", "run sh", "login", "except add", "login-page"] {
+        for bad in ["sever x", "watch", "gate x", "rot --yes", "seal; id", "run sh", "login", "except add interface wg0", "login-page", "guarded x sh"] {
             assert!(matches!(understand(bad), Do::No(_)), "{bad}");
         }
     }

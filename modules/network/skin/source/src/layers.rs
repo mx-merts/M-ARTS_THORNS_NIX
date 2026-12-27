@@ -4,8 +4,8 @@
 //! to 20 seconds with everything open, and Ctrl+C in between left it open for good.
 
 use crate::conf;
-use crate::except::{self, Entry, What};
 use crate::firewall::{self, Pass, Plan};
+use crate::guard;
 use crate::launch::{self, Run};
 use crate::model::{Layer, Mode};
 use crate::net::{self, Net, Warp};
@@ -64,17 +64,28 @@ fn rivals(net: &Net) -> Vec<String> {
     net.claims.iter().filter(|c| net::is_tunnel(c)).chain(&net.taker).cloned().collect()
 }
 
-/// Is a VPN of the list at work? Then WARP is not called back: the watcher does that.
-fn vpn_at_work(net: &Net) -> bool {
-    let listed = except::load(&conf::load()).0.into_iter().any(|e| matches!(e.what, What::Interface(n) if net.claims.contains(&n)));
-    listed || net.taker.is_some()
+/// SEVER: WARP is ended once, and after that SKIN touches no tunnel, no route and no rule of
+/// anybody. WARP's own firewall holds every other tool until it is really gone.
+fn warp_off(mode: Mode) -> Result<String, String> {
+    sys::run("warp-cli", &["--accept-tos", "disconnect"], 10)?;
+    for _ in 0..20 {
+        if mode == Mode::Rot || net::warp() == Warp::Disconnected {
+            return Ok(String::new());
+        }
+        sys::sleep_ms(250);
+    }
+    Err("WARP still there after 5s".into())
 }
 
 fn tun(mode: Mode) -> Result<String, String> {
+    if mode != Mode::Seal {
+        route::pin(false, &net::scan(), &conf::load());
+        return if net::warp() == Warp::Missing { Err("warp-cli does not answer".into()) } else { warp_off(mode) };
+    }
     // SEAL knows only WARP. What does not end by itself carries nothing any more either:
     // WARP has a way of its own, and the kill switch holds the rest.
     let mut net = net::scan();
-    if mode == Mode::Seal && !rivals(&net).is_empty() {
+    if !rivals(&net).is_empty() {
         net::vpns_down(&rivals(&net));
         for _ in 0..20 {
             net = net::scan();
@@ -84,63 +95,40 @@ fn tun(mode: Mode) -> Result<String, String> {
             sys::sleep_ms(250);
         }
     }
-    route::pin(route::wanted(mode), &net, &conf::load());
+    route::pin(true, &net, &conf::load());
     if net::warp() == Warp::Missing {
         return Err("warp-cli does not answer".into());
     }
-    match mode {
-        Mode::Seal | Mode::Sever => {
-            let start = Instant::now();
-            if net::warp() != Warp::Connected {
-                sys::run("warp-cli", &["--accept-tos", "connect"], 10)?;
-            }
-            for _ in 0..30 {
-                if net::warp() == Warp::Connected {
-                    return Ok(format!("connected in {}s", start.elapsed().as_secs()));
-                }
-                sys::sleep_ms(500);
-            }
-            let now = match net::warp() {
-                Warp::Connecting => "still connecting",
-                _ => "not connected",
-            };
-            Err(format!("WARP {now} after 15s"))
-        }
-        Mode::Rot => sys::run("warp-cli", &["--accept-tos", "disconnect"], 10).map(|_| String::new()),
+    let start = Instant::now();
+    if net::warp() != Warp::Connected {
+        sys::run("warp-cli", &["--accept-tos", "connect"], 10)?;
     }
+    for _ in 0..30 {
+        if net::warp() == Warp::Connected {
+            return Ok(format!("connected in {}s", start.elapsed().as_secs()));
+        }
+        sys::sleep_ms(500);
+    }
+    let now = match net::warp() {
+        Warp::Connecting => "still connecting",
+        _ => "not connected",
+    };
+    Err(format!("WARP {now} after 15s"))
 }
 
-/// What the exceptions open now: all that is on the list, allowed by the layers and in use.
-/// `runs`: programs started with SKIN RUN.
-pub fn pass(st: &State, net: &Net, entries: &[Entry], runs: &[Run]) -> Pass {
-    let mut out = Pass::default();
-    for e in entries.iter().filter(|e| except::blocked(Some(&e.what), st).is_none()) {
-        match &e.what {
-            What::Interface(n) if !except::is_card(n, net) => out.interfaces.push(n.clone()),
-            What::Interface(_) => {}
-            What::Address(ip, port) => out.addresses.push((*ip, *port)),
-            What::Service(n) => out.services.extend(except::service_group(n)),
-            What::App(n) => out.groups.extend(except::app_groups(n)),
-        }
+/// Whom the rules treat differently now. `runs`: browsers of SKIN LOGIN.
+pub fn pass(st: &State, runs: &[Run]) -> Pass {
+    Pass {
+        guards: if guard::counts(st) { guard::slices() } else { Vec::new() },
+        logins: if launch::blocked(st).is_none() { runs.iter().filter_map(|r| r.group.clone()).collect() } else { Vec::new() },
+        resolved: sys::user_id("systemd-resolve"),
     }
-    if !out.interfaces.is_empty() {
-        out.endpoints = net::vpn_endpoints(&out.interfaces);
-        // The VPNs of NetworkManager run below it. They try another server, port or protocol
-        // when one does not answer, so the way is open for them and not for an address.
-        out.services.extend(except::service_group("NetworkManager.service"));
-    }
-    if except::allowed(st) {
-        for r in runs {
-            if r.login { &mut out.logins } else { &mut out.groups }.extend(r.group.clone());
-        }
-    }
-    out
 }
 
 /// DNS, KS and LAN: rebuild the whole nftables table from the state.
 pub fn apply_firewall(st: &State, net: &Net) -> Result<String, String> {
     let conf = conf::load();
-    let pass = pass(st, net, &except::load(&conf).0, &launch::runs());
+    let pass = pass(st, &launch::runs());
     let script = firewall::ruleset(&Plan { st, net, conf: &conf, pass: &pass });
     firewall::apply(&script)?;
     let _ = sys::write_atomic(&sys::p(&format!("{}/rules", state::DIR)), &script);
@@ -194,13 +182,11 @@ pub fn transition(layers: &[Layer], mode: Mode, st: &mut State) -> Vec<Outcome> 
             st.set(l, mode);
             let _ = state::save(st);
         }
-        // SEVER is as closed as SEAL: from there nothing has to be started again. (Asking
-        // for the SAME mode does it all once more, as a repair.)
+        // DNS is the same in SEAL and SEVER: nothing has to be started again. (Asking for the
+        // SAME mode does it all once more, as a repair.)
         let same = from != Mode::Rot && mode == Mode::Sever && from != mode;
         let r = match l {
             Layer::Dns if same && net::dnscrypt_active() => Ok(String::new()),
-            // The watcher moves WARP for the exceptions, and only it.
-            Layer::Tun if mode == Mode::Sever && vpn_at_work(&net::scan()) => Ok(String::new()),
             Layer::Dns => dns(mode, &net).and_then(|_| apply_firewall(st, &net)),
             Layer::Tun => tun(mode),
             Layer::Ks | Layer::Lan => apply_firewall(st, &net),
@@ -244,6 +230,10 @@ pub fn event_for(layers: &[Layer], mode: Mode, outcomes: &[Outcome], whole: bool
             format!("{} ── {place}", mode.state_word())
         };
         let mut body = summary(outcomes);
+        let guarded = conf::load().guarded;
+        if mode == Mode::Sever && !guarded.is_empty() {
+            body += &format!(" · {} only through a tunnel, everything else is free", guarded.join(", ").to_uppercase());
+        }
         if let Some(min) = mode.whole_timer_min() {
             body += &format!(" · seals itself in {min} min");
         }

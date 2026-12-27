@@ -1,19 +1,19 @@
-//! SKIN RUN <program>: one program that goes out beside the tunnel, for as long as it runs.
 //! SKIN LOGIN: a browser for the login page of a cafe or a hotel, with the DNS of the
 //! network and a profile that is thrown away.
 //!
-//! The program runs as the user, but its group belongs to the system (a system service in
-//! the slice of the user): no other program of his can put itself into it. SPINE PANIC
-//! sees and stops it like every program of the user. It starts only after the watcher has
-//! opened the way (GATE), so its first packet is not lost.
+//! It runs as the user, but its group belongs to the system (a system service in the slice of
+//! the user): no other program of his can put itself into it. SPINE PANIC sees and stops it
+//! like every program of the user. It starts only after the watcher has opened the way (GATE),
+//! so its first packet is not lost.
 //!
-//! /run/skin/run/<unit>: "<group>\t<login 0|1>\t<name>"
+//! /run/skin/run/<unit>: "<group>"
 
-use crate::except::{self, Group};
+use crate::guard::{self, Group};
 use crate::facts;
+use crate::model::{Layer, Mode};
 use crate::net;
-use crate::state;
-use crate::sys::{self, p, printable};
+use crate::state::{self, State};
+use crate::sys::{self, p};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,27 +26,23 @@ const PAGE: &str = "http://neverssl.com";
 
 pub struct Run {
     pub unit: String,
-    pub name: String,
-    pub login: bool,
     /// None: it is not running (any more).
     pub group: Option<Group>,
 }
 
-/// Every program started with SKIN RUN. Files of those that ended are removed.
+/// Every browser started with SKIN LOGIN. Files of those that ended are removed.
 pub fn runs() -> Vec<Run> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(p(RUNS)).into_iter().flatten().flatten() {
         let unit = e.file_name().to_string_lossy().into_owned();
         let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-        let f: Vec<&str> = text.trim_end().splitn(3, '\t').collect();
-        let [path, login, name] = f[..] else { continue };
-        let group = except::group(path);
+        let group = guard::group(text.trim_end());
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|t| t.as_secs() > 30);
         if group.is_none() && old {
             done(&unit);
             continue;
         }
-        out.push(Run { unit, name: printable(name), login: login == "1", group });
+        out.push(Run { unit, group });
     }
     out.sort_by(|a, b| a.unit.cmp(&b.unit));
     out
@@ -59,14 +55,14 @@ pub fn done(unit: &str) {
     }
 }
 
-fn is_unit(unit: &str) -> bool {
+pub fn is_unit(unit: &str) -> bool {
     unit.strip_prefix("skin-run-").and_then(|u| u.strip_suffix(".service")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Waits (as root, before the program starts) until the watcher has opened the way.
 pub fn gate(unit: &str) -> i32 {
     for _ in 0..150 {
-        if facts::load().runs.iter().any(|(u, _, open)| u == unit && *open) {
+        if facts::load().logins.iter().any(|(u, open)| u == unit && *open) {
             return 0;
         }
         sys::sleep_ms(100);
@@ -126,51 +122,44 @@ fn find(program: &str, path: &str) -> Option<PathBuf> {
     path.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join(program)).find(|f| good(f))
 }
 
-/// SKIN RUN <program> [arguments], or SKIN LOGIN (`words` is empty). Err: why not.
-pub fn start(words: &[String]) -> Result<i32, String> {
-    let login = words.is_empty();
+/// Why SKIN LOGIN cannot work now: it goes out without a tunnel.
+pub fn blocked(st: &State) -> Option<&'static str> {
+    let sealed = st.mode(Layer::Tun) == Mode::Seal || st.mode(Layer::Ks) == Mode::Seal;
+    sealed.then_some("NEEDS SEVER TUN KS")
+}
+
+/// SKIN LOGIN. Err: why not.
+pub fn start() -> Result<i32, String> {
     let who = caller().ok_or("RUN IT WITH SUDO AS YOUR USER")?;
     let path = who.vars.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_default();
-    let (name, command) = if login {
-        find("firefox", &path).ok_or("NO FIREFOX HERE")?;
-        ("LOGIN".to_string(), vec![own_command().display().to_string(), "LOGIN-PAGE".into()])
-    } else {
-        let file = find(&words[0], &path).ok_or(format!("NO PROGRAM {}", printable(&words[0])))?;
-        let mut all = vec![file.display().to_string()];
-        all.extend_from_slice(&words[1..]);
-        (words[0].rsplit('/').next().unwrap_or("?").to_string(), all)
-    };
+    find("firefox", &path).ok_or("NO FIREFOX HERE")?;
+    let net = net::scan();
+    let servers = net.iface.as_deref().map(net::dns_servers).unwrap_or_default();
+    if servers.is_empty() {
+        return Err("THE NETWORK GIVES NO DNS SERVER".into());
+    }
     let unit = format!("skin-run-{}.service", std::process::id());
     let slice = format!("user-{}.slice", who.uid);
     let own = own_command().display().to_string();
-    let mut args: Vec<String> = ["--quiet", "--wait", "--collect", "--same-dir", "--service-type=exec"].map(String::from).to_vec();
-    args.push(if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !login { "--pty" } else { "--pipe" }.into());
-    args.extend([format!("--unit={unit}"), format!("--uid={}", who.uid), format!("--gid={}", who.gid), format!("--slice={slice}"), format!("--description=SKIN RUN {}", printable(&name))]);
+    let file = format!("{RESOLV}/{unit}");
+    let text: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
+    sys::write_atomic(&p(&file), &text)?;
+    let mut args: Vec<String> = ["--quiet", "--wait", "--collect", "--same-dir", "--service-type=exec", "--pipe"].map(String::from).to_vec();
+    args.extend([format!("--unit={unit}"), format!("--uid={}", who.uid), format!("--gid={}", who.gid), format!("--slice={slice}"), "--description=SKIN LOGIN".to_string()]);
     args.extend(who.vars.iter().map(|(k, v)| format!("--setenv={k}={v}")));
     let mut set = |p: String| args.extend(["-p".to_string(), p]);
     set(format!("ExecStartPre=+{own} GATE {unit}"));
     set(format!("ExecStopPost=+{own} GATE-DONE {unit}"));
-    if login {
-        let net = net::scan();
-        let servers = net.iface.as_deref().map(net::dns_servers).unwrap_or_default();
-        if servers.is_empty() {
-            return Err("THE NETWORK GIVES NO DNS SERVER".into());
-        }
-        let file = format!("{RESOLV}/{unit}");
-        let text: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
-        sys::write_atomic(&p(&file), &text)?;
-        // Names go straight to the network and not through resolved, which encrypts them.
-        set("TemporaryFileSystem=/run/systemd/resolve".into());
-        set(format!("BindReadOnlyPaths={file}:/run/systemd/resolve/stub-resolv.conf {file}:/run/systemd/resolve/resolv.conf"));
-        set("InaccessiblePaths=-/run/nscd".into());
-        set("RuntimeDirectory=skin-login".into());
-        set("RuntimeDirectoryMode=0700".into());
-        set(format!("RuntimeMaxSec={LOGIN_S}"));
-    }
-    args.push("--".into());
-    args.extend(command);
-    sys::write_atomic(&p(&format!("{RUNS}/{unit}")), &format!("user.slice/{slice}/{unit}\t{}\t{}\n", login as u8, printable(&name)))?;
-    state::log(&if login { "SKIN LOGIN".into() } else { format!("SKIN RUN {name}") });
+    // Names go straight to the network and not through resolved, which encrypts them.
+    set("TemporaryFileSystem=/run/systemd/resolve".into());
+    set(format!("BindReadOnlyPaths={file}:/run/systemd/resolve/stub-resolv.conf {file}:/run/systemd/resolve/resolv.conf"));
+    set("InaccessiblePaths=-/run/nscd".into());
+    set("RuntimeDirectory=skin-login".into());
+    set("RuntimeDirectoryMode=0700".into());
+    set(format!("RuntimeMaxSec={LOGIN_S}"));
+    args.extend(["--".to_string(), own, "LOGIN-PAGE".to_string()]);
+    sys::write_atomic(&p(&format!("{RUNS}/{unit}")), &format!("user.slice/{slice}/{unit}\n"))?;
+    state::log("SKIN LOGIN");
     let result = Command::new("systemd-run").args(&args).env_remove("RUNTIME_DIRECTORY").env_remove("STATE_DIRECTORY").status();
     done(&unit);
     result.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("systemd-run: {e}"))

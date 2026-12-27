@@ -1,11 +1,13 @@
 # SKIN: the network membrane of THORNS. Five layers, each in one of three modes:
 #   SEAL   closed (every boot starts here)
-#   SEVER  closed, except what is on the exception list
+#   SEVER  for other VPNs and tools: WARP off, everybody free, and the guarded programs
+#          (Firefox, ...) only through a tunnel
 #   ROT    open, the last resort; all layers together seal themselves after 30 min
 # Layers: DNS, TUNNEL (TUN), KILLSWITCH (KS), LAN, IDENTITY (ID).
 #
-#   skin-watch    (root) keeps the rules in line with the state, moves WARP for the
-#                 exceptions, keeps a way for it (ip rule 733, 734, 7734), watches the tunnel and DNS, writes /run/skin
+#   skin-watch    (root) keeps the rules in line with the state, keeps a way for WARP in
+#                 SEAL (ip rule 733, 734), watches the tunnel and DNS, writes /run/skin
+#   app-guard     (user slice) where the guarded programs run; their wrappers below
 #   skin-notify   (user) turns what happened into notifications
 #   SKIN          state and commands (README.md)
 { config, lib, pkgs, ... }:
@@ -17,8 +19,28 @@ let
   };
   list = lib.types.listOf lib.types.str;
   lines = key: lib.concatMapStrings (v: "${key}=${v}\n");
+
+  # Every way to start a guarded program (menu, link, terminal) looks for its name in PATH
+  # and finds this one first (hiPrio). SKIN puts it into app-guard.slice, waits for the rule
+  # of the firewall and starts the real program, with the PATH as it was.
+  wrappers = pkgs.runCommandLocal "skin-guarded" { } ''
+    mkdir -p $out/bin
+    ${lib.concatStrings (lib.mapAttrsToList (name: g: ''
+      cat > $out/bin/${name} <<'EOF'
+      #!${pkgs.runtimeShell}
+      export SKIN_PATH="$PATH"
+      exec ${skin}/bin/SKIN GUARDED ${lib.escapeShellArg g.app} ${lib.escapeShellArg g.program} "$@"
+      EOF
+      chmod 755 $out/bin/${name}
+    '') cfg.guarded)}
+  '';
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "programs" "skin" "exceptions" ]
+      "In SEVER everything may use the network now, except programs.skin.guarded.")
+  ];
+
   options.programs.skin = {
     enable = lib.mkEnableOption "SKIN, the THORNS network membrane";
 
@@ -34,13 +56,34 @@ in
       '';
     };
 
-    exceptions = lib.mkOption {
-      type = list;
-      default = [ "interface proton0" "app proton.vpn.app.gtk" ];
-      example = [ "interface wg0" "address 192.168.1.40" "address 203.0.113.7 udp 51820" "service x.service" "app org.example.vpn" ];
+    guarded = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
+        options = {
+          program = lib.mkOption {
+            type = lib.types.str;
+            example = "/nix/store/...-firefox/bin/firefox";
+            description = "The real program.";
+          };
+          app = lib.mkOption {
+            type = lib.types.str;
+            default = name;
+            defaultText = lib.literalExpression "name";
+            description = "The name of its .desktop file, without the ending: the desktop knows its windows by it.";
+          };
+        };
+      }));
+      # Both are installed on THORNS (programs/base.nix, apps/extras.nix).
+      default = {
+        firefox.program = "${config.programs.firefox.finalPackage}/bin/firefox";
+        qbittorrent = {
+          program = "${pkgs.qbittorrent}/bin/qbittorrent";
+          app = "org.qbittorrent.qBittorrent";
+        };
+      };
+      defaultText = lib.literalMD "Firefox and qBittorrent";
       description = ''
-        What may pass in SEVER, one per line, written like after `SKIN EXCEPT ADD`.
-        For more on this machine only: `sudo SKIN EXCEPT ADD ...` (no rebuild).
+        Programs that never go out with the real address in SEVER: only through a tunnel,
+        whichever it is. The name is the command. `{ }` guards nobody.
       '';
     };
 
@@ -92,14 +135,15 @@ in
 
   config = lib.mkIf cfg.enable {
     # nftables: for the way out in an emergency, "sudo nft delete table inet skin" (README)
-    environment.systemPackages = [ skin pkgs.nftables ];
+    environment.systemPackages = [ skin pkgs.nftables ]
+      ++ lib.optional (cfg.guarded != { }) (lib.hiPrio wrappers);
 
     environment.etc."skin/skin.conf".text =
       "tunnel=${cfg.tunnel.interface}\n"
       + lines "warp" cfg.tunnel.servers
       + lines "warpcheck" cfg.tunnel.checks
       + lines "dns" cfg.dnsServers
-      + lines "except" cfg.exceptions
+      + lines "guarded" (lib.attrNames cfg.guarded)
       + lines "known" cfg.knownNetworks;
 
     # The root watcher. It loads the rules BEFORE the network comes up (Before=network-pre:
@@ -127,10 +171,16 @@ in
         RuntimeDirectory = "skin";
         RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";
-        # /var/lib/skin: known networks, exceptions, log (kept, not in git)
+        # /var/lib/skin: known networks, log (kept, not in git)
         StateDirectory = "skin";
         StateDirectoryMode = "0755";
       };
+    };
+
+    # Where the guarded programs run. It is there from the login on, so its rule is too.
+    systemd.user.slices.app-guard = {
+      description = "Programs that SKIN guards";
+      wantedBy = [ "default.target" ];
     };
 
     # Notifications for the user: a channel of its own, independent of NERV / SPINE.

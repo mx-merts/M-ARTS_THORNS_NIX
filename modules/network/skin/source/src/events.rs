@@ -2,8 +2,7 @@
 //! something had changed; now the others say so:
 //!   - the kernel (netlink): interfaces, addresses, routes, and the tables of nft
 //!   - NetworkManager (D-Bus): connections and VPNs, before their first packet
-//!   - files (inotify): a command of SKIN, SPINE PANIC, a service or an app of the list that
-//!     starts
+//!   - files (inotify): a command of SKIN, SPINE PANIC, the slice of the guarded programs
 //!
 //! Only THAT something happened is used, never what a message says: the watcher looks for
 //! itself. A lost message costs at most 15 seconds (watch.rs looks anyway).
@@ -37,7 +36,7 @@ impl Why {
 const FILES: [(&str, &[&str]); 5] = [
     ("/run/skin", &["state"]),
     ("/run/skin/run", &[""]),
-    ("/var/lib/skin", &["exceptions", "known"]),
+    ("/var/lib/skin", &["known"]),
     ("/run/spine", &["panic"]),
     ("/run/spine/panic", &["net"]),
 ];

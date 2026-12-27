@@ -5,21 +5,21 @@
 //!
 //! WARP's packets used to look for their way like all others. A VPN that had taken the
 //! default route (or had died and left it behind) took WARP with it, for ever (27 Dec 2026,
-//! in the lab). So while WARP is wanted two groups of rules stand before the others:
+//! in the lab). So in SEAL two groups of rules stand before the others:
 //!    733  root, to the servers of WARP: through the card (table 7733)
-//!    734  in SEAL, a copy of WARP's own rule: everything else into WARP
-//!   7734  the same in SEVER, behind the rules of VPNs like Tailscale (5210 to 5270) that
-//!         carry only their own networks
+//!    734  a copy of WARP's own rule: everything else into WARP
+//! In SEVER and ROT the way belongs to whoever wants it, and SKIN touches no rule and no route.
 //! What may leave is still decided by the firewall alone.
 
 use crate::conf::{Cidr, Conf};
-use crate::model::Mode;
 use crate::net::Net;
 use crate::sys;
 
 const TABLE: &str = "7733";
 const OWN: &str = "733";
-const COPY: [&str; 2] = ["734", "7734"];
+const COPY: &str = "734";
+/// The copy of 0.3.2 in SEVER: only taken away.
+const OLD: &str = "7734";
 /// An address that is nobody's special case (a.root-servers.net). Nothing is sent to it.
 const FAR: [(&str, &str); 2] = [("-4", "198.41.0.4"), ("-6", "2001:503:ba3e::2:30")];
 
@@ -126,38 +126,20 @@ fn rule(line: &str) -> Option<(&str, String, &str)> {
     (plain(rest)).then(|| (pref, words(which), table))
 }
 
-/// Is WARP wanted, and with nothing beside it?
-#[derive(Clone, Copy, PartialEq)]
-pub enum Pin {
-    Off,
-    Sever,
-    Seal,
-}
-
-/// By the mode of the TUNNEL layer.
-pub fn wanted(tun: Mode) -> Pin {
-    match tun {
-        Mode::Seal => Pin::Seal,
-        Mode::Sever => Pin::Sever,
-        Mode::Rot => Pin::Off,
-    }
-}
-
 /// What has to be told to `ip`: from the rules and the route that are there to those that
 /// should be. Empty: nothing to do.
-fn script(pin: Pin, rules: &str, route: Option<&Route>, dev: Option<&str>, gw: Option<&str>, tables: &[String], servers: &[String]) -> String {
+fn script(on: bool, rules: &str, route: Option<&Route>, dev: Option<&str>, gw: Option<&str>, tables: &[String], servers: &[String]) -> String {
     let have: Vec<(&str, String, &str)> = rules.lines().filter_map(rule).collect();
-    let ours = |p: &str| p == OWN || COPY.contains(&p);
-    let (on, copy) = (pin != Pin::Off, if pin == Pin::Seal { COPY[0] } else { COPY[1] });
+    let ours = |p: &str| [OWN, COPY, OLD].contains(&p);
     let way = dev.zip(gw).filter(|_| on);
     let mut want: Vec<(&str, String, &str)> = Vec::new();
     if way.is_some() {
         want.extend(servers.iter().map(|s| (OWN, format!("from all to {s} uidrange 0-0"), TABLE)));
     }
     if on {
-        let theirs: Vec<_> = have.iter().filter(|(p, _, t)| !ours(p) && tables.iter().any(|x| x == t)).map(|(_, w, t)| (copy, w.clone(), *t)).collect();
+        let theirs: Vec<_> = have.iter().filter(|(p, _, t)| !ours(p) && tables.iter().any(|x| x == t)).map(|(_, w, t)| (COPY, w.clone(), *t)).collect();
         // While WARP connects its rule is not there: the copy waits for it.
-        want.extend(if theirs.is_empty() { have.iter().filter(|(p, ..)| COPY.contains(p)).map(|(_, w, t)| (copy, w.clone(), *t)).collect() } else { theirs });
+        want.extend(if theirs.is_empty() { have.iter().filter(|(p, ..)| *p == COPY).cloned().collect() } else { theirs });
     }
     let mut out = String::new();
     let right = route.is_some_and(|r| Some(r.dev.as_str()) == dev && r.via.as_deref() == gw);
@@ -175,13 +157,13 @@ fn script(pin: Pin, rules: &str, route: Option<&Route>, dev: Option<&str>, gw: O
     out
 }
 
-/// Gives WARP its own way, or takes it back (Off): a VPN that stands or starts, and ROT.
-pub fn pin(pin: Pin, net: &Net, conf: &Conf) {
+/// Gives WARP its own way (SEAL), or takes it back.
+pub fn pin(on: bool, net: &Net, conf: &Conf) {
     let servers = |v6: bool| conf.warp.iter().chain(&conf.warpcheck).filter(|c| c.v6 == v6).map(|c| c.to_string()).collect::<Vec<_>>();
     for (family, gw, tables, v6) in [("-4", &net.gw4, &net.tables4, false), ("-6", &net.gw6, &net.tables6, true)] {
         let Ok(rules) = sys::run("ip", &[family, "rule", "show"], 3) else { continue };
         let there = parse(&sys::run("ip", &[family, "route", "show", "table", TABLE], 3).unwrap_or_default());
-        let text = script(pin, &rules, there.first(), net.iface.as_deref(), gw.as_deref(), tables, &servers(v6));
+        let text = script(on, &rules, there.first(), net.iface.as_deref(), gw.as_deref(), tables, &servers(v6));
         if !text.is_empty() {
             let _ = sys::run_input("ip", &[family, "-force", "-batch", "-"], Some(&text), 5);
         }
@@ -208,25 +190,25 @@ mod tests {
 
     const RULES: &str = "0:\tfrom all lookup local\n32764:\tfrom all lookup main suppress_prefixlength 0\n32765:\tnot from all fwmark 0x100cf lookup 65743\n32765:\tnot from all fwmark 0xca6c lookup 51820\n32766:\tfrom all lookup main\n";
 
-    fn step(pin: Pin, rules: &str, route: Option<&Route>, gw: Option<&str>) -> String {
-        script(pin, rules, route, Some("enp4s0"), gw, &["65743".into()], &["162.159.198.0/24".into()])
+    fn step(on: bool, rules: &str, route: Option<&Route>, gw: Option<&str>) -> String {
+        script(on, rules, route, Some("enp4s0"), gw, &["65743".into()], &["162.159.198.0/24".into()])
     }
 
     #[test]
     fn warp_gets_a_way_of_its_own_and_gives_it_back() {
-        let first = step(Pin::Seal, RULES, None, Some("192.168.0.1"));
+        let first = step(true, RULES, None, Some("192.168.0.1"));
         assert_eq!(first, "route replace default via 192.168.0.1 dev enp4s0 table 7733\nrule add pref 733 from all to 162.159.198.0/24 uidrange 0-0 lookup 7733\nrule add pref 734 not from all fwmark 0x100cf lookup 65743\n");
         let route = |gw: &str| Route { to: "default".into(), dev: "enp4s0".into(), via: Some(gw.into()), table: None };
         let ours = "733:\tfrom all to 162.159.198.0/24 uidrange 0-0 lookup 7733\n734:\tnot from all fwmark 0x100cf lookup 65743\n";
         let now = format!("{ours}{RULES}");
-        assert_eq!(step(Pin::Seal, &now, Some(&route("192.168.0.1")), Some("192.168.0.1")), "", "nothing twice");
-        assert_eq!(step(Pin::Seal, &now, Some(&route("192.168.0.1")), Some("10.0.0.1")), "route replace default via 10.0.0.1 dev enp4s0 table 7733\n", "another network");
-        assert_eq!(step(Pin::Seal, ours, Some(&route("192.168.0.1")), Some("192.168.0.1")), "", "WARP connects again: its rule is gone, the copy waits");
-        let off = step(Pin::Off, &now, Some(&route("192.168.0.1")), Some("192.168.0.1"));
+        assert_eq!(step(true, &now, Some(&route("192.168.0.1")), Some("192.168.0.1")), "", "nothing twice");
+        assert_eq!(step(true, &now, Some(&route("192.168.0.1")), Some("10.0.0.1")), "route replace default via 10.0.0.1 dev enp4s0 table 7733\n", "another network");
+        assert_eq!(step(true, ours, Some(&route("192.168.0.1")), Some("192.168.0.1")), "", "WARP connects again: its rule is gone, the copy waits");
+        let off = step(false, &now, Some(&route("192.168.0.1")), Some("192.168.0.1"));
         assert_eq!(off, "route flush table 7733\nrule del pref 733 from all to 162.159.198.0/24 uidrange 0-0 lookup 7733\nrule del pref 734 not from all fwmark 0x100cf lookup 65743\n");
-        assert_eq!(step(Pin::Off, RULES, None, None), "");
-        assert_eq!(step(Pin::Sever, &now, Some(&route("192.168.0.1")), Some("192.168.0.1")), "rule del pref 734 not from all fwmark 0x100cf lookup 65743\nrule add pref 7734 not from all fwmark 0x100cf lookup 65743\n");
-        assert!(!step(Pin::Seal, RULES, None, None).contains("pref 733"), "no gateway, no way");
+        assert_eq!(step(false, RULES, None, None), "");
+        assert_eq!(step(false, "7734:\tnot from all fwmark 0x100cf lookup 65743\n", None, None), "rule del pref 7734 not from all fwmark 0x100cf lookup 65743\n", "left behind by 0.3.2");
+        assert!(!step(true, RULES, None, None).contains("pref 733"), "no gateway, no way");
         assert!(rule("5:\tfrom all iif a;b lookup 7").is_none());
     }
 }

@@ -206,6 +206,12 @@ pub fn user_name(uid: u32) -> String {
     found.map(|f| printable(f[0])).unwrap_or_else(|| uid.to_string())
 }
 
+/// The number of a user, if there is one of that name.
+pub fn user_id(name: &str) -> Option<u32> {
+    let all = fs::read_to_string(p("/etc/passwd")).unwrap_or_default();
+    all.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name)?.get(2)?.parse().ok()
+}
+
 /// Tells systemd the service is ready (Type=notify). Silent if not started
 /// by systemd. Abstract sockets start with '@'.
 pub fn notify_ready() {

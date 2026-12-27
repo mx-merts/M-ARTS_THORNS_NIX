@@ -70,8 +70,8 @@ pub struct Conf {
     /// The encrypted DNS servers.
     pub dns: Vec<Cidr>,
     pub known: Vec<String>,
-    /// Exceptions set in Nix (except.rs).
-    pub except: Vec<String>,
+    /// Programs that only go through a tunnel (guard.rs): "firefox".
+    pub guarded: Vec<String>,
     /// Lines that make no sense.
     pub bad: Vec<String>,
 }
@@ -107,8 +107,8 @@ pub fn parse(text: &str) -> Conf {
                 c.known.push(value.into());
                 true
             }
-            "except" if !value.is_empty() => {
-                c.except.push(value.into());
+            "guarded" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)) => {
+                c.guarded.push(value.into());
                 true
             }
             _ => false,
@@ -143,9 +143,9 @@ mod tests {
 
     #[test]
     fn a_bad_line_is_left_out_and_shown() {
-        let c = parse("# x\ntunnel=CloudflareWARP\nwarp=162.159.198.2\nwarp=162.159.198.0/24\nwarp=162.159.198.9\nwarp=1.2.3.4 } accept\ndns=9.9.9.9\ndns=9.9.9.0/24\nwarpcheck=104.24.0.1\nknown=My Home=5G\ntunnel=a\"b\nnonsense\nexcept=interface proton0\n");
+        let c = parse("# x\ntunnel=CloudflareWARP\nwarp=162.159.198.2\nwarp=162.159.198.0/24\nwarp=162.159.198.9\nwarp=1.2.3.4 } accept\ndns=9.9.9.9\ndns=9.9.9.0/24\nwarpcheck=104.24.0.1\nknown=My Home=5G\ntunnel=a\"b\nnonsense\nguarded=firefox\nguarded=a/b\n");
         assert_eq!((c.tunnel.as_str(), c.warp.len(), c.warp[0].to_string().as_str()), ("CloudflareWARP", 1, "162.159.198.0/24"));
-        assert_eq!((c.dns.len(), c.warpcheck.len(), c.known[0].as_str(), c.except.len()), (1, 1, "My Home=5G", 1));
-        assert_eq!(c.bad, ["warp=1.2.3.4 } accept", "dns=9.9.9.0/24", "tunnel=a\"b", "nonsense"]);
+        assert_eq!((c.dns.len(), c.warpcheck.len(), c.known[0].as_str(), c.guarded.len()), (1, 1, "My Home=5G", 1));
+        assert_eq!(c.bad, ["warp=1.2.3.4 } accept", "dns=9.9.9.0/24", "tunnel=a\"b", "nonsense", "guarded=a/b"]);
     }
 }
