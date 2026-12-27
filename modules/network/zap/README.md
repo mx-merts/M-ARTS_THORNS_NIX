@@ -45,6 +45,9 @@ SKIN already lets WARP's servers out in SEAL, so the kill switch never opens.
    network is tried.
 3. WARP over TCP with one strategy after the other, until 3 to 7 open the tunnel.
 
+"Connected" is not enough for ZAP: it fetches 1 MB through the tunnel, because some blockers let
+a connection begin and freeze it after 16 KB. If the first server refuses, two others are asked.
+
 Found, it goes into the book as `warp`. `sudo ZAP ON` then connects WARP through it and, if that
 needs it, closes SKIN around the tunnel. The strategy that works moves to the top.
 
@@ -162,4 +165,4 @@ cat /var/lib/zap/report             # the last ZAP REPORT
 | `source/src/screen.rs`, `tui.rs`, `paint.rs` | screens, live screen, colors |
 | `source/src/sys.rs` | files, commands with a time limit, time |
 
-Tests: `cd source && cargo test` (40 tests).
+Tests: `cd source && cargo test` (41 tests).

@@ -75,7 +75,16 @@ pub fn close(pt: &Paint) -> Result<bool, String> {
     done.map(|_| true)
 }
 
-/// The same after a search or a test, where nobody asks what to do next.
+/// WARP was asked to connect again: until it stands, so that nobody finds the internet closed.
+pub fn wait_for_warp(pt: &Paint) {
+    if comes(10) {
+        seen();
+    } else {
+        note(pt, Role::Warn, "WARP DOES NOT STAND YET. SKIN GOES ON TRYING");
+    }
+}
+
+/// `close` after a search or a test, where nobody asks what to do next.
 pub fn close_again(pt: &Paint) -> Result<(), String> {
     if !close(pt)? {
         note(pt, Role::Warn, "SEALED. WARP DOES NOT STAND YET: NO INTERNET UNTIL IT DOES");

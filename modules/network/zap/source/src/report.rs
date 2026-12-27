@@ -9,7 +9,7 @@ use crate::find::{self, STOP};
 use crate::hunt;
 use crate::paint::{pad, Paint, Role, VERSION};
 use crate::skin;
-use crate::switch::{agreed, close_again, free, note};
+use crate::switch::{agreed, close_again, free, note, wait_for_warp};
 use crate::sys::{self, p};
 use crate::warp::{self, NAME, USUAL};
 use std::net::Ipv4Addr;
@@ -149,6 +149,10 @@ pub fn run(pt: &Paint) -> Result<(), String> {
         r.text += &format!("\n{last}\n");
     }
     sys::write_atomic(&p(FILE), &r.text)?;
+    // It was up before, and it was taken down for the first part.
+    if was_up {
+        wait_for_warp(pt);
+    }
     println!();
     note(pt, Role::Good, &format!("ALL OF IT, WITH THE LAST ZAP FIND WARP: cat {FILE}"));
     trouble.map_or(Ok(()), Err)

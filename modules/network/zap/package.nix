@@ -17,7 +17,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "zap";
-  version = "0.2.0";
+  version = "0.2.1";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
@@ -43,7 +43,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "ZAP-0.2.0: gets WARP and single sites through a network that blocks them (zapret2)";
+    description = "ZAP-0.2.1: gets WARP and single sites through a network that blocks them (zapret2)";
     homepage = "https://github.com/mx-merts/M-ARTS_THORNS_NIX";
     license = licenses.cc-by-nc-sa-40;
     mainProgram = "ZAP";

@@ -35,6 +35,14 @@ pub const ITSELF_S: u64 = 20;
 /// rest may just be a slow network).
 const FILE_KB: u64 = 1000;
 const FROZEN_KB: u64 = 100;
+/// Where that comes from. The first one refuses now and then (403 through the tunnel, 27 Dec
+/// 2026), and a refusal is too short to say anything: then the next one is asked. The others are
+/// files that stay where they are.
+const FILES: [&str; 3] = [
+    "https://speed.cloudflare.com/__down?bytes=1000000",
+    "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz",
+    "https://releases.nixos.org/nix/nix-2.24.9/nix-2.24.9-x86_64-linux.tar.xz",
+];
 
 fn cli(args: &[&str]) -> Result<String, String> {
     let all: Vec<&str> = ["--accept-tos"].iter().chain(args).copied().collect();
@@ -353,19 +361,52 @@ fn carries() -> Result<(), String> {
     Err(format!("CONNECTED, BUT NOTHING GOES THROUGH  {}", sys::printable(said)))
 }
 
-/// A frozen connection is given up after four seconds, a slow one may take twelve.
-fn flows() -> Result<(), String> {
-    let url = format!("https://speed.cloudflare.com/__down?bytes={}", FILE_KB * 1000);
-    let (_, out, _) = sys::said("curl", &["-q", "-sS", "--noproxy", "*", "--max-time", "12", "--speed-limit", "1000", "--speed-time", "4", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", &url], None, 15)?;
-    read_flow(&out)
+/// What came back for one of the FILES.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flow {
+    Good,
+    Frozen(u64),
+    /// Another answer: it came through the tunnel, but it was too short to freeze.
+    Refused,
+    Nothing,
 }
 
-fn read_flow(out: &str) -> Result<(), String> {
+/// A frozen connection is given up after four seconds, a slow one may take twelve.
+fn flows() -> Result<(), String> {
+    let range = format!("0-{}", FILE_KB * 1000 - 1);
+    judge(FILES.iter().map(|url| {
+        let args = ["-q", "-sS", "--noproxy", "*", "--max-time", "12", "--speed-limit", "1000", "--speed-time", "4", "-r", &range, "-o", "/dev/null", "-w", "%{http_code} %{size_download}", url];
+        sys::said("curl", &args, None, 15).map_or(Flow::Nothing, |(_, out, _)| read_flow(&out))
+    }))
+}
+
+/// The first one that says something counts. Nothing at all from the first: the tunnel is dead.
+/// Nothing after a refusal may be the fault of that one server, so the last one decides.
+fn judge(answers: impl Iterator<Item = Flow>) -> Result<(), String> {
+    let nothing = || Err("CONNECTED, BUT NOTHING COMES BACK".into());
+    let mut last = Flow::Nothing;
+    for (i, flow) in answers.enumerate() {
+        match flow {
+            Flow::Good => return Ok(()),
+            Flow::Frozen(kb) => return Err(format!("FREEZES AFTER {kb} KB")),
+            Flow::Nothing if i == 0 => return nothing(),
+            Flow::Refused | Flow::Nothing => last = flow,
+        }
+        if STOP.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    // Refused by all: nobody could measure it, but answers did come.
+    if last == Flow::Nothing { nothing() } else { Ok(()) }
+}
+
+fn read_flow(out: &str) -> Flow {
     match out.trim().split_once(' ').map(|(c, n)| (c, n.parse::<u64>().unwrap_or(0) / 1000)) {
-        Some(("200", kb)) if kb < FROZEN_KB => Err(format!("FREEZES AFTER {kb} KB")),
-        Some(("000", _)) | None => Err("CONNECTED, BUT NOTHING COMES BACK".into()),
-        // Another answer (too many questions): it came through the tunnel, so that stands.
-        _ => Ok(()),
+        // 206: the part that was asked for.
+        Some(("200" | "206", kb)) if kb < FROZEN_KB => Flow::Frozen(kb),
+        Some(("200" | "206", _)) => Flow::Good,
+        Some(("000", _)) | None => Flow::Nothing,
+        _ => Flow::Refused,
     }
 }
 
@@ -453,11 +494,21 @@ mod tests {
 
     #[test]
     fn a_tunnel_that_freezes_is_none() {
-        assert_eq!(read_flow("200 1000000"), Ok(()));
-        assert_eq!(read_flow("200 16384"), Err("FREEZES AFTER 16 KB".into()));
-        assert_eq!(read_flow("200 400000"), Ok(()), "slow, but it flows");
-        assert_eq!(read_flow("429 0"), Ok(()));
-        assert!(read_flow("000 0").is_err() && read_flow("").is_err());
+        assert_eq!((read_flow("200 1000000"), read_flow("206 1000000")), (Flow::Good, Flow::Good));
+        assert_eq!((read_flow("200 16384"), read_flow("206 16384")), (Flow::Frozen(16), Flow::Frozen(16)));
+        assert_eq!(read_flow("200 400000"), Flow::Good, "slow, but it flows");
+        assert_eq!((read_flow("403 4693"), read_flow("429 0")), (Flow::Refused, Flow::Refused));
+        assert_eq!((read_flow("000 0"), read_flow("")), (Flow::Nothing, Flow::Nothing));
+    }
+
+    #[test]
+    fn a_refusal_says_nothing_about_the_tunnel() {
+        let of = |all: &[Flow]| judge(all.iter().copied());
+        assert!(of(&[Flow::Refused, Flow::Good]).is_ok() && of(&[Flow::Refused, Flow::Nothing, Flow::Good]).is_ok());
+        assert_eq!(of(&[Flow::Refused, Flow::Frozen(16)]), Err("FREEZES AFTER 16 KB".into()));
+        // The others are not asked when the first one is silent.
+        assert!(of(&[Flow::Nothing, Flow::Good]).is_err() && of(&[Flow::Refused, Flow::Nothing, Flow::Nothing]).is_err());
+        assert!(of(&[Flow::Refused; 3]).is_ok());
     }
 
     #[test]
