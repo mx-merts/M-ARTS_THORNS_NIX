@@ -28,6 +28,17 @@ extern "C" fn stop(_: i32) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+/// From here on Ctrl+C, a closed window or a shutdown only sets STOP: what was changed for the
+/// moment has to be put back first.
+pub fn catch() {
+    // SAFETY: the handler only sets a flag.
+    unsafe {
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, stop as extern "C" fn(i32) as usize);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Now {
     #[default]
@@ -132,12 +143,7 @@ pub fn search(site: &Site, deep: bool, mut show: impl FnMut(&Search, u64)) -> Re
     sys::write_atomic(&p(&format!("{DIR}/config")), "")?;
     sys::write_atomic(&p(&format!("{DIR}/list")), &book::list_file(&book::short_list()))?;
     let mut log = std::fs::File::create(p(&format!("{DIR}/find.log"))).map_err(|e| e.to_string())?;
-    // SAFETY: the handler only sets a flag.
-    unsafe {
-        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(s, stop as extern "C" fn(i32) as usize);
-        }
-    }
+    catch();
     let mut child = Command::new("blockcheck2")
         .envs(settings(&site.host, deep))
         .stdin(Stdio::null())

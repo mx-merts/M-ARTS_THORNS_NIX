@@ -7,11 +7,20 @@
 //! zapret2 has no such book of its own, only arguments. All strategies of a site go into one
 //! profile under "circular", an orchestrator of zapret2: it begins with the first one and takes
 //! the next when the site failed three times within a minute.
+//!
+//! One entry is no site: "site warp 162.159.198.2 ...", WARP itself and its address (warp.rs).
+//! Its profile goes by address and has only the first strategy: whether one works shows not in
+//! the packets but in the tunnel, so ZAP ON looks, and moves the one that works to the top.
 
 use crate::site::is_host;
 use crate::sys::{self, p};
+use std::net::Ipv4Addr;
 
 const PATH: &str = "/var/lib/zap/book";
+/// The name of WARP in the book. No site can have it: it has no dot.
+pub const WARP: &str = "warp";
+/// A strategy that changes nothing: WARP over TCP was enough.
+const PLAIN: &str = "plain";
 /// That many are looked for. Fewer than FEW are taken as well, but the screen says so.
 pub const MOST: usize = 7;
 pub const FEW: usize = 3;
@@ -41,6 +50,10 @@ impl Strategy {
         steps.filter(|s| !s.is_empty()).map(Strategy)
     }
 
+    pub fn plain() -> Strategy {
+        Strategy(Vec::new())
+    }
+
     /// The same functions: probably the same trick.
     pub fn kind(&self) -> String {
         self.0.iter().map(|s| s.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(" + ")
@@ -48,12 +61,12 @@ impl Strategy {
 
     /// For the screen.
     pub fn short(&self) -> String {
-        self.0.join(" + ")
+        if self.0.is_empty() { "TCP IS ENOUGH".into() } else { self.0.join(" + ") }
     }
 
     /// The way blockcheck2 and the book write it.
     pub fn text(&self) -> String {
-        self.0.iter().map(|s| format!("{STEP}{s}")).collect::<Vec<_>>().join(" ")
+        if self.0.is_empty() { PLAIN.into() } else { self.0.iter().map(|s| format!("{STEP}{s}")).collect::<Vec<_>>().join(" ") }
     }
 
     /// As number `n` under "circular".
@@ -81,6 +94,18 @@ pub struct Entry {
     pub strategies: Vec<Strategy>,
 }
 
+impl Entry {
+    /// The address of WARP, if this is the entry of WARP.
+    pub fn warp(&self) -> Option<Ipv4Addr> {
+        if self.name == WARP { self.host.parse().ok() } else { None }
+    }
+}
+
+/// Only an address of the network that SKIN lets out (skin/default.nix, consumer MASQUE).
+fn is_warp(name: &str, host: &str) -> bool {
+    name == WARP && host.parse::<Ipv4Addr>().is_ok_and(|a| a.octets()[..3] == [162, 159, 198])
+}
+
 fn parse(text: &str) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     // Lines below a site that nobody understands belong to nobody.
@@ -90,7 +115,7 @@ fn parse(text: &str) -> Vec<Entry> {
         if words.first() == Some(&"site") {
             open = false;
             if let ["site", name, host, found, checked, opens] = words[..] {
-                if is_host(name) && is_host(host) && out.iter().all(|e| e.name != name) {
+                if (is_warp(name, host) || is_host(name) && is_host(host)) && out.iter().all(|e| e.name != name) {
                     let opens = match opens {
                         "1" => Some(true),
                         "0" => Some(false),
@@ -100,10 +125,9 @@ fn parse(text: &str) -> Vec<Entry> {
                     open = true;
                 }
             }
-        } else if let (true, Some(s), Some(e)) = (open, Strategy::parse(line), out.last_mut()) {
-            if e.strategies.len() < MOST {
-                e.strategies.push(s);
-            }
+        } else if let (true, Some(e)) = (open, out.last_mut()) {
+            let s = if e.name == WARP && line.trim() == PLAIN { Some(Strategy::plain()) } else { Strategy::parse(line) };
+            e.strategies.extend(s.filter(|_| e.strategies.len() < MOST));
         }
     }
     out.retain(|e| !e.strategies.is_empty());
@@ -136,12 +160,27 @@ pub fn put(book: &mut Vec<Entry>, new: Entry) {
     }
 }
 
+/// The profile of WARP: its own connection, to `nets` (the servers of WARP in the list of SKIN).
+/// "-d10": after the first packets nothing is looked at any more, it is one connection for all.
+pub fn warp_profile(nets: &[String], s: &Strategy) -> Vec<String> {
+    let mut out = vec![format!("--name={WARP}"), "--filter-tcp=443".into(), format!("--ipset-ip={}", nets.join(","))];
+    if !s.0.is_empty() {
+        out.extend(["--out-range=-d10".into(), PAYLOAD.to_string()]);
+        out.extend(s.0.iter().map(|s| format!("{STEP}{s}")));
+    }
+    out
+}
+
 /// The part of the arguments of nfqws2 that is the book: one profile for each site. Whatever
-/// belongs to no site of the book passes unchanged.
-pub fn arguments(book: &[Entry]) -> Vec<String> {
+/// belongs to no site of the book passes unchanged. `nets`: see warp_profile.
+pub fn arguments(book: &[Entry], nets: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // Goes by address, so it does not get in the way of the others.
+    if let Some(s) = book.iter().find(|e| e.name == WARP).and_then(|e| e.strategies.first()) {
+        out = warp_profile(nets, s);
+    }
     // The first profile that fits is taken: "cdn.example.org" has to stand before "example.org".
-    let mut sites: Vec<&Entry> = book.iter().collect();
+    let mut sites: Vec<&Entry> = book.iter().filter(|e| e.name != WARP).collect();
     sites.sort_by_key(|e| std::cmp::Reverse(e.name.split('.').count()));
     for e in sites {
         if !out.is_empty() {
@@ -163,9 +202,25 @@ pub fn arguments(book: &[Entry]) -> Vec<String> {
     out
 }
 
+fn read_list(text: &str) -> Vec<Strategy> {
+    text.lines().filter(|l| !l.starts_with('#')).filter_map(Strategy::parse).collect()
+}
+
 /// The short list of ZAP FIND, in the form that blockcheck2 reads.
 pub fn short_list() -> Vec<Strategy> {
-    include_str!("../strategies.txt").lines().filter(|l| !l.starts_with('#')).filter_map(Strategy::parse).collect()
+    read_list(include_str!("../strategies.txt"))
+}
+
+/// The strategies that are there for WARP.
+pub fn own_list() -> Vec<Strategy> {
+    read_list(include_str!("../warp.txt"))
+}
+
+/// What ZAP FIND WARP tries: its own list, then the short one.
+pub fn warp_list() -> Vec<Strategy> {
+    let mut all = own_list();
+    all.extend(short_list());
+    all
 }
 
 pub fn list_file(list: &[Strategy]) -> String {
@@ -186,6 +241,9 @@ mod tests {
         let list = short_list();
         assert_eq!((lines, list.len()), (48, 48));
         assert!(list.iter().enumerate().all(|(i, s)| !list[..i].contains(s)));
+        let warp = include_str!("../warp.txt").lines().filter(|l| !l.starts_with('#')).count();
+        assert_eq!((warp, own_list().len(), warp_list().len()), (12, 12, 60));
+        assert!(warp_list().iter().enumerate().all(|(i, s)| !warp_list()[..i].contains(s)));
         // The first ones that work should be of different kinds.
         let mut kinds: Vec<String> = list[..8].iter().map(Strategy::kind).collect();
         kinds.sort();
@@ -227,6 +285,25 @@ mod tests {
     }
 
     #[test]
+    fn warp_has_a_place_of_its_own_in_the_book() {
+        let text = "site warp 162.159.198.27 5 0 -\n--lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6\n--lua-desync=multisplit:pos=1\nsite a.test a.test 5 0 -\n--lua-desync=multisplit:pos=2\n";
+        let book = parse(text);
+        assert_eq!((format(&book).as_str(), book[0].warp(), book[1].warp()), (text, Some(Ipv4Addr::new(162, 159, 198, 27)), None));
+        let nets = ["162.159.192.0/24".to_string(), "162.159.198.0/24".into()];
+        assert_eq!(
+            arguments(&book, &nets).join(" ").split(" --new ").collect::<Vec<_>>()[0],
+            "--name=warp --filter-tcp=443 --ipset-ip=162.159.192.0/24,162.159.198.0/24 --out-range=-d10 --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6",
+            "only the first one, and not under circular"
+        );
+        assert_eq!(arguments(&book, &nets).iter().filter(|w| *w == "--new").count(), 1);
+        // Over TCP alone: nothing is changed, but nfqws2 has something to do.
+        let plain = parse("site warp 162.159.198.2 5 0 1\nplain\n");
+        assert_eq!((format(&plain).as_str(), arguments(&plain, &nets).join(" ").as_str()), ("site warp 162.159.198.2 5 0 1\nplain\n", "--name=warp --filter-tcp=443 --ipset-ip=162.159.192.0/24,162.159.198.0/24"));
+        // Not to anywhere else, and no site is "plain".
+        assert!(parse("site warp 1.2.3.4 5 0 1\nplain\nsite a.test a.test 5 0 1\nplain\nsite x.test 162.159.198.2 5 0 1\n--lua-desync=multisplit:pos=1\n").is_empty());
+    }
+
+    #[test]
     fn a_new_search_replaces_the_old_strategies() {
         let mut book = vec![entry("a.test", &["--lua-desync=multisplit:pos=1"]), entry("b.test", &["--lua-desync=multisplit:pos=1"])];
         put(&mut book, entry("a.test", &["--lua-desync=multidisorder:pos=2"]));
@@ -236,11 +313,11 @@ mod tests {
 
     #[test]
     fn every_site_has_its_own_profile_and_the_narrow_one_comes_first() {
-        let a = arguments(&[entry("example.org", &["--lua-desync=fake:blob=0x00000000 --lua-desync=multisplit:pos=1", "--lua-desync=multidisorder:pos=2"]), entry("cdn.example.org", &["--lua-desync=multisplit:pos=1"])]);
+        let a = arguments(&[entry("example.org", &["--lua-desync=fake:blob=0x00000000 --lua-desync=multisplit:pos=1", "--lua-desync=multidisorder:pos=2"]), entry("cdn.example.org", &["--lua-desync=multisplit:pos=1"])], &[]);
         let text = a.join(" ");
         assert_eq!(a.iter().filter(|w| *w == "--new").count(), 1);
         assert!(text.starts_with("--name=cdn.example.org --filter-tcp=443 --filter-l7=tls --hostlist-domains=cdn.example.org "));
         assert!(text.ends_with("--lua-desync=circular:inseq=1000 --in-range=x --payload=tls_client_hello --lua-desync=fake:blob=0x00000000:strategy=1 --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multidisorder:pos=2:strategy=2"));
-        assert!(arguments(&[]).is_empty());
+        assert!(arguments(&[], &[]).is_empty());
     }
 }

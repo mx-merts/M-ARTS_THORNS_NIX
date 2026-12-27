@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -78,6 +79,18 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<Lock>, String> {
     }
 }
 
+/// The same, but waits for it `secs` seconds. None: still held, or no lock to be had.
+pub fn wait_lock(path: &Path, secs: u64) -> Option<Lock> {
+    let start = Instant::now();
+    loop {
+        match try_lock_exclusive(path) {
+            Ok(Some(l)) => return Some(l),
+            Ok(None) if start.elapsed() < Duration::from_secs(secs) => sleep_ms(50),
+            _ => return None,
+        }
+    }
+}
+
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
@@ -91,8 +104,22 @@ pub fn run(cmd: &str, args: &[&str], secs: u64) -> Result<String, String> {
 
 /// Same as `run`, with text fed to the command's stdin (nft -f -).
 pub fn run_input(cmd: &str, args: &[&str], input: Option<&str>, secs: u64) -> Result<String, String> {
+    let (good, stdout, err) = said(cmd, args, input, secs)?;
+    if good {
+        Ok(stdout)
+    } else {
+        let err = err.trim().lines().last().unwrap_or("").to_string();
+        Err(if err.is_empty() { format!("{cmd} failed") } else { err })
+    }
+}
+
+/// What a command said, even if it failed: (did it work, stdout, stderr).
+pub fn said(cmd: &str, args: &[&str], input: Option<&str>, secs: u64) -> Result<(bool, String, String), String> {
     let mut child = Command::new(cmd)
         .args(args)
+        // Ctrl+C is for ZAP alone: SKIN in the middle of its work, or the step that gives a
+        // setting back, has to come to its end.
+        .process_group(0)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -126,13 +153,8 @@ pub fn run_input(cmd: &str, args: &[&str], input: Option<&str>, secs: u64) -> Re
             Err(e) => return Err(e.to_string()),
         }
     };
-    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    if status.success() {
-        Ok(stdout)
-    } else {
-        let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).trim().lines().last().unwrap_or("").to_string();
-        Err(if err.is_empty() { format!("{cmd} failed") } else { err })
-    }
+    let text = |t: thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&t.join().unwrap_or_default()).into_owned();
+    Ok((status.success(), text(out), text(err)))
 }
 
 pub fn sleep_ms(ms: u64) {

@@ -1,0 +1,21 @@
+# What ZAP FIND WARP tries before the short list (strategies.txt), for the connection of WARP
+# itself: MASQUE over HTTP/2, TCP 443. Whoever blocks WARP looks for more than its name, so the
+# decoys come first that are no TLS at all: the blocker takes the connection for something else
+# and lets it go. The first three (a question of STUN or a request of HTTP, with an old time
+# stamp or a wrong number) opened WARP at a provider in October 2026, where every TLS decoy
+# failed and mere cuts let TLS through but not WARP:
+# https://github.com/cellphoneshawty/zapret2-warp-r6-fix (README, warp-strategies.txt).
+#
+# "stun2" and "stun" are two questions of STUN (run.rs); the other names are built into nfqws2.
+--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=6
+--lua-desync=fake:blob=stun2:tcp_seq=-10000:tcp_ack=-66000:repeats=6
+--lua-desync=fake:blob=fake_default_http:tcp_ts=-600000:repeats=6
+--lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6
+--lua-desync=fake:blob=stun:tcp_seq=-10000:tcp_ack=-66000:repeats=6
+--lua-desync=fake:blob=stun:tcp_md5:repeats=6
+--lua-desync=fake:blob=fake_default_http:tcp_seq=-10000:tcp_ack=-66000:repeats=6
+--lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6 --lua-desync=multisplit:pos=1,midsld
+--lua-desync=fake:blob=stun:ip_autottl=-2,3-20:repeats=6
+--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:repeats=6
+--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_md5:repeats=6 --lua-desync=multidisorder:pos=1,midsld
+--lua-desync=fake:blob=stun:tcp_md5:repeats=6 --lua-desync=multidisorder:pos=1,midsld

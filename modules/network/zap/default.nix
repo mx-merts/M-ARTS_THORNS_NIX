@@ -1,20 +1,26 @@
-# ZAP: opens sites that the network blocks by looking into the traffic, without a tunnel.
+# ZAP: gets through a network that blocks by looking into the traffic. Two ways:
+#   WARP    the tunnel itself is brought through. SKIN stays in SEAL, everything is hidden like
+#           always, Firefox works
+#   sites   single sites without a tunnel, with the real address. ZAP takes SKIN to SEVER for
+#           that and back to SEAL afterwards
 # zapret2 does the work (nfqws2 changes the first packets of a connection so that the blocker
-# does not recognise the name of the site); ZAP finds out how and keeps it in a book.
+# does not recognise it); ZAP finds out how and keeps it in a book.
 #
-#   ZAP FIND     blockcheck2 tries strategies on one site, ZAP keeps 3 to 7 of them
+#   ZAP FIND     tries strategies on WARP or on one site, keeps up to 7 of them
 #   zap.service  ZAP ON / OFF. Never starts by itself: off after every boot
+#   zap-back     at boot: if ZAP was on for WARP, WARP gets its own settings back
 #   the book     /var/lib/zap/book, not in git
 #
-# It hides nothing (real address), and it changes nothing in SKIN: what SKIN holds stays held.
 # See README.md.
 { config, lib, pkgs, ... }:
 
 let
-  zap = pkgs.callPackage ./package.nix { };
+  zap = pkgs.callPackage ./package.nix {
+    warp = config.services.cloudflare-warp.package;
+  };
 in
 {
-  options.programs.zap.enable = lib.mkEnableOption "ZAP, zapret2 strategies for single sites";
+  options.programs.zap.enable = lib.mkEnableOption "ZAP, zapret2 strategies for WARP and single sites";
 
   config = lib.mkIf config.programs.zap.enable {
     environment.systemPackages = [ zap ];
@@ -62,6 +68,23 @@ in
         SystemCallArchitectures = "native";
         SystemCallFilter = "@system-service";
         # MemoryDenyWriteExecute is missing on purpose: LuaJIT makes machine code.
+      };
+    };
+
+    # WARP keeps its settings over a restart, ZAP does not stay on. Without this WARP would only
+    # speak TCP after a restart, and alone it does not get through where ZAP was needed.
+    systemd.services.zap-back = {
+      description = "ZAP: gives WARP its own settings back";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "cloudflare-warp.service" ];
+      after = [ "cloudflare-warp.service" ];
+      before = [ "warp-autoconnect.service" ];
+      # Written by ZAP before it touches the first setting, gone when all are back.
+      unitConfig.ConditionPathExists = "/var/lib/zap/loan";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${zap}/bin/ZAP BACK";
+        TimeoutStartSec = 90;
       };
     };
   };

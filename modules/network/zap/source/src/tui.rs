@@ -45,8 +45,8 @@ fn understand(line: &str) -> Do {
         ["EXIT"] | ["QUIT"] | ["Q"] | ["X"] => Do::Exit,
         ["BOOK"] => Do::Go(Page::Book),
         ["HELP"] => Do::Go(Page::Help),
-        ["ON"] => Do::Change(vec!["ON".into()]),
-        ["OFF"] => Do::Change(vec!["OFF".into()]),
+        // One word after the other, the way it was typed; "WARP" is no link.
+        ["ON"] | ["OFF"] | ["REPORT"] | ["ON", "SITES"] | ["FIND", "WARP"] | ["DROP", "WARP"] => Do::Change(up),
         ["FIND", _] => with("FIND", words[1], &[]),
         ["FIND", _, "DEEP"] => with("FIND", words[1], &["DEEP"]),
         ["DROP", _] => with("DROP", words[1], &[]),
@@ -245,8 +245,9 @@ mod tests {
         assert_eq!(understand("zap on"), change(&["ON"]));
         assert_eq!(understand("find https://www.example.org/x deep"), change(&["FIND", "www.example.org", "DEEP"]));
         assert_eq!(understand("drop example.org"), change(&["DROP", "example.org"]));
+        assert_eq!((understand("find warp"), understand("on sites"), understand("Drop Warp"), understand("report")), (change(&["FIND", "WARP"]), change(&["ON", "SITES"]), change(&["DROP", "WARP"]), change(&["REPORT"])));
         assert_eq!((understand(""), understand("book"), understand("exit")), (Do::Go(Page::Main), Do::Go(Page::Book), Do::Exit));
-        for bad in ["run", "clear", "on; id", "find", "find $(id).org", "find -x.org", "drop a b", "sh"] {
+        for bad in ["run", "clear", "on warp", "find warp deep", "on; id", "find", "find $(id).org", "find -x.org", "drop a b", "sh"] {
             assert!(matches!(understand(bad), Do::No(_)), "{bad}");
         }
     }
