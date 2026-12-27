@@ -17,11 +17,23 @@
 
 { config, lib, pkgs, ... }:
 
+let
+  # Since 4.22.0 the package stops its own build: nixpkgs looks for Python metadata named
+  # "proton-vpn", the project calls itself "proton-vpn-gtk-app" (nixpkgs issue 607228, 25 Dec
+  # 2026). This is the fix of nixpkgs itself (commit 2fbe668), until it reaches nixos-unstable.
+  # As soon as the package brings it along, the package is used as it is.
+  brokenCheck = lib.versionAtLeast pkgs.proton-vpn.version "4.22.0"
+    && !(pkgs.proton-vpn.dontCheckPythonMetadata or false);
+  proton-vpn =
+    if brokenCheck
+    then pkgs.proton-vpn.overrideAttrs { dontCheckPythonMetadata = true; }
+    else pkgs.proton-vpn;
+in
 {
-  environment.systemPackages = with pkgs; [
+  environment.systemPackages = [
     proton-vpn
-    wireguard-tools
-    networkmanagerapplet
+    pkgs.wireguard-tools
+    pkgs.networkmanagerapplet
   ];
 
   # WireGuard'in asimetrik routing'i reverse-path filtering ile cakisiyor,

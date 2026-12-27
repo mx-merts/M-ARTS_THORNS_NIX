@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # /etc/nixos/rebuild.sh — Smart rebuild module
-# Flow: git add -A -> status + confirm -> [lock] -> update? -> dry rebuild
+# Flow: git add -A -> status + confirm -> [lock] -> update? -> its price
+#       + confirm -> dry rebuild
 #       -> confirm -> pick switch target -> rebuild -> confirm -> push -> summary
 # Rules:
 #   - Update (optional, Enter = skip): "nix flake update" (all inputs) +
@@ -8,9 +9,13 @@
 #     update is not installed (dry fails, rebuild fails, user aborts, Ctrl+C,
 #     the terminal window is closed), so a broken update never stays behind
 #     in the repo or reaches GitHub.
+#   - Before the build with new versions: how much is downloaded and which
+#     packages are COMPILED here (Enter = keep the old versions).
+#   - If the NEW versions do not build, the broken packages are named and your
+#     own changes are built with the OLD versions in the same run.
 #   - New files are staged automatically (avoids the flake "does not exist" trap)
 #   - Full output of every stage is shown in the terminal
-#   - If dry fails: no switch, no push
+#   - If dry fails (with the old versions too): no switch, no push
 #   - If the rebuild fails: counter is not consumed, no push
 #   - Enter = No on all y/N prompts (safe default); Enter on the target menu
 #     = stay in the config you booted (safe default)
@@ -461,6 +466,56 @@ nixpkgs_only_update() {
   return 1
 }
 
+# On 25 and 27 Dec 2026 updates failed after up to 20 minutes, because one
+# package of nixpkgs was broken (python3-doc, proton-vpn), and every time the
+# user's own changes were not installed either. So the price is shown first,
+# and a broken update no longer stops the rest.
+
+# What Nix would do for this configuration, without doing it.
+# (stderr is the list, so it goes into the pipe and stdout does not.)
+# shellcheck disable=SC2069
+nix_plan() {
+  NIXOS_LABEL_VERSION=":-:-:T-${N}:-:-:" nix build --dry-run --no-link --impure \
+    "/etc/nixos#nixosConfigurations.portable.config.system.build.toplevel" 2>&1 >/dev/null
+}
+
+# .drv files -> those that are real packages: not the small files of the
+# configuration (no pname) and not the sources (their outputHash is known).
+only_packages() {
+  xargs -r grep -lE '"pname","|\\"pname\\":' | xargs -r grep -LE '"outputHash","[^"]|\\"outputHash\\":'
+}
+
+drv_names() { sed -E 's|.*/[a-z0-9]{32}-||; s|\.drv$||' | sort -u; }
+
+# 0 = the new versions can be evaluated, 1 = not even that.
+update_price() {
+  local plan names count
+  plan="$(nix_plan)" || {
+    tail -n 20 <<< "$plan"
+    return 1
+  }
+  names="$(grep -oE '/nix/store/[^ ]+\.drv$' <<< "$plan" | only_packages | drv_names)"
+  count="$(grep -c . <<< "$names")"
+  echo "DOWNLOAD : $(grep -m1 'will be fetched' <<< "$plan" | grep -oE '\(.*\)' | tr -d '()' | grep . || echo nothing)"
+  echo "COMPILE  : ${count} packages on this computer"
+  if [ "$count" -gt 0 ]; then
+    head -n 24 <<< "$names" | paste -sd ' ' | fold -s -w 66 | sed 's/^/           /'
+    [ "$count" -gt 24 ] && echo "           ... and $((count - 24)) more"
+  fi
+  return 0
+}
+
+# After a build with --keep-going everything that can be built is there. What
+# is left and waits for nothing else that is left, is what is broken.
+broken_packages() {
+  local left d
+  left="$(nix_plan | grep -oE '/nix/store/[^ ]+\.drv$')"
+  while read -r d; do
+    [ -f "$d" ] || continue
+    grep -oE '/nix/store/[^"\\]+\.drv' "$d" | grep -vxF "$d" | grep -qxFf <(echo "$left") || echo "$d"
+  done <<< "$left" | drv_names
+}
+
 # URLhaus (abuse.ch): addresses that spread malware right now, searched by
 # SPINE. Big (23 Dec 2026: 66 MB, the whole list every time) and the connection
 # is slow, so it is never downloaded on a timer: only here, when asked, after
@@ -662,6 +717,32 @@ fi
 # Candidate GRUB label (written to file only if the rebuild succeeds)
 N=$(( $(cat "$COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
 
+# The old versions are back, so the tunnel can come back too.
+use_old_versions() {
+  revert_update
+  warp_restore
+}
+
+if [ -n "$LOCK_BACKUP" ]; then
+  echo ""
+  echo "=============== PRICE OF THE UPDATE ==============="
+  if ! update_price; then
+    echo ">>> The new versions do not even evaluate."
+    UPDATE_RESULT="${UPDATE_RESULT}, does not evaluate"
+    use_old_versions
+  else
+    echo "Enter = keep the OLD versions; your own changes are built with them."
+    if ! ask "Build with the NEW versions?"; then
+      UPDATE_RESULT="${UPDATE_RESULT}, not wanted"
+      use_old_versions
+    fi
+  fi
+fi
+
+dry_rebuild() {
+  NIXOS_LABEL_VERSION=":-:-:T-${N}:-:-:" nixos-rebuild dry-activate --flake /etc/nixos#portable --impure "$@"
+}
+
 echo ""
 echo "=============== 3/6 DRY REBUILD ================"
 echo "dry-activate: fully builds the config + prints a change report."
@@ -670,7 +751,29 @@ echo "Candidate GRUB label: T-${N} (dry and real rebuild use the same label)"
 echo "NOTE: the dry report is computed for the BASE config (DESK). The real"
 echo "      rebuild installs GRUB from it and then activates the target you pick."
 echo ""
-if NIXOS_LABEL_VERSION=":-:-:T-${N}:-:-:" nixos-rebuild dry-activate --flake /etc/nixos#portable --impure "$@"; then
+DRY_OK=0
+if [ -z "$LOCK_BACKUP" ]; then
+  dry_rebuild "$@" && DRY_OK=1
+# --keep-going: one run finds every broken package, not one per day.
+elif dry_rebuild --keep-going "$@"; then
+  DRY_OK=1
+else
+  echo ""
+  echo ">>> The NEW versions do not build. Looking for the broken packages..."
+  BROKEN="$(broken_packages)"
+  BROKEN="$(head -n 10 <<< "$BROKEN" | paste -sd ' ')"
+  echo "BROKEN   : ${BROKEN:-see the error above}"
+  UPDATE_RESULT="${UPDATE_RESULT}, BROKEN: ${BROKEN:-see the error}"
+  use_old_versions
+  if git -C /etc/nixos diff --cached --quiet HEAD; then
+    echo ">>> Nothing else has changed: there is nothing to build."
+  else
+    echo ""
+    echo "======== 3/6 DRY REBUILD, WITH THE OLD VERSIONS ========"
+    dry_rebuild "$@" && DRY_OK=1
+  fi
+fi
+if [ "$DRY_OK" = 1 ]; then
   DRY_RESULT="SUCCESS"
   echo ""
   echo ">>> Dry rebuild PASSED."
