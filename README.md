@@ -26,6 +26,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | VPN (Proton) / Cloudflare WARP | `modules/network/vpn.nix`, `warp.nix` |
 | Kendi tünellerin (Throne: Xray REALITY, AmneziaWG; zapret2) | `modules/network/tunnels.nix` |
 | Ağ zarı: SEAL / SEVER / ROT, kill switch, kafe girişi | `modules/network/skin/` (SKIN) |
+| Engelli siteyi tünelsiz açma (zapret2 stratejileri) | `modules/network/zap/` (ZAP); siteler `sudo ZAP FIND <link>` ile eklenir, git'e girmez |
 | Bilinen ağ (ev: LAN açık kalır) | `sudo SKIN TRUST` (git'e girmez: `/var/lib/skin/known`) |
 | Güvenlik duvarı / port açma | `modules/security/firewall.nix` |
 | Kernel sertleştirme (sysctl, modül kara listesi) | `modules/security/hardening.nix` |
@@ -53,7 +54,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | `push.sh` | Değişiklikleri GitHub'a yedekleyen betik |
 | `hosts/portable/` | Bu makinenin profili ve donanım taraması |
 | `modules/core/` | Sistemin iskeleti (`boot`, `boot-menu`, `nix-settings`, `locale`, `networking`, `rebuild`) |
-| `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, kendi tünellerin (`tunnels`), gizlilik ve TCP ayarları, SKIN |
+| `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, kendi tünellerin (`tunnels`), gizlilik ve TCP ayarları, SKIN, ZAP |
 | `modules/hardware/` | Fiziksel donanım (ses, Bluetooth, çevre birimleri, sensörler, Excalibur sürücüsü, NERV) |
 | `modules/hardware/gpu/` | NVIDIA girdileri: ortak ayarlar (`nvidia-common`), yeni kartlar (`nvidia`), eski kartlar (`nvidia-legacy`), bu laptop (`prime`) |
 | `modules/security/` | Güvenlik katmanları (aşağıdaki "Güvenlik" bölümüne bakın) |
@@ -74,6 +75,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **NOCER - NixOS sertifika yöneticisi (Rust).** `modules/security/nocer/` altındadır. Okul (MEB) gibi kurumların ağ sertifikalarını rebuild yapmadan açıp kapatır; Firefox politikalarını da buna göre günceller. Ayrıntılar için [kendi README dosyasına](modules/security/nocer/README.md) bakın.
 - **NERV - donanım sinir sistemi (Rust).** `modules/hardware/nerv/` altındadır. Açılışta bütün donanımı tarar, sürücüsü eksik parçaları bağlar; girişte hangi GRUB girdisinin uygun olduğunu ve bağlanamayan parçaları bildirir. `NERV` komutu bağlı parçaları listeler, `NERV <PARÇA> <N> ENABLE | DISABLE | INFO | RESET` ile parçalar yönetilir. Ayrıntılar için [kendi README dosyasına](modules/hardware/nerv/README.md) bakın.
 - **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (başka VPN ve ağ araçları için: WARP kapalı, herkes serbest, korunan programlar olan Firefox ve qBittorrent yalnız tünelden çıkar) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. `SKIN LIVE` aynı ekranı canlı gösterir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
+- **ZAP - engelli siteler için strateji bulucu (Rust).** `modules/network/zap/` altındadır. Trafiğe bakarak engellenen siteleri tünelsiz açar (işi zapret2 yapar). `sudo ZAP FIND <link>` siteye uyan 3-7 strateji bulur ve kitaba yazar, `sudo ZAP ON` / `OFF` açıp kapatır; her açılışta kapalıdır. **Gizlilik sağlamaz**, gerçek IP görünür. SKIN SEAL'da etkisizdir, SEVER'da korunan programları (Firefox) açmaz. Ayrıntılar için [kendi README dosyasına](modules/network/zap/README.md) bakın.
 - **thorns-aide - dosya bütünlüğü denetimi.** `modules/security/aide/` altındadır. AIDE'yi sadece `/nix/store` ve git'in kapsamadığı yerlerde çalıştırır: `/boot` ve oturum açılışında çalışan "kalıcılık noktaları".
 - **CSCAN - elle virüs tarama.** `modules/programs/cscan.nix` dosyasındadır. ClamAV ile `/`, `/home`, `/boot` ya da verilen yolu paralel olarak tarar. `--SKIP <yol>` ile istediğin klasör (ve altındakiler) taranmaz, birden fazla kez verilebilir; `--FAST` ise `/nix/store` ile Flatpak kurulum klasörlerini atlayan kısayoldur. Bayrak verilmezse hiçbir şey atlanmaz. Atlanan yollar ve dosya sayısı taramanın başında ve özetinde yazılır; ilerleme çubuğunun altındaki `su an` satırı taramanın yaklaşık hangi dosyada olduğunu gösterir.
 - **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir. Varsayılan olarak kalkanlı: ev dizinini görmez (`modules/programs/run-shield.nix`).
@@ -129,6 +131,8 @@ SKIN                           # Ağ zarı: beş katmanın durumu (SKIN <KATMAN>
 sudo SKIN SEVER                # Başka VPN ve araçlar: WARP kapanır, Firefox yalnız tünelden çıkar
 sudo SKIN LOGIN                # SEVER'dayken: kafe/otel giriş sayfası (sonra: sudo SKIN SEAL)
 SKIN HELD                      # Neler tutuldu
+sudo ZAP FIND <link>           # Engelli site için strateji bul (önce: sudo SKIN SEVER)
+sudo ZAP ON                    # Bulunan stratejileri aç (geri: sudo ZAP OFF)
 sudo SKIN ROT KS               # Acil: kill switch'i kapat (geri: sudo SKIN SEAL KS)
 ```
 

@@ -1,0 +1,246 @@
+//! The book: which strategies open which site (/var/lib/zap/book, only root writes it).
+//!
+//!   site <name> <host> <found> <checked> <opens: 1, 0 or ->
+//!   <strategy>
+//!   ...
+//!
+//! zapret2 has no such book of its own, only arguments. All strategies of a site go into one
+//! profile under "circular", an orchestrator of zapret2: it begins with the first one and takes
+//! the next when the site failed three times within a minute.
+
+use crate::site::is_host;
+use crate::sys::{self, p};
+
+const PATH: &str = "/var/lib/zap/book";
+/// That many are looked for. Fewer than FEW are taken as well, but the screen says so.
+pub const MOST: usize = 7;
+pub const FEW: usize = 3;
+/// What every strategy of the book begins with in the output of blockcheck2.
+const PAYLOAD: &str = "--payload=tls_client_hello";
+const STEP: &str = "--lua-desync=";
+/// "inseq": a site that has answered with more than so many bytes is open. A blocker that cuts
+/// the connection (RST) does it before that, but servers cut connections too, after a short
+/// answer. By default (4096) that counted as a failure, and three of them took a strategy away
+/// that worked (tried on 27 Dec 2026). The first answer of TLS 1.3, with the certificate in it,
+/// is longer than this.
+const CIRCULAR: &str = "--lua-desync=circular:inseq=1000";
+/// The functions of zapret-antidpi.lua that ZAP knows and that work for a single site.
+const KINDS: [&str; 7] = ["fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit", "tcpseg"];
+
+/// One strategy: its steps, "multisplit:pos=1,midsld".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strategy(Vec<String>);
+
+impl Strategy {
+    /// "--lua-desync=a:b=c --lua-desync=d", with or without the payload before it. None: one
+    /// that does not fit into the book.
+    pub fn parse(text: &str) -> Option<Strategy> {
+        let mut words = text.split_whitespace().peekable();
+        words.next_if_eq(&PAYLOAD);
+        let steps: Option<Vec<String>> = words.map(|w| w.strip_prefix(STEP).filter(|s| fits(s)).map(str::to_string)).collect();
+        steps.filter(|s| !s.is_empty()).map(Strategy)
+    }
+
+    /// The same functions: probably the same trick.
+    pub fn kind(&self) -> String {
+        self.0.iter().map(|s| s.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(" + ")
+    }
+
+    /// For the screen.
+    pub fn short(&self) -> String {
+        self.0.join(" + ")
+    }
+
+    /// The way blockcheck2 and the book write it.
+    pub fn text(&self) -> String {
+        self.0.iter().map(|s| format!("{STEP}{s}")).collect::<Vec<_>>().join(" ")
+    }
+
+    /// As number `n` under "circular".
+    fn numbered(&self, n: usize) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().map(move |s| format!("{STEP}{s}:strategy={n}"))
+    }
+}
+
+/// A function that ZAP knows, with arguments that are neither Lua nor shell, and without those
+/// that "circular" reads itself.
+fn fits(step: &str) -> bool {
+    let mut parts = step.split(':');
+    let good = |b: u8| b.is_ascii_alphanumeric() || b"_=:.,+-".contains(&b);
+    parts.next().is_some_and(|f| KINDS.contains(&f)) && step.len() < 300 && step.bytes().all(good) && parts.all(|a| !matches!(a.split('=').next(), Some("strategy" | "final" | "")))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub host: String,
+    pub found: u64,
+    /// When it was last opened with ZAP (0: never), and whether it did.
+    pub checked: u64,
+    pub opens: Option<bool>,
+    pub strategies: Vec<Strategy>,
+}
+
+fn parse(text: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    // Lines below a site that nobody understands belong to nobody.
+    let mut open = false;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.first() == Some(&"site") {
+            open = false;
+            if let ["site", name, host, found, checked, opens] = words[..] {
+                if is_host(name) && is_host(host) && out.iter().all(|e| e.name != name) {
+                    let opens = match opens {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    };
+                    out.push(Entry { name: name.into(), host: host.into(), found: found.parse().unwrap_or(0), checked: checked.parse().unwrap_or(0), opens, strategies: Vec::new() });
+                    open = true;
+                }
+            }
+        } else if let (true, Some(s), Some(e)) = (open, Strategy::parse(line), out.last_mut()) {
+            if e.strategies.len() < MOST {
+                e.strategies.push(s);
+            }
+        }
+    }
+    out.retain(|e| !e.strategies.is_empty());
+    out
+}
+
+fn format(book: &[Entry]) -> String {
+    let mut out = String::new();
+    for e in book {
+        let opens = e.opens.map_or("-", |o| if o { "1" } else { "0" });
+        out += &format!("site {} {} {} {} {opens}\n", e.name, e.host, e.found, e.checked);
+        e.strategies.iter().for_each(|s| out += &format!("{}\n", s.text()));
+    }
+    out
+}
+
+pub fn load() -> Vec<Entry> {
+    parse(&sys::read(&p(PATH)).unwrap_or_default())
+}
+
+pub fn save(book: &[Entry]) -> Result<(), String> {
+    sys::write_atomic(&p(PATH), &format(book))
+}
+
+/// Puts a site into the book; the strategies it had before are gone.
+pub fn put(book: &mut Vec<Entry>, new: Entry) {
+    match book.iter_mut().find(|e| e.name == new.name) {
+        Some(e) => *e = new,
+        None => book.push(new),
+    }
+}
+
+/// The part of the arguments of nfqws2 that is the book: one profile for each site. Whatever
+/// belongs to no site of the book passes unchanged.
+pub fn arguments(book: &[Entry]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // The first profile that fits is taken: "cdn.example.org" has to stand before "example.org".
+    let mut sites: Vec<&Entry> = book.iter().collect();
+    sites.sort_by_key(|e| std::cmp::Reverse(e.name.split('.').count()));
+    for e in sites {
+        if !out.is_empty() {
+            out.push("--new".into());
+        }
+        out.push(format!("--name={}", e.name));
+        out.push("--filter-tcp=443".into());
+        out.push("--filter-l7=tls".into());
+        out.push(format!("--hostlist-domains={}", e.name));
+        // The ranges are those of the manual of zapret2: "circular" has to see the beginning of
+        // the answers, the strategies only what goes out.
+        for word in ["--out-range=-s34228", "--in-range=-s5556", CIRCULAR, "--in-range=x", PAYLOAD] {
+            out.push(word.into());
+        }
+        for (i, s) in e.strategies.iter().enumerate() {
+            out.extend(s.numbered(i + 1));
+        }
+    }
+    out
+}
+
+/// The short list of ZAP FIND, in the form that blockcheck2 reads.
+pub fn short_list() -> Vec<Strategy> {
+    include_str!("../strategies.txt").lines().filter(|l| !l.starts_with('#')).filter_map(Strategy::parse).collect()
+}
+
+pub fn list_file(list: &[Strategy]) -> String {
+    list.iter().map(|s| format!("{PAYLOAD} {}\n", s.text())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, list: &[&str]) -> Entry {
+        Entry { name: name.into(), host: name.into(), found: 5, checked: 0, opens: None, strategies: list.iter().map(|s| Strategy::parse(s).unwrap()).collect() }
+    }
+
+    #[test]
+    fn every_line_of_the_short_list_is_understood_and_there_once() {
+        let lines = include_str!("../strategies.txt").lines().filter(|l| !l.starts_with('#')).count();
+        let list = short_list();
+        assert_eq!((lines, list.len()), (48, 48));
+        assert!(list.iter().enumerate().all(|(i, s)| !list[..i].contains(s)));
+        // The first ones that work should be of different kinds.
+        let mut kinds: Vec<String> = list[..8].iter().map(Strategy::kind).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert!(kinds.len() >= 6, "{kinds:?}");
+    }
+
+    #[test]
+    fn only_steps_without_lua_and_shell_get_into_the_book() {
+        let s = Strategy::parse("--payload=tls_client_hello --lua-desync=fake:blob=0x00000000:tcp_md5 --lua-desync=multisplit:pos=1,midsld").unwrap();
+        assert_eq!((s.kind().as_str(), s.0.len()), ("fake + multisplit", 2));
+        assert_eq!(Strategy::parse(&s.text()), Some(s));
+        for bad in [
+            "",
+            "--payload=tls_client_hello",
+            "multisplit:pos=1",
+            "--lua-desync=luaexec:code=os.exit()",
+            "--lua-desync=multisplit:pos=1;id",
+            "--lua-desync=multisplit:pos=$x",
+            "--lua-desync=circular",
+            "--lua-desync=multisplit:pos=1:strategy=4",
+            "--lua-desync=multisplit:pos=1:final",
+            "--lua-desync=wssize:wsize=1:scale=6 --lua-desync=multisplit:pos=1",
+            "--lua-init=@/tmp/x --lua-desync=multisplit:pos=1",
+            "--payload=empty --lua-desync=multisplit:pos=1",
+            "--in-range=-s1 --lua-desync=oob:urp=b",
+        ] {
+            assert_eq!(Strategy::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_book_comes_back_as_it_was_and_bad_lines_do_not() {
+        let book = vec![entry("example.org", &["--lua-desync=multisplit:pos=1", "--lua-desync=fake:blob=0x00000000:tcp_md5"]), Entry { checked: 9, opens: Some(false), ..entry("a.test", &["--lua-desync=multidisorder:pos=2"]) }];
+        assert_eq!(parse(&format(&book)), book);
+        let odd = "--lua-desync=multisplit:pos=1\nsite x;id x 1 1 1\n--lua-desync=multisplit:pos=1\nsite empty.test empty.test 1 1 1\nsite good.test good.test 1 0 -\nnonsense\n--lua-desync=multisplit:pos=2\n";
+        let read = parse(odd);
+        assert_eq!((read.len(), read[0].name.as_str(), read[0].strategies.len()), (1, "good.test", 1));
+    }
+
+    #[test]
+    fn a_new_search_replaces_the_old_strategies() {
+        let mut book = vec![entry("a.test", &["--lua-desync=multisplit:pos=1"]), entry("b.test", &["--lua-desync=multisplit:pos=1"])];
+        put(&mut book, entry("a.test", &["--lua-desync=multidisorder:pos=2"]));
+        put(&mut book, entry("c.test", &["--lua-desync=multidisorder:pos=2"]));
+        assert_eq!(book.iter().map(|e| (e.name.as_str(), e.strategies[0].kind())).collect::<Vec<_>>(), [("a.test", "multidisorder".to_string()), ("b.test", "multisplit".into()), ("c.test", "multidisorder".into())]);
+    }
+
+    #[test]
+    fn every_site_has_its_own_profile_and_the_narrow_one_comes_first() {
+        let a = arguments(&[entry("example.org", &["--lua-desync=fake:blob=0x00000000 --lua-desync=multisplit:pos=1", "--lua-desync=multidisorder:pos=2"]), entry("cdn.example.org", &["--lua-desync=multisplit:pos=1"])]);
+        let text = a.join(" ");
+        assert_eq!(a.iter().filter(|w| *w == "--new").count(), 1);
+        assert!(text.starts_with("--name=cdn.example.org --filter-tcp=443 --filter-l7=tls --hostlist-domains=cdn.example.org "));
+        assert!(text.ends_with("--lua-desync=circular:inseq=1000 --in-range=x --payload=tls_client_hello --lua-desync=fake:blob=0x00000000:strategy=1 --lua-desync=multisplit:pos=1:strategy=1 --lua-desync=multidisorder:pos=2:strategy=2"));
+        assert!(arguments(&[]).is_empty());
+    }
+}

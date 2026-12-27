@@ -17,6 +17,7 @@
     ../../modules/network/privacy.nix
     ../../modules/network/tunnels.nix
     ../../modules/network/skin
+    ../../modules/network/zap
 
     ../../modules/hardware/agnostic.nix
     ../../modules/hardware/audio.nix
@@ -85,6 +86,8 @@
   programs.cell.enable = true;
   # Ev agi git'e yazilmaz: evde bir kez "sudo SKIN TRUST" (bkz. SKIN README)
   programs.skin.enable = true;
+  # ZAP: engelli siteler icin zapret2 stratejileri; hep kapali acilir (bkz. ZAP README)
+  programs.zap.enable = true;
 
   hardware.excaliburRgb = {
     enable = true;
