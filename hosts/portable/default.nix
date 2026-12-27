@@ -8,12 +8,14 @@
     ../../modules/core/nix-settings.nix
     ../../modules/core/locale.nix
     ../../modules/core/networking.nix
+    ../../modules/core/rebuild.nix
 
     ../../modules/network/dns.nix
     ../../modules/network/vpn.nix
     ../../modules/network/warp.nix
     ../../modules/network/tuning.nix
     ../../modules/network/privacy.nix
+    ../../modules/network/tunnels.nix
     ../../modules/network/skin
 
     ../../modules/hardware/agnostic.nix
@@ -37,6 +39,7 @@
     ../../modules/security/firefox.nix
 
     ../../modules/desktop/kde.nix
+    ../../modules/desktop/live-wallpaper.nix
     ../../modules/desktop/hyprland.nix
     ../../modules/desktop/serpantinum.nix
     ../../modules/desktop/sddm-theme.nix

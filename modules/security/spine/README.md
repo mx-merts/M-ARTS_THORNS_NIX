@@ -98,7 +98,7 @@ ClamAV used to search the URLhaus list as well. All of its 288,000 entries begin
 
 The rules are the "core" set of [YARA Forge](https://yarahq.github.io), the one chosen for few false alarms: on 23 Dec 2026 none in 29,900 clean files. How much they catch was not measured; most of them are about Windows malware.
 
-- **Download:** about 2 MB, only by hand: `rebuild.sh` offers a new release in its update step, or `sudo systemctl start thorns-yara`. A download that is incomplete or does not compile changes nothing.
+- **Download:** about 2 MB, only by hand: `rebuild.sh` takes a new release with an update, or `sudo systemctl start thorns-yara`. A download that is incomplete or does not compile changes nothing.
 - **No memory while idle:** the engine (`spine-yara`) starts when the gate asks and ends after a minute without work. Awake it needs about 50 MB. The first file after a pause waits for it (about half a second); what it found clean is remembered until the file or the rules change.
 - **Locked up:** hostile files are read by a process that has no network, no rights and no view of any folder. The gate hands it the open file, nothing else.
 - **An extra opinion:** without rules, or when the engine fails, the other witnesses decide as before and `FLAWS` says so. `SPINE STATUS` shows the rules in use.

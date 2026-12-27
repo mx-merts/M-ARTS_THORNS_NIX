@@ -91,8 +91,8 @@ in
   # begin with "http", and that alone was 9/10 of ClamAV's scan time (23 Dec
   # 2026: 2.3 s of 2.5 s for 5 MB). It therefore has its own folder.
   # The list is big (23 Dec 2026: 66 MB) and the connection slow, so it is only
-  # downloaded by hand: rebuild.sh offers it in the update step, with its size
-  # and age, or:
+  # downloaded by hand: rebuild.sh does it with an update, when the list is
+  # older than a day, or:
   #   sudo systemctl start thorns-urlhaus
   # The key is in /var/lib/secrets/urlhaus.key (root, 0600; NOT in the repo or
   # the Nix store). The service gets it through LoadCredential and writes it

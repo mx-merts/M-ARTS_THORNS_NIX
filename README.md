@@ -24,6 +24,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | Casper Excalibur (fan, klavye RGB) | `modules/hardware/excalibur-wmi.nix`, `excalibur-rgb.nix` |
 | DNS / gizlilik ayarı | `modules/network/dns.nix`, `privacy.nix` |
 | VPN (Proton) / Cloudflare WARP | `modules/network/vpn.nix`, `warp.nix` |
+| Kendi tünellerin (Throne: Xray REALITY, AmneziaWG; zapret2) | `modules/network/tunnels.nix` |
 | Ağ zarı: SEAL / SEVER / ROT, kill switch, kafe girişi | `modules/network/skin/` (SKIN) |
 | Bilinen ağ (ev: LAN açık kalır) | `sudo SKIN TRUST` (git'e girmez: `/var/lib/skin/known`) |
 | Güvenlik duvarı / port açma | `modules/security/firewall.nix` |
@@ -32,6 +33,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | Firefox politikaları | `modules/security/firefox.nix` |
 | Sertifika yönetimi | `modules/security/nocer/` (NOCER) |
 | KDE'ye özel ayarlar | `modules/desktop/kde.nix` |
+| Canlı duvar kağıdı (video) | `modules/desktop/live-wallpaper.nix` |
 | Kullanıcı ayarları | `modules/users/m-arts.nix` |
 | Önyükleyici / çekirdek | `modules/core/boot.nix` |
 | GRUB teması / menü adları | `modules/desktop/grub-theme.nix`, `modules/core/boot-menu.nix` |
@@ -50,12 +52,12 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | `rebuild.sh` | Etkileşimli rebuild betiği |
 | `push.sh` | Değişiklikleri GitHub'a yedekleyen betik |
 | `hosts/portable/` | Bu makinenin profili ve donanım taraması |
-| `modules/core/` | Sistemin iskeleti (`boot`, `boot-menu`, `nix-settings`, `locale`, `networking`) |
-| `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, gizlilik ve TCP ayarları, SKIN |
+| `modules/core/` | Sistemin iskeleti (`boot`, `boot-menu`, `nix-settings`, `locale`, `networking`, `rebuild`) |
+| `modules/network/` | DNS (`dnscrypt-proxy`), Proton VPN, Cloudflare WARP, kendi tünellerin (`tunnels`), gizlilik ve TCP ayarları, SKIN |
 | `modules/hardware/` | Fiziksel donanım (ses, Bluetooth, çevre birimleri, sensörler, Excalibur sürücüsü, NERV) |
 | `modules/hardware/gpu/` | NVIDIA girdileri: ortak ayarlar (`nvidia-common`), yeni kartlar (`nvidia`), eski kartlar (`nvidia-legacy`), bu laptop (`prime`) |
 | `modules/security/` | Güvenlik katmanları (aşağıdaki "Güvenlik" bölümüne bakın) |
-| `modules/desktop/` | Masaüstü (KDE, Hyprland + Serpantinum), SDDM (Wayland) ve teması, GRUB teması, terminal |
+| `modules/desktop/` | Masaüstü (KDE, Hyprland + Serpantinum), canlı duvar kağıdı, SDDM (Wayland) ve teması, GRUB teması, terminal |
 | `modules/services/` | Arka plan servisleri (yazıcı, Flatpak) |
 | `modules/programs/` | Amaca göre ayrılmış kullanıcı paketleri (`base`, `shell`, `cli-tools`, `neovim`, `jrun`, `lrun`, `run-shield`, `cscan`) |
 | `modules/apps/` | Geliştirme, oyun, ofis, tasarım ve günlük kullanım uygulamaları |
@@ -89,7 +91,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 | AIDE | `/boot` ve kalıcılık noktalarındaki değişiklikleri yakalar | `aide/` |
 | auditd | Kritik dosyalara ve modül yüklemelerine kimin dokunduğunu kaydeder | `auditing.nix` |
 | ClamAV | SPINE kapısının ve haftalık taramanın tanığıdır. fangfrisch ile Sanesecurity imzalarını da ekler | `scanning.nix` |
-| SPINE kapısı | İndirilenler, Masaüstü ve USB'de bir dosya açılırken tanıklarına bir kez sorar: ClamAV, URLhaus (virüs dağıtan adreslerin listesi, ~66 MB) ve YARA (virüs ailelerini tarif eden kurallar, ~2 MB); ikisi de sadece elle iner, `rebuild.sh` güncellemede sorar. Virüsse ya da içinde böyle bir adres varsa açtırmaz (`Operation not permitted`). Yalnızca şüpheliyse (`fatura.pdf.exe`, indirdiğini çalıştıran betik) açar ama haber verir. Belgeler ve Resimler'deki beş tuzak dosyadan biri değişirse (fidye yazılımı) CRITICAL uyarı verir. `sudo SPINE QUARANTINE <no>` virüsü kilitli bir yere taşır, yanlış alarmsa `RESTORE` geri koyar. `sudo SPINE FIX` açıkken kesin virüs oraya kendiliğinden gider (USB'deki hariç); tuzak dosyayı bozan program da dondurulur (devam: `sudo SPINE THAW <no>`, bitir: `sudo SPINE END <no>`). `sudo SPINE PANIC` içeride bir şey olduğundan şüphelenince her şeyi olduğu yerde tutar (internet kesilir, programlar donar, yeni USB reddedilir; hiçbir şey silinmez); sonra bütün dosyaları okur ve her programı, ona ait her şey temizse açar; bulunan ya da içi görülemeyen (şifreli) dosya varsa kapalı tutar ve sorar. PANIC'i yalnızca `sudo SPINE HOLD` bitirir, yeniden başlatmak ya da SPINE'ı çökertmek bitirmez. zsh'e yapıştırılan bir komut internetten indirip hemen çalıştırıyorsa ya da gizli kod açıyorsa önce sorar. Şüphede ya da arızada dosya açılır, bilgisayar kilitlenmez. 25 MB üstü dosyalar indikten sonra arka planda, parça parça okunur | `spine/` |
+| SPINE kapısı | İndirilenler, Masaüstü ve USB'de bir dosya açılırken tanıklarına bir kez sorar: ClamAV, URLhaus (virüs dağıtan adreslerin listesi, ~66 MB) ve YARA (virüs ailelerini tarif eden kurallar, ~2 MB); ikisi de sadece elle, `rebuild.sh` güncellemesiyle iner. Virüsse ya da içinde böyle bir adres varsa açtırmaz (`Operation not permitted`). Yalnızca şüpheliyse (`fatura.pdf.exe`, indirdiğini çalıştıran betik) açar ama haber verir. Belgeler ve Resimler'deki beş tuzak dosyadan biri değişirse (fidye yazılımı) CRITICAL uyarı verir. `sudo SPINE QUARANTINE <no>` virüsü kilitli bir yere taşır, yanlış alarmsa `RESTORE` geri koyar. `sudo SPINE FIX` açıkken kesin virüs oraya kendiliğinden gider (USB'deki hariç); tuzak dosyayı bozan program da dondurulur (devam: `sudo SPINE THAW <no>`, bitir: `sudo SPINE END <no>`). `sudo SPINE PANIC` içeride bir şey olduğundan şüphelenince her şeyi olduğu yerde tutar (internet kesilir, programlar donar, yeni USB reddedilir; hiçbir şey silinmez); sonra bütün dosyaları okur ve her programı, ona ait her şey temizse açar; bulunan ya da içi görülemeyen (şifreli) dosya varsa kapalı tutar ve sorar. PANIC'i yalnızca `sudo SPINE HOLD` bitirir, yeniden başlatmak ya da SPINE'ı çökertmek bitirmez. zsh'e yapıştırılan bir komut internetten indirip hemen çalıştırıyorsa ya da gizli kod açıyorsa önce sorar. Şüphede ya da arızada dosya açılır, bilgisayar kilitlenmez. 25 MB üstü dosyalar indikten sonra arka planda, parça parça okunur | `spine/` |
 | Oyun sandbox'ı | Lutris ve Heroic Flatpak'te ev dizinine erişemez; sadece oyun klasörlerini (`~/OYUNLAR`, `~/GAMES`, `~/Games`), USB'yi ve kendi klasörlerini görür (Lutris ayrıca İndirilenler'i salt okunur). Kalkanın dışında komut çalıştıramazlar (Lutris'in `flatpak-spawn --host` izni kapalı). Bir oyun ya da hileyle gelen token çalıcı Discord, Firefox ve `~/.ssh` dosyalarını göremez | `flatpak.nix` |
 | Firefox | Telemetri kapalı, sadece HTTPS, takip koruması, uBlock Origin, Safe Browsing kilitli, punycode adresler açıkça gösterilir, PDF içindeki JavaScript kapalı | `firefox.nix` |
 | Ağ | Şifreli ve zararlı alan adı filtreli DNS (Cloudflare Security + Quad9). LLMNR, mDNS ve DHCP'de hostname gönderimi kapalı. Ping'e cevap verilmez. MAC adresi her ağda farklı (Wi-Fi'da her açılışta da yeni) | `network/`, `firewall.nix` |
@@ -179,7 +181,7 @@ sudo /etc/nixos/push.sh "commit mesajı"
 sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton-vpn.version; echo
 ```
 
-- **`rebuild.sh`** etkileşimli çalışır ve her aşamada onay ister (ayrıntılar aşağıda).
+- **`rebuild.sh`** başta tek bir ekran gösterir, sonda bir kez sorar (ayrıntılar aşağıda).
 - **`push.sh`** tüm değişiklikleri ekler (`add`), commit'ler ve GitHub'a gönderir (`push`). Henüz gönderilmemiş commit'ler varsa onları da gönderir. Yapılacak bir şey yoksa işlemi atlar.
 
 > **Not:** Bu depo GitHub'a, sadece bu repoya erişimi olan bir **deploy key** ile (`/root/.ssh/`) bağlanır. Bu yüzden git komutları `sudo` ile çalıştırılmalıdır. Anahtarın sadece yorumunu değiştirmek için `ssh-keygen -c -C "yeni yorum" -f <dosya>` kullanın; anahtarı yeniden üretirseniz yeni anahtarı GitHub'a da eklemeniz gerekir.
@@ -190,14 +192,25 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 ## Rebuild akışı
 
-`rebuild.sh` etkileşimli çalışır ve her aşamada onay ister. Tüm onay sorularında yalnızca Enter'a basmak "hayır" anlamına gelir (güvenli varsayılan).
+Başta tek bir ekran çıkar, orada seçilir; sonra başında beklemek gerekmez. Sonda bir kez `INSTALL ?` sorulur. Her soruda ses çalar ve terminal penceresi öne gelir (KDE). Her yerde yalnızca Enter'a basmak "hayır" anlamına gelir.
 
-1. **Git hazırlığı:** Tüm değişiklikler (yeni dosyalar dahil) `git add -A` ile eklenir. Flake'ler yalnızca git'in bildiği dosyaları görür; bu sayede yeni bir modül dosyası eklediğinizde `path does not exist` hatası almazsınız. Git durumu gösterilir ve onay istenir. Ardından rebuild kilidi alınır (aynı anda iki rebuild çalışmasın diye) ve AIDE `/boot`'u kontrol eder.
-2. **Güncelleme (isteğe bağlı):** `y` derseniz bütün flake girdileri (`nix flake update`) ve Flatpak uygulamaları güncellenir. Enter'a basarsanız mevcut sürümlerle devam edilir. nixpkgs dışındaki girdiler (Serpantinum, nix-flatpak, Excalibur sürücüsü, GRUB teması; kodları root olarak ya da çekirdekte çalışır) değiştiyse eski → yeni commit, tarih ve GitHub karşılaştırma bağlantısıyla listelenir ve ikinci bir `y` istenir; Enter derseniz onlar eski sürümde kalır, sadece nixpkgs güncellenir. Ardından URLhaus listesi (SPINE) şu anki, yeni ve sonraki boyutlarıyla ayrıca sorulur; YARA kurallarının yeni sürümü varsa o da sorulur. Güncelleme kurulmazsa (derleme başarısız olursa, işlemi iptal ederseniz, Ctrl+C'ye basarsanız ya da terminal penceresi kapanırsa) `flake.lock` kendiliğinden eski haline döner; bozuk bir güncelleme repoda kalmaz. WARP bağlıysa ikinci bir soru gelir: güncelleme ve derleme boyunca WARP ile kill switch kapatılsın mı (Enter = kapatma). WARP üzerinden büyük indirmeler yavaş; Nix her indirilen dosyanın hash'ini doğruladığı için güvenlik kaybı yok, sadece hangi sunuculara (cache.nixos.org, GitHub, crates.io) bağlanıldığı görünür. Betik nasıl biterse bitsin (başarı, hata, Ctrl+C, terminal penceresinin kapanması) WARP ve kill switch sonunda geri açılır (`SKIN SEAL TUN KS`); özette `WARP` satırı. Terminal kapanmışsa ekran olmadığı için özet `/var/log/thorns-rebuild.log` dosyasına yazılır. Derleme başlamadan güncellemenin bedeli gösterilir (`PRICE OF THE UPDATE`): ne kadar indirilecek, hangi paketler bu bilgisayarda derlenecek. Enter derseniz eski sürümlerle devam edilir.
-3. **Dry rebuild (`dry-activate`):** Yapılandırma tamamen derlenir ve bir değişiklik raporu verilir, ancak **hiçbir şey uygulanmaz**. Yeni sürümler derlenmezse bozuk paketlerin adı yazılır (`BROKEN`), `flake.lock` eski haline döner ve kendi değişiklikleriniz aynı çalıştırmada eski sürümlerle derlenir. O da başarısız olursa rebuild yapılmaz ve `push` atlanır.
-4. **Rebuild:** Bir hedef menüsü çıkar: DESK, NVIDIA, NVIDIA-L, PRIME (Enter = şu an açık olan) ya da "sadece GRUB" (bir sonraki açılışta uygulanır). GRUB her zaman ana yapılandırmadan kurulur ve hemen ardından AIDE `/boot` için yeni bir referans kaydı alır; sonra seçilen hedef çalışan oturuma uygulanır.
-5. **Push:** Onay verilirse değişiklikler GitHub'a gönderilir.
-6. **Özet:** Her adımın sonucu bir tabloda gösterilir.
+```
+  1  UPDATE      ON
+  2  WARP        OFF DURING THE UPDATE
+  3  INSTALL TO  PRIME
+  4  PUSH        ON
+
+ Y START    1-4 CHANGE    ENTER QUIT
+```
+
+1. **Ekrandan önce:** Rebuild kilidi alınır (aynı anda iki rebuild çalışmasın diye). Tüm değişiklikler (yeni dosyalar dahil) `git add -A` ile eklenir; flake'ler yalnızca git'in bildiği dosyaları görür. AIDE `/boot`'u kontrol eder; rebuild dışında değişmişse sorar.
+2. **`UPDATE`:** Bütün flake girdileri, Flatpak uygulamaları ve SPINE'ın listeleri (URLhaus 1 günden eskiyse, YARA yeni sürüm varsa) güncellenir. nixpkgs dışındaki girdiler (Serpantinum, nix-flatpak, Excalibur sürücüsü, GRUB teması; kodları root olarak ya da çekirdekte çalışır) değiştiyse eski → yeni commit ve GitHub karşılaştırma bağlantısıyla listelenir ve sorulur; Enter derseniz onlar eski sürümde kalır, nixpkgs yine güncellenir. Güncelleme kurulmazsa (derleme başarısız olursa, iptal ederseniz, Ctrl+C'ye basarsanız ya da terminal kapanırsa) `flake.lock` kendiliğinden eski haline döner.
+3. **`WARP`:** Güncelleme boyunca WARP ile kill switch kapatılsın mı. WARP üzerinden büyük indirmeler yavaş; Nix her dosyanın hash'ini doğruladığı için güvenlik kaybı yok, sadece hangi sunuculara (cache.nixos.org, GitHub, crates.io) bağlanıldığı görünür. Betik nasıl biterse bitsin ikisi sonunda geri açılır (`SKIN SEAL TUN KS`).
+4. **Derleme (`dry-activate`):** Yapılandırma tamamen derlenir, **hiçbir şey uygulanmaz**. Yeni sürümler derlenmezse bozuk paketlerin adı yazılır (`BROKEN`), `flake.lock` eski haline döner ve kendi değişiklikleriniz aynı çalıştırmada eski sürümlerle derlenir. O da başarısız olursa hatanın son satırları gösterilir, hiçbir şey kurulmaz ve gönderilmez.
+5. **`INSTALL ?`:** `y` derseniz GRUB her zaman ana yapılandırmadan kurulur ve hemen ardından AIDE `/boot` için yeni bir referans kaydı alır; sonra `INSTALL TO` satırındaki hedef (DESK, NVIDIA, NVIDIA-L, PRIME; başta şu an açık olan seçilidir) çalışan oturuma uygulanır. `GRUB ONLY` seçiliyse bir sonraki açılışta uygulanır.
+6. **`PUSH`:** Değişiklikler GitHub'a gönderilir (mesaj: tarih ve saat; kendi mesajınız için `sudo /etc/nixos/rebuild.sh -m "mesaj"`).
+
+Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyasındadır (bir önceki çalıştırma: `.1`).
 
 ### Önemli notlar
 
@@ -212,10 +225,10 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 | Ne | Ne zaman | Not |
 | --- | --- | --- |
-| Güncelleme | Sadece elle | `rebuild.sh` güncelleme sorusunda `y`. Otomatik haftalık güncelleme 29 Kasım 2026'da kaldırıldı: açılışta kaçırılan güncellemeyi başlatıp kullanırken RAM'i dolduruyordu |
+| Güncelleme | Sadece elle | `rebuild.sh` ekranında `UPDATE ON`. Otomatik haftalık güncelleme 29 Kasım 2026'da kaldırıldı: açılışta kaçırılan güncellemeyi başlatıp kullanırken RAM'i dolduruyordu |
 | fangfrisch (ek ClamAV imzaları) | Saatlik | |
-| URLhaus listesi (SPINE) | Sadece elle | `rebuild.sh` güncellemede sorar ya da `sudo systemctl start thorns-urlhaus`. Anahtar `/var/lib/secrets/urlhaus.key` (repoda değil) |
-| YARA kuralları (SPINE) | Sadece elle | `rebuild.sh` yeni sürüm varsa sorar ya da `sudo systemctl start thorns-yara` |
+| URLhaus listesi (SPINE) | Sadece elle | `rebuild.sh` güncellemesiyle (liste 1 günden eskiyse) ya da `sudo systemctl start thorns-urlhaus`. Anahtar `/var/lib/secrets/urlhaus.key` (repoda değil) |
+| YARA kuralları (SPINE) | Sadece elle | `rebuild.sh` güncellemesiyle ya da `sudo systemctl start thorns-yara` |
 | AIDE kontrolü | Günlük | Hafif: sadece `/boot` ve birkaç kalıcılık noktası |
 | SPINE bütün dosyaları okur (`spine-scan-all`) | Pazar 14:00 | Hiçbir klasör ya da boyut atlanmaz; yalnızca haber verir. İlk sefer saatler sürer |
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
@@ -280,6 +293,16 @@ Aşağıdakiler şu an `~/.config` altında elle yönetiliyor:
 - Hyprland kullanıcı ayarları (`~/.config/hypr/hyprland.conf`; ilk rebuild'de bir başlangıç dosyası kopyalanır)
 
 İleride Home Manager ve plasma-manager entegrasyonuyla bunlar da deklaratif olarak yönetilecek.
+
+## Canlı duvar kağıdı
+
+Masaüstüne sağ tık > Masaüstü ve Duvar Kağıdı > Duvar kağıdı türü > **Smart Video Wallpaper Reborn**, sonra video dosyası eklenir. Kilit ekranı için: Sistem Ayarları > Ekran Kilitleme > Görünüm.
+
+Bir video masaüstünü çökertirse: `Ctrl+Alt+F3`, giriş yapın, videoyu ayardan çıkarın ve yeniden başlatın:
+
+```bash
+sed -i 's/^VideoUrls=.*$/VideoUrls=/' ~/.config/plasma-org.kde.plasma.desktop-appletsrc ~/.config/kscreenlockerrc
+```
 
 ## Lisans
 

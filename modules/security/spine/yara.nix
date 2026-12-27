@@ -1,7 +1,7 @@
 # YARA for SPINE (yara.rs, engine.rs): rules that describe families of malware.
 # The rules are the "core" set of YARA Forge (https://yarahq.github.io), about
-# 2 MB. They are only downloaded by hand: rebuild.sh offers them in the update
-# step, or:
+# 2 MB. They are only downloaded by hand: rebuild.sh does it with an update,
+# or:
 #   sudo systemctl start thorns-yara
 # Without them SPINE works as before, just without this witness.
 { config, lib, pkgs, ... }:
