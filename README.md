@@ -15,6 +15,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | Yerel (native) Linux uygulaması çalıştırma | `modules/programs/lrun.nix` |
 | Uygulama (oyun, geliştirme, ofis) | `modules/apps/` altında ilgili dosya |
 | Flatpak uygulaması ve sandbox izinleri | `modules/services/flatpak.nix` |
+| Kalkansız Lutris (FANG) | `modules/apps/gaming.nix`; kalkanlı olan "Lutris": `modules/services/flatpak.nix` |
 | Yeni arka plan servisi | `modules/services/` altına yeni dosya |
 | Donanım sorunu (Wi-Fi, ses, GPU) | `modules/hardware/` altında ilgili dosya |
 | NVIDIA ayarı (NVIDIA / NVIDIA-L / PRIME) | `modules/hardware/gpu/` (PRIME adresleri: `prime-bus.nix`) |
@@ -104,7 +105,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 
 ### Bilerek açık bırakılanlar
 
-- **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). Ses soketleri (PipeWire / Pulse) kısıtsız verilir: program ses çalar, **mikrofonu da kaydedebilir** (LRUN ile açılan oyunlarda sesli sohbet çalışsın diye; CELL'deki gibi kısıtlı soket yok). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine` ve Steam oyunları** hâlâ sandbox dışında: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
+- **LRUN ve JRUN varsayılan olarak kalkanlı:** çalıştırılan program ev dizinini görmez, sadece kendi klasörünü ve `~/.local/share/thorns-run/<ad>/` kutusunu görür; oturum D-Bus'ı da gizli (`modules/programs/run-shield.nix`). Ses soketleri (PipeWire / Pulse) kısıtsız verilir: program ses çalar, **mikrofonu da kaydedebilir** (LRUN ile açılan oyunlarda sesli sohbet çalışsın diye; CELL'deki gibi kısıtlı soket yok). `--full` eski davranış (tam ev erişimi), sadece güvenilen dosyalar için. **Terminalden çalıştırılan `wine`, Steam oyunları ve FANG (nixpkgs'in düz Lutris'i, sadece güvenilen oyunlar için)** sandbox dışında, ev dizinini görür: bilinmeyen `.exe` için Lutris/Heroic (Flatpak) ya da CELL, bilinmeyen Linux programı için CELL.
 - **Disk şifreleme (LUKS) yok, bilinçli karar.** Değerli kişisel veri bu diskte tutulmuyor ve şifreleme her açılışta zaman alır. Ama şifresiz diskte giriş şifresi dosyaları korumaz: SSD başka bir bilgisayara takılınca bir flash bellek gibi okunur. Disk kaybolur ya da çalınırsa hemen: tarayıcı oturumlarını kapat, GitHub deploy key'ini sil, kayıtlı Wi-Fi şifrelerini değiştir.
 - **USBGuard yok.** Sistemin kendi SSD'sini kilitliyordu.
 - **SEVER'da korunmayan programlar tünel yokken gerçek IP ile çıkar.** Yalnız korunanlar (`programs.skin.guarded`: Firefox, qBittorrent) tünelsiz çıkamaz. SKIN tünelin IP'yi gizleyip gizlemediğini bilemez. SEAL'da herkes WARP'tan geçer. Kill switch tek başına kapatılırsa (`sudo SKIN ROT KS`, `sudo SKIN ROT TUN KS`) zamanlayıcı yoktur, kendisi kapanmaz; kapalı kaldıkça bekçi 30 dk sonra, sonra saatte bir `KILLSWITCH STILL OFF` bildirimi gönderir.
