@@ -40,19 +40,23 @@ let
       # Varsayilan oyun klasoru
       substituteInPlace lutris/sysoptions.py lutris/gui/config/storage_box.py \
         --replace-fail '"~/Games"' '"~/OYUNLAR"'
+
+      # Tema: Serpantinum'un sectigi adw-gtk3-dark sistemde kurulu degil; GTK o
+      # zaman hep acik temaya dusuyor ve Lutris'in Theme ayari (Light / Dark)
+      # calismiyordu. FANG GTK'nin kendi temasini (Adwaita) kullanir. Koyu istegi
+      # once kapatilir: Lutris acilista "Light" secimini uygulanmis sayip atliyor.
+      substituteInPlace lutris/style_manager.py \
+        --replace-fail 'self.gtksettings = Gtk.Settings.get_default()' 'self.gtksettings = Gtk.Settings.get_default()
+              self.gtksettings.set_property("gtk-theme-name", "Adwaita")
+              self.gtksettings.set_property("gtk-application-prefer-dark-theme", False)'
     '';
   });
 
   fang-lutris = pkgs.lutris.override { lutris-unwrapped = fang-unwrapped; };
 
-  # GTK_THEME: Serpantinum'un sectigi adw-gtk3-dark sistemde kurulu degil, FANG
-  # menuden acilinca acik temaya dusuyordu. Adwaita GTK'nin icinde gelir.
-  fang = pkgs.runCommandLocal "fang-${fang-lutris.version}" {
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-  } ''
+  fang = pkgs.runCommandLocal "fang-${fang-lutris.version}" { } ''
     mkdir -p $out/bin $out/share/applications
-    makeWrapper ${fang-lutris}/bin/lutris $out/bin/fang \
-      --set-default GTK_THEME Adwaita:dark
+    ln -s ${fang-lutris}/bin/lutris $out/bin/fang
     ln -s ${fang-unwrapped}/share/icons $out/share/icons
     substitute ${fang-unwrapped}/share/applications/net.lutris.Lutris.desktop \
       $out/share/applications/net.lutris.Fang.desktop \
