@@ -45,9 +45,14 @@ let
 
   fang-lutris = pkgs.lutris.override { lutris-unwrapped = fang-unwrapped; };
 
-  fang = pkgs.runCommandLocal "fang-${fang-lutris.version}" { } ''
+  # GTK_THEME: Serpantinum'un sectigi adw-gtk3-dark sistemde kurulu degil, FANG
+  # menuden acilinca acik temaya dusuyordu. Adwaita GTK'nin icinde gelir.
+  fang = pkgs.runCommandLocal "fang-${fang-lutris.version}" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+  } ''
     mkdir -p $out/bin $out/share/applications
-    ln -s ${fang-lutris}/bin/lutris $out/bin/fang
+    makeWrapper ${fang-lutris}/bin/lutris $out/bin/fang \
+      --set-default GTK_THEME Adwaita:dark
     ln -s ${fang-unwrapped}/share/icons $out/share/icons
     substitute ${fang-unwrapped}/share/applications/net.lutris.Lutris.desktop \
       $out/share/applications/net.lutris.Fang.desktop \
