@@ -26,49 +26,9 @@
 //!   spine decoys     user service: puts the decoy files in place
 //!   spine event      (sudo) write an event; used by other tools (thorns-aide)
 
-mod allow;
-mod ask;
-mod audit;
-mod catch;
-mod clam;
-mod cli;
-mod daemon;
-mod decide;
-mod decoy;
-mod engine;
-mod event;
-mod fix;
-mod flaws;
-mod freeze;
-mod gate;
-mod grade;
-mod kernel;
-mod lkrg;
-mod look;
-mod memory;
-mod mode;
-mod notify;
-mod pace;
-mod panic;
-mod paste;
-mod paths;
-mod quarantine;
-mod scan;
-mod screen;
-mod state;
-mod skin;
-mod store;
-mod sweep;
-mod urls;
-mod uses;
-mod util;
-mod who;
-mod witness;
-mod yara;
+use spine_core::mode::Mode;
+use spine_core::{cli, daemon, decide, decoy, engine, fix, gate, notify, panic, paste, sweep, catch, VERSION};
 
-use mode::Mode;
-
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 usage: SPINE [command]        (upper or lower case)
@@ -107,6 +67,9 @@ usage: SPINE [command]        (upper or lower case)
   ALLOW <number>  false alarm: let this exact file through
   DENY <number>   take that back
   CLEAR <number>  dealt with; CLEAR ALL for everything
+  LOCK <file>     no program may open it any more, in every mode. It stays where it
+                  is and as it is. Without a file: what is locked
+  UNLOCK <file>   take that back
 
   quarantine      (sudo, except for the list)
   QUARANTINE      what is in there
@@ -161,6 +124,8 @@ fn main() {
         "allow" => cli::permit(rest, true),
         "deny" => cli::permit(rest, false),
         "clear" => cli::clear(rest),
+        "lock" => cli::lock(rest),
+        "unlock" => cli::unlock(rest),
         "quarantine" => cli::quarantine(rest),
         "restore" => cli::restore(rest),
         "delete" => cli::delete(rest),

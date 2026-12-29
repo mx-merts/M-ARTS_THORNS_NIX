@@ -30,6 +30,9 @@
 //! visible folders of the home are guarded, not just the risky ones. Whoever touches
 //! a file has it looked at next.
 //!
+//! Locks (lock.rs) are something else: one file that somebody has shut by name. They hold
+//! in every mode and everywhere, not only in the guarded folders.
+//!
 //! Not stopped: root opening a file (the scanners run as root), except when
 //! root would EXECUTE it; a file somewhere else.
 
@@ -38,6 +41,7 @@ use crate::decoy::{self, Alarm, Decoy};
 use crate::event::{str_of, u64_of, Hub, Recorded, Threat};
 use crate::fix;
 use crate::freeze::{self, Outcome, Record, Stopped};
+use crate::lock::{self, Lock};
 use crate::look::Look;
 use crate::memory::{Memory, Print};
 use crate::mode::{self, Mode};
@@ -197,6 +201,8 @@ struct Waiting {
 enum Report {
     Threat(Arc<BadFile>, bool),
     Blocked { bad: Arc<BadFile>, program: String },
+    /// Somebody wanted to open a file that is locked.
+    Shut { lock: Arc<Lock>, program: String },
     Flaw(&'static str, &'static str, String, &'static str),
     /// The scanner answers: flaws with this title are over ("" = all the gate
     /// reported before it was started).
@@ -247,6 +253,10 @@ struct Gate {
     bell: Condvar,
     waiting: Mutex<HashMap<u64, Waiting>>,
     allowed: Mutex<(Option<(i64, i64)>, BTreeSet<String>)>,
+    /// Files that nobody may open, whatever the mode (lock.rs).
+    locked: Mutex<HashMap<lock::Id, Arc<Lock>>>,
+    /// Unlocked, but moved away before: their mark goes when somebody opens them.
+    released: Mutex<HashSet<lock::Id>>,
     next: AtomicU64,
     hold: AtomicBool,
     scanner_up: AtomicBool,
@@ -288,7 +298,10 @@ impl Gate {
     }
 
     fn is_allowed(&self, bad: &BadFile) -> bool {
-        let Some(sum) = &bad.sha256 else { return false };
+        bad.sha256.as_ref().is_some_and(|sum| self.allows(sum))
+    }
+
+    fn allows(&self, sum: &str) -> bool {
         let stamp = fs::metadata(&self.paths.allowed).ok().map(|m| (m.ctime(), m.ctime_nsec()));
         let mut a = held(&self.allowed);
         if a.0 != stamp {
@@ -397,6 +410,12 @@ impl Gate {
             }
             return;
         };
+        if asks && self.is_locked(m, &meta, exec) {
+            return;
+        }
+        if held(&self.released).remove(&lock::Id::of(&meta)) {
+            self.unmark(m.fd);
+        }
         let key = Key::of(&meta);
         let big = meta.size() > self.max_bytes;
         let mut known = held(&self.known).get(&key).cloned();
@@ -473,6 +492,33 @@ impl Gate {
                 self.enqueue(Job { wait: id, file: copy, key, pid: m.pid, big });
             }
         }
+    }
+
+    /// The guarded folders have marks of their own: there HOLD goes on to decide.
+    fn unmark(&self, fd: RawFd) {
+        let own = format!("/proc/self/fd/{fd}");
+        if let Err(e) = mark(&self.fan, libc::FAN_MARK_REMOVE, PERM, Path::new(&own)) {
+            if e.raw_os_error() != Some(libc::ENOENT) {
+                eprintln!("spine gate: cannot let go of a file: {e}");
+            }
+        }
+    }
+
+    /// Is it a locked file? Then the answer is no, and nothing has to be examined.
+    fn is_locked(&self, m: &libc::fanotify_event_metadata, meta: &fs::Metadata, exec: bool) -> bool {
+        let found = {
+            let all = held(&self.locked);
+            if all.is_empty() {
+                return false;
+            }
+            all.get(&lock::Id::of(meta)).cloned()
+        };
+        let Some(l) = found.filter(|l| (exec || !self.exempt(uid_of(m.pid))) && !self.allows(&l.sha256)) else { return false };
+        let program = program_of(m.pid);
+        self.answer(m.fd, false);
+        self.blocked.fetch_add(1, Relaxed);
+        self.report(Report::Shut { lock: l, program });
+        true
     }
 
     /// Answers a waiting program, unless the deadline already did.
@@ -797,6 +843,9 @@ struct Cover {
     /// guarded already.
     starts: Vec<PathBuf>,
     started: HashSet<(u64, u64)>,
+    /// The list of locks as it was read last, and which of them are in force.
+    locks: Option<(u64, i64, i64)>,
+    wanted: Vec<Arc<Lock>>,
     present: BTreeSet<PathBuf>,
     mount_root: Option<PathBuf>,
     /// mount point -> device ("8:17")
@@ -821,6 +870,8 @@ impl Cover {
             more,
             starts,
             started: HashSet::new(),
+            locks: None,
+            wanted: Vec::new(),
             present: BTreeSet::new(),
             mount_root: cfg.mounts.clone(),
             mounts: BTreeMap::new(),
@@ -945,6 +996,49 @@ impl Cover {
         }
     }
 
+    /// Puts new locks in force, and takes off those that are not on the list any more. A
+    /// file that is not there (a drive that is not plugged in) is asked for again.
+    fn check_locks(&mut self) {
+        let list = &self.gate.paths.locked;
+        let stamp = fs::metadata(list).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
+        if stamp != self.locks {
+            self.locks = stamp;
+            let all: Vec<Arc<Lock>> = lock::read(list).into_iter().map(Arc::new).collect();
+            let gone: Vec<(lock::Id, Arc<Lock>)> = {
+                let mut on = held(&self.gate.locked);
+                let gone = on.iter().filter(|(_, l)| !all.contains(l)).map(|(id, l)| (*id, Arc::clone(l))).collect();
+                on.retain(|_, l| all.contains(l));
+                gone
+            };
+            gone.iter().for_each(|(id, l)| self.unlock(id, l));
+            self.wanted = all;
+        }
+        let open: Vec<Arc<Lock>> = {
+            let on = held(&self.gate.locked);
+            self.wanted.iter().filter(|l| !on.values().any(|o| o == *l)).cloned().collect()
+        };
+        for l in open {
+            let Ok((file, m)) = lock::open(&real(&l.path)) else { continue };
+            // Something else has its name now, or it is locked by another name already.
+            if !l.fits(&file, &m) || held(&self.gate.locked).contains_key(&lock::Id::of(&m)) {
+                continue;
+            }
+            held(&self.gate.released).remove(&lock::Id::of(&m));
+            let own = format!("/proc/self/fd/{}", file.as_raw_fd());
+            match mark(&self.gate.fan, libc::FAN_MARK_ADD, PERM, Path::new(&own)) {
+                Ok(()) => drop(held(&self.gate.locked).insert(lock::Id::of(&m), l)),
+                Err(e) => eprintln!("spine gate: cannot lock {}: {e}", l.path.display()),
+            }
+        }
+    }
+
+    fn unlock(&self, id: &lock::Id, l: &Lock) {
+        match lock::open(&real(&l.path)) {
+            Ok((file, m)) if lock::Id::of(&m) == *id => self.gate.unmark(file.as_raw_fd()),
+            _ => drop(held(&self.gate.released).insert(*id)),
+        }
+    }
+
     fn check_mounts(&mut self) {
         let Some(root) = &self.mount_root else { return };
         let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -1003,6 +1097,13 @@ fn outside(path: &Path) -> PathBuf {
         at = at.parent().unwrap_or(Path::new("/")).join(to);
     }
     there(&at)
+}
+
+/// The same place for the rest of the computer, without following anything.
+fn real(path: &Path) -> PathBuf {
+    let there = PathBuf::from("/proc/1/root").join(path.strip_prefix("/").unwrap_or(path));
+    // Tests run without the right to look there.
+    if fs::symlink_metadata(&there).is_ok() { there } else { path.into() }
 }
 
 fn starts(homes: &Path) -> Vec<PathBuf> {
@@ -1081,6 +1182,10 @@ fn write_reports(hub: &Hub, paths: &Paths, folders: &[PathBuf], rx: mpsc::Receiv
                 let what = id.map_or(String::new(), |i| format!("#{i} "));
                 let key = format!("blocked|{program}|{}", bad.path);
                 hub.emit("info", "action", &format!("Blocked {program} from opening {what}{}", bad.path), "", Some((&key, 3600)));
+            }
+            Report::Shut { lock, program } => {
+                let key = format!("locked|{program}|{}", lock.path.display());
+                hub.emit("info", "action", &format!("Blocked {program} from opening a locked file: {}", lock.path.display()), &lock.why, Some((&key, 3600)));
             }
             Report::Decoy(a) if a.frozen.is_empty() => hub.emit(a.grade, "decoy", &a.title, &a.detail, Some((&a.key, 600))),
             Report::Decoy(a) => {
@@ -1203,6 +1308,7 @@ fn watch_scanner(g: &Gate, clam: &ClamAv) -> ! {
 fn tick(g: &Gate, status: &Mutex<Places>) -> ! {
     let mut seen = (0, Instant::now());
     let mut last: Option<Instant> = None;
+    let mut locked = 0;
     loop {
         // Another set of rules and folders: systemd starts it again with them.
         if g.paths.panic_on.exists() != g.strict {
@@ -1214,8 +1320,11 @@ fn tick(g: &Gate, status: &Mutex<Places>) -> ! {
         if loops != seen.0 {
             seen = (loops, Instant::now());
         }
-        // Every 5 s: tell systemd we are alive, but only if the main loop is.
-        if last.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+        // Every 5 s: tell systemd we are alive, but only if the main loop is. Somebody who
+        // has just locked a file looks at once whether it worked.
+        let locks = held(&g.locked).len();
+        if locks != locked || last.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+            locked = locks;
             last = Some(Instant::now());
             if seen.1.elapsed() < Duration::from_secs(10) {
                 tell_systemd("WATCHDOG=1");
@@ -1244,6 +1353,7 @@ fn tick(g: &Gate, status: &Mutex<Places>) -> ! {
                 "yara": yara,
                 "decoys": held(&g.decoys).0,
                 "decoys_all": g.decoys_all,
+                "locked": locks,
             });
             let tmp = g.paths.gate.with_extension("tmp");
             if fs::write(&tmp, st.to_string()).is_ok() {
@@ -1330,6 +1440,8 @@ fn serve(cfg: Config) -> io::Result<()> {
         bell: Condvar::new(),
         waiting: Mutex::default(),
         allowed: Mutex::default(),
+        locked: Mutex::default(),
+        released: Mutex::default(),
         next: AtomicU64::new(0),
         hold: AtomicBool::new(mode::read(&paths.mode).blocks()),
         scanner_up: AtomicBool::new(false),
@@ -1387,6 +1499,7 @@ fn serve(cfg: Config) -> io::Result<()> {
     {
         let mut cover = Cover::new(Arc::clone(&gate), &cfg)?;
         thread::spawn(move || loop {
+            cover.check_locks(); // first: after a start nothing holds them yet
             cover.check_folders();
             cover.check_mounts();
             *held(&status) = cover.status();

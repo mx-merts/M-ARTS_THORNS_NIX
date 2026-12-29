@@ -8,6 +8,7 @@ use crate::event::{book_of, open_flaws, parse_line, read_events, statuses, str_o
 use crate::fix;
 use crate::freeze::{self, Record};
 use crate::grade;
+use crate::lock;
 use crate::mode::{self, Mode};
 use crate::panic;
 use crate::paths::Paths;
@@ -615,6 +616,73 @@ pub fn permit(args: &[String], allow_it: bool) -> i32 {
     0
 }
 
+/// The whole path, also when only a name was typed. The last part may be a link: then it
+/// is refused later, and not silently swapped for what it leads to.
+fn whole(name: &str) -> PathBuf {
+    let p = std::path::absolute(name).unwrap_or_else(|_| name.into());
+    match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
+        (Some(d), Some(n)) => d.join(n),
+        _ => p,
+    }
+}
+
+/// LOCK: the list. LOCK <file>: nobody may open it any more.
+pub fn lock(args: &[String]) -> i32 {
+    let paths = Paths::system();
+    let Some(name) = args.first() else {
+        if !need_root("LOCK") {
+            return 1;
+        }
+        let all = lock::read(&paths.locked);
+        let on = u64_of(&load_json(&paths.gate), "locked");
+        println!("{} locked, {on} of them in force", all.len());
+        for l in &all {
+            let gone = if fs::symlink_metadata(&l.path).is_ok() { "" } else { "  (not there)" };
+            println!("  {}  {}{gone}\n                    {}", local_time(l.at), printable(&l.path.to_string_lossy()), printable(&l.why));
+        }
+        return 0;
+    };
+    if !need_root(&format!("LOCK {name}")) {
+        return 1;
+    }
+    let path = whole(name);
+    let done = lock::open(&path).and_then(|(file, _)| lock::add(&paths.locked, &path, &file, None, "locked by hand", 0));
+    if let Err(e) = done {
+        eprintln!("spine: cannot lock {}: {e}", path.display());
+        return 1;
+    }
+    println!("Locked: {}\nNo program can open it, in a second from now. It stays where it is. Undo: sudo SPINE UNLOCK <file>", path.display());
+    if !GateView::read(&paths).alive {
+        println!("But the gate is not running: nothing is stopped until it does (systemctl status spine-gate)");
+    }
+    0
+}
+
+pub fn unlock(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("usage: sudo SPINE UNLOCK <file>");
+        return 2;
+    };
+    if !need_root(&format!("UNLOCK {name}")) {
+        return 1;
+    }
+    let path = whole(name);
+    match lock::remove(&Paths::system().locked, &path) {
+        Ok(true) => {
+            println!("Unlocked: {}\nIn the guarded folders HOLD still decides about it.", path.display());
+            0
+        }
+        Ok(false) => {
+            eprintln!("spine: not locked: {}", path.display());
+            1
+        }
+        Err(e) => {
+            eprintln!("spine: {e}");
+            1
+        }
+    }
+}
+
 /// Other threats that lie in the same entry.
 fn jail_mates(e: &Entry, id: u64) {
     let list: Vec<String> = e.threats.iter().filter(|(i, _)| *i != id).map(|(i, _)| format!("#{i}")).collect();
@@ -925,6 +993,9 @@ pub fn status() -> i32 {
         (_, 0) => {}
         (n, all) if n == all => println!("decoys     : {n} in place"),
         (n, all) => println!("decoys     : {n} of {all} in place (missing ones come back at the next login)"),
+    }
+    if let n @ 1.. = u64_of(&g, "locked") {
+        println!("locks      : {n} files that no program can open (sudo SPINE LOCK)");
     }
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });

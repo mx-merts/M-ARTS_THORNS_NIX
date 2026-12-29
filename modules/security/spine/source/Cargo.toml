@@ -1,11 +1,15 @@
 [package]
 name = "spine"
-version = "0.6.9"
+version = "0.7.0"
 edition = "2021"
 authors = ["M-ARTS"]
 description = "SPINE - local security event hub for NixOS (reports everything, can refuse to open malware)"
 license = "CC-BY-NC-SA-4.0"
 repository = "https://github.com/mx-merts/M-ARTS_THORNS_NIX"
+
+[lib]
+name = "spine_core"
+path = "src/lib.rs"
 
 [[bin]]
 name = "spine"

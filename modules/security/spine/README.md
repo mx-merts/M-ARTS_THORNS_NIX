@@ -1,4 +1,4 @@
-# SPINE-0.6.9 — Security Spine
+# SPINE-0.7.0 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -23,6 +23,8 @@ sudo SPINE PANIC OPEN x    # open program x, although nobody can judge some of i
 sudo SPINE PANIC BOOST OFF # read gently, also when nobody uses the computer; undo: ON
 sudo SPINE ALLOW 12    # false alarm; undo: DENY 12
 sudo SPINE CLEAR 12    # dealt with; all of them: CLEAR ALL
+sudo SPINE LOCK x.exe  # no program can open this file any more; without a file: the list
+sudo SPINE UNLOCK x.exe    # take that back
 SPINE QUARANTINE       # what is locked away
 sudo SPINE QUARANTINE 12   # lock it away
 sudo SPINE RESTORE 12      # false alarm: put it back and allow it
@@ -59,7 +61,15 @@ When a program opens a file in a guarded place, the kernel asks SPINE first (fan
 - **Why not ClamAV's own blocking?** It scans the file from the start at every read: a clean 20 MB file went from 0.005 s to 4 s (23 Dec 2026).
 - **It does not freeze the computer.** If the scanner is off, files open at once. A scan that takes longer than 8 s stops holding the program; after three such files in a row nobody waits for a minute. If the gate hangs, systemd kills it after 20 s and the kernel lets everybody continue.
 
-**What it cannot stop:** other folders, malware no witness knows. Root can read a blocked file (the scanners run as root) but not run it.
+**What it cannot stop:** other folders (except for [locks](#locks)), malware no witness knows. Root can read a blocked file (the scanners run as root) but not run it.
+
+### Locks
+
+`sudo SPINE LOCK <file>` shuts one single file, wherever it lies. It is not moved and not changed; every program that wants to open or start it gets `Operation not permitted`, in every mode, also in `WATCH`. `UNLOCK` takes that back, and a file you have allowed (`ALLOW`) opens as well. Made for VEIN, which finds malware outside the guarded folders and leaves the decision to you.
+
+The lock follows the file, not its name: moving, renaming, `chmod` or writing into it with a program that had it open does not help. The list is in `/var/lib/spine/locked.json` and outlives a restart. Tried live on 29 Dec 2026 with an ordinary user, also across a restart of the gate.
+
+**Not stopped:** root reading it (but not running it), a program that had it open before, deleting it, and the seconds in which the gate itself starts. A copy that was made before is another file.
 
 ## Witnesses
 
@@ -100,6 +110,7 @@ The rules are the "core" set of [YARA Forge](https://yarahq.github.io), the one 
 
 - **Download:** about 2 MB, only by hand: `rebuild.sh` takes a new release with an update, or `sudo systemctl start thorns-yara`. A download that is incomplete or does not compile changes nothing.
 - **No memory while idle:** the engine (`spine-yara`) starts when the gate asks and ends after a minute without work. Awake it needs about 50 MB. The first file after a pause waits for it (about half a second); what it found clean is remembered until the file or the rules change.
+- **Two at a time:** the gate needs no more. `--workers` and `--memory-mb` raise that for a scanner that is in a hurry. Measured on 29 Dec 2026 on another computer with two threads, YARA-X 1.25.0 and 5091 rules: one worker read 57 to 76 MB/s in pieces of 64 MB, two 94 to 189.
 - **Locked up:** hostile files are read by a process that has no network, no rights and no view of any folder. The gate hands it the open file, nothing else.
 - **An extra opinion:** without rules, or when the engine fails, the other witnesses decide as before and `FLAWS` says so. `SPINE STATUS` shows the rules in use.
 - **Updates of YARA-X:** the package build tries the new library with a small rule set, and the rules are compiled again on the first start.
@@ -340,7 +351,7 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `default.nix` | Services (`spined`, `spine-gate`, `spine-fix`, `spine-panic-catch`, `spine-panic-scan`, `spine-panic-decide`, `spine-scan-all`, `spine-notify`) and options |
 | `yara.nix` | The YARA engine, its rules and their download |
 | `decoys.nix`, `decoys/make.py` | The decoy files |
-| `source/src/gate.rs` | The gate |
+| `source/src/gate.rs`, `lock.rs` | The gate, locks of single files |
 | `source/src/witness.rs`, `urls.rs`, `yara.rs`, `look.rs`, `grade.rs` | Witnesses and verdict, address list, YARA, SPINE's own look, grades |
 | `source/src/scan.rs`, `memory.rs`, `sweep.rs` | Big files in pieces, what was clean before, reading the whole computer |
 | `source/src/pace.rs`, `store.rs`, `uses.rs` | Who is read first and how hard it pushes, packages of the Nix store, which folders a program uses |
@@ -353,5 +364,6 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/event.rs` | Log and books |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
+| `source/src/lib.rs`, `main.rs` | All parts as a library (`spine_core`, for VEIN), the program |
 
-Tests: `cd source && cargo test` (197 tests).
+Tests: `cd source && cargo test` (200 tests).

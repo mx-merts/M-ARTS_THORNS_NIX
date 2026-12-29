@@ -23,14 +23,18 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// So many files at the same time, unless `--workers` says otherwise. The gate needs no
+/// more; VEIN has an engine of its own, with as many as the processor has threads.
 const WORKERS: usize = 2;
 const SCAN_SECONDS: u64 = 240;
 /// Big files come in pieces (scan.rs); two of this size fit into MemoryMax.
 const LARGEST: u64 = 256 << 20;
+/// All files that are in memory together (`--memory-mb`).
+const TOGETHER: u64 = 2 * LARGEST;
 /// A rule set with fewer rules than this is a broken download.
 const FEWEST_RULES: usize = 1000;
 /// Rules that say nothing about how sure they are count as sure (YARA Forge
@@ -275,11 +279,44 @@ struct Busy {
     last: Instant,
 }
 
-fn held(m: &Mutex<Busy>) -> MutexGuard<'_, Busy> {
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn serve(listener: &UnixListener, busy: &Mutex<Busy>, rules: &Result<Rules, String>) -> ! {
+/// How much of the files may be in memory together. With many workers the limit of the
+/// service (MemoryMax) would end the engine in the middle of twelve big pieces.
+struct Room {
+    most: u64,
+    used: Mutex<u64>,
+    bell: Condvar,
+}
+
+struct Space<'a>(&'a Room, u64);
+
+impl Room {
+    fn new(most: u64) -> Room {
+        Room { most, used: Mutex::new(0), bell: Condvar::new() }
+    }
+
+    /// Waits until there is space. Something bigger than all of it goes alone.
+    fn take(&self, size: u64) -> Space<'_> {
+        let mut used = held(&self.used);
+        while *used > 0 && *used + size > self.most {
+            used = self.bell.wait(used).unwrap_or_else(|p| p.into_inner());
+        }
+        *used += size;
+        Space(self, size)
+    }
+}
+
+impl Drop for Space<'_> {
+    fn drop(&mut self) {
+        *held(&self.0.used) -= self.1;
+        self.0.bell.notify_all();
+    }
+}
+
+fn serve(listener: &UnixListener, busy: &Mutex<Busy>, room: &Room, rules: &Result<Rules, String>) -> ! {
     let mut scanner = rules.as_ref().map_err(String::clone).and_then(Scanner::new);
     loop {
         let mut p = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -295,7 +332,9 @@ fn serve(listener: &UnixListener, busy: &Mutex<Busy>, rules: &Result<Rules, Stri
         let answer = (|| {
             let wait = Some(Duration::from_secs(10));
             stream.set_read_timeout(wait).and_then(|()| stream.set_write_timeout(wait)).map_err(|e| e.to_string())?;
-            let data = receive_file(&stream).and_then(|f| read_file(&f)).map_err(|e| e.to_string())?;
+            let file = receive_file(&stream).map_err(|e| e.to_string())?;
+            let _space = room.take(file.metadata().map_or(0, |m| m.size().min(LARGEST)));
+            let data = read_file(&file).map_err(|e| e.to_string())?;
             scanner.as_mut().map_err(|e| e.clone())?.scan(&data)
         })();
         let _ = (&stream).write_all(reply(answer).as_bytes());
@@ -345,7 +384,11 @@ fn finish(what: &str, r: Result<String, String>) -> i32 {
     }
 }
 
-/// `spine yara --lib <library> --rules <compiled rules>`
+fn number(args: &[String], name: &str, otherwise: u64) -> Result<u64, String> {
+    option(args, name).map_or(Ok(otherwise), |s| s.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("{name}: not a number: {s}")))
+}
+
+/// `spine yara --lib <library> --rules <compiled rules> [--workers 2] [--memory-mb 512]`
 pub fn run(args: &[String]) -> i32 {
     finish("yara", work(args))
 }
@@ -354,6 +397,8 @@ fn work(args: &[String]) -> Result<String, String> {
     util::return_big_buffers();
     let path = file_option(args, "--rules")?;
     let idle = option(args, "--idle").and_then(|s| s.parse().ok()).map_or(Duration::from_secs(60), Duration::from_secs);
+    let workers = number(args, "--workers", WORKERS as u64)?;
+    let room = Room::new(number(args, "--memory-mb", TOGETHER >> 20)? << 20);
     let listener = listener(option(args, "--socket").map(Path::new)).map_err(|e| e.to_string())?;
     let stamp = || fs::metadata(&path).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
     let loaded = stamp();
@@ -363,8 +408,8 @@ fn work(args: &[String]) -> Result<String, String> {
 
     let busy = Mutex::new(Busy { files: 0, last: Instant::now() });
     thread::scope(|s| {
-        for _ in 0..WORKERS {
-            s.spawn(|| serve(&listener, &busy, &rules));
+        for _ in 0..workers {
+            s.spawn(|| serve(&listener, &busy, &room, &rules));
         }
         loop {
             thread::sleep(Duration::from_secs(1));
@@ -457,6 +502,30 @@ mod tests {
         (&a).write_all(b"x").unwrap(); // a question without a file
         assert!(receive_file(&b).is_err());
         assert!(read_file(&File::open("/dev/null").unwrap()).is_err());
+    }
+
+    #[test]
+    fn many_workers_share_the_memory() {
+        let room = Room::new(100);
+        let most = Mutex::new(0);
+        thread::scope(|s| {
+            for size in [60, 60, 30, 30, 10, 250] {
+                let (room, most) = (&room, &most);
+                s.spawn(move || {
+                    let _space = room.take(size);
+                    let now = *held(&room.used);
+                    assert!(now <= 100 || now == 250, "{now}");
+                    let mut m = held(most);
+                    *m = now.max(*m);
+                    drop(m);
+                    thread::sleep(Duration::from_millis(20));
+                });
+            }
+        });
+        assert_eq!((*held(&room.used), *held(&most)), (0, 250));
+        let args = ["--workers", "12", "--memory-mb", "x"].map(String::from);
+        assert_eq!((number(&args, "--workers", 2), number(&args, "--other", 2)), (Ok(12), Ok(2)));
+        assert!(number(&args, "--memory-mb", 2).is_err());
     }
 
     #[test]

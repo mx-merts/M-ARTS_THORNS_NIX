@@ -10,6 +10,8 @@ pub struct Paths {
     pub alive: PathBuf,
     /// SHA-256 sums of files the user allowed (false alarms).
     pub allowed: PathBuf,
+    /// Files no program may open (lock.rs).
+    pub locked: PathBuf,
     /// Fingerprints of files that were found clean (memory.rs): big ones, and all
     /// the others.
     pub clean_big: PathBuf,
@@ -58,6 +60,7 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            locked: dir.join("locked.json"),
             clean_big: dir.join("clean-big"),
             clean: dir.join("clean"),
             closed_big: dir.join("closed-big"),
@@ -94,6 +97,7 @@ impl Paths {
             state: dir.join("state.json"),
             alive: dir.join("alive"),
             allowed: dir.join("allowed"),
+            locked: dir.join("locked.json"),
             clean_big: dir.join("clean-big"),
             clean: dir.join("clean"),
             closed_big: dir.join("closed-big"),
