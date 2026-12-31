@@ -32,6 +32,8 @@ const KEEP_BIG: u32 = 30;
 const MOST: usize = 14;
 /// Opening and asking cost as much as reading this: for the percentage and the time left.
 const EACH: u64 = 256 << 10;
+/// So long STOP waits for the files that are being read.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// No files, or lists of malware that of course look like malware.
 const NEVER: [&str; 9] =
     ["/proc", "/sys", "/dev", "/run", "/var/lib/clamav", "/var/lib/urlhaus", "/var/lib/spine", "/var/lib/spine-yara", "/var/lib/fangfrisch"];
@@ -90,6 +92,8 @@ struct Scan {
     others: (Memory, Memory),
     disks: Mutex<HashMap<u64, u64>>,
     found: Mutex<Vec<Value>>,
+    /// Held while a file is locked and written down: STOP must not fall in between.
+    verdict: Mutex<()>,
     unread: Mutex<Vec<Value>>,
     files: AtomicU64,
     all: AtomicU64,
@@ -385,7 +389,7 @@ impl Scan {
             self.step(n) && same()
         };
         let verdict = scan::examine(&file, &self.witnesses, &self.slots, &|| Turn::Rest, &on);
-        if !self.going() {
+        if !self.going() && !matches!(verdict, Verdict::Bad { .. }) {
             return true;
         }
         match verdict {
@@ -421,6 +425,7 @@ impl Scan {
         if allow::read(&Paths::system().allowed).contains(&sum) {
             return; // SPINE ALLOW: a false alarm
         }
+        let _whole = held(&self.verdict);
         let (mut state, mut stopped) = ("-", Vec::new());
         if !odd && !sum.is_empty() && sure(&says, risk, kind, scan::is_program(file)) {
             match data::shut(&path, file, &sum, kind) {
@@ -474,13 +479,6 @@ fn tell(v: Value) {
     }
 }
 
-/// Everything that examines files shares one part of the processor (scanners.slice), and
-/// normally a small one. With ACCELERATE it gets as much as the programs of the user.
-fn weight(fast: bool) {
-    let w = format!("CPUWeight={}", if fast { 200 } else { 20 });
-    let _ = Command::new("systemctl").args(["set-property", "--runtime", "scanners.slice", &w]).stdin(Stdio::null()).status();
-}
-
 /// `vein scan <options of gate.rs>`
 pub fn run(args: &[String]) -> i32 {
     util::return_big_buffers();
@@ -516,6 +514,7 @@ pub fn run(args: &[String]) -> i32 {
         others: (Memory::new(&sp.clean), Memory::new(&sp.clean_big)),
         disks: Mutex::default(),
         found: Mutex::default(),
+        verdict: Mutex::default(),
         unread: Mutex::default(),
         files: AtomicU64::new(0),
         all: AtomicU64::new(0),
@@ -542,7 +541,8 @@ pub fn run(args: &[String]) -> i32 {
     let state = |phase: &str, speed: u64, left: u64, heat: Option<u64>| {
         let (now, next) = {
             let (n, q) = (held(&s.now), held(&s.queue));
-            let now: Vec<Value> = n.values().map(|(p, size, t)| json!([p, size, t.elapsed().as_secs()])).collect();
+            // Big files come first: their readers have the highest numbers.
+            let now: Vec<Value> = n.values().rev().map(|(p, size, t)| json!([p, size, t.elapsed().as_secs()])).collect();
             // The big ones have readers of their own: one of them is next as well.
             let next: Vec<Value> = q.big.iter().take(1).chain(q.small.iter().take(14)).map(|i| json!(q.path(i))).collect();
             (now, next)
@@ -562,11 +562,35 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("vein: {e}");
         }
     };
+    let finish = || {
+        for m in [&s.clean, &s.clean_big, &s.closed] {
+            if let Err(e) = m.tidy(KEEP_BIG) {
+                eprintln!("vein: {e}");
+            }
+        }
+        let end = if s.going() { "FINISHED" } else { "STOPPED" };
+        let mut last = state(end, s.read.load(Relaxed) / began.elapsed().as_secs().max(1), 0, None);
+        let log = json!({
+            "from": from, "to": util::now(), "took": began.elapsed().as_secs(), "end": end, "target": target, "path": spot, "files": last["files"], "known": last["known"],
+            "read": last["read"], "speed": last["speed"], "excluded": s.set.exclude, "found": *held(&s.found), "unread": *held(&s.unread),
+        });
+        if let Err(e) = data::write_log(&log) {
+            eprintln!("vein: cannot write the log: {e}");
+        }
+        last["took"] = log["took"].clone();
+        write(last);
+        if end == "FINISHED" {
+            let mut n = [0; grade::GRADES.len()];
+            held(&s.found).iter().for_each(|f| n[grade::rank(f["risk"].as_str().unwrap_or(""))] += 1);
+            tell(json!({"what": "done", "target": target, "found": n}));
+        }
+    };
     write(state("WAITING FOR CLAMAV", 0, 0, None));
     thread::scope(|t| {
         t.spawn(|| {
             // What the user wants, how hot it is, and how far it got.
-            let (mut past, mut hot, mut was, mut saved): (VecDeque<(Instant, u64, u64)>, _, _, _) = (VecDeque::new(), false, None, Instant::now());
+            let (mut past, mut hot, mut saved): (VecDeque<(Instant, u64, u64)>, _, _) = (VecDeque::new(), false, Instant::now());
+            let mut stopped = None;
             while !over.load(Relaxed) {
                 let c = data::load(&data::run("control.json"));
                 let flag = |k: &str| c[k].as_bool().unwrap_or(false);
@@ -574,10 +598,13 @@ pub fn run(args: &[String]) -> i32 {
                 s.paused.store(flag("pause"), Relaxed);
                 if flag("stop") {
                     s.stop.store(true, Relaxed);
-                }
-                if was != Some(flag("fast")) {
-                    was = Some(flag("fast"));
-                    weight(flag("fast"));
+                    // A piece of a big file can take minutes. What is half read does not
+                    // count as clean, so nobody has to wait for it.
+                    if stopped.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
+                        let _all = held(&s.verdict);
+                        finish();
+                        std::process::exit(0);
+                    }
                 }
                 let heat = heat();
                 s.pace(&mut hot, heat);
@@ -629,28 +656,7 @@ pub fn run(args: &[String]) -> i32 {
         });
         over.store(true, Relaxed);
     });
-    weight(false);
-    for m in [&s.clean, &s.clean_big, &s.closed] {
-        if let Err(e) = m.tidy(KEEP_BIG) {
-            eprintln!("vein: {e}");
-        }
-    }
-    let end = if s.going() { "FINISHED" } else { "STOPPED" };
-    let mut last = state(end, s.read.load(Relaxed) / began.elapsed().as_secs().max(1), 0, None);
-    let log = json!({
-        "from": from, "to": util::now(), "took": began.elapsed().as_secs(), "end": end, "target": target, "path": spot, "files": last["files"], "known": last["known"],
-        "read": last["read"], "speed": last["speed"], "excluded": s.set.exclude, "found": *held(&s.found), "unread": *held(&s.unread),
-    });
-    if let Err(e) = data::write_log(&log) {
-        eprintln!("vein: cannot write the log: {e}");
-    }
-    last["took"] = log["took"].clone();
-    write(last);
-    if end == "FINISHED" {
-        let mut n = [0; grade::GRADES.len()];
-        held(&s.found).iter().for_each(|f| n[grade::rank(f["risk"].as_str().unwrap_or(""))] += 1);
-        tell(json!({"what": "done", "target": target, "found": n}));
-    }
+    finish();
     0
 }
 

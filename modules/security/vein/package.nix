@@ -9,7 +9,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "vein";
-  version = "0.1.0";
+  version = "0.1.1";
 
   # The reading of files and the witnesses are SPINE's library.
   src = lib.fileset.toSource {

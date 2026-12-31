@@ -295,7 +295,7 @@ impl Screen {
         let part = num(s, "part") as usize;
         let phase = text(s, "phase");
         let bar = match phase.as_str() {
-            "SCANNING" | "PAUSED" | "STOPPING" => format!("{:>3}%  [{}{}]{}", part / 10, "#".repeat(part / 50), "-".repeat(20 - (part / 50).min(20)), if phase == "SCANNING" { String::new() } else { format!("  {phase}") }),
+            "SCANNING" | "PAUSED" | "STOPPING" => format!("{:>3}%  [{}{}]{}", part / 10, "#".repeat(part / 50), "-".repeat(20 - (part / 50).min(20)), if phase == "SCANNING" { String::new() } else { format!(" {phase}") }),
             _ => phase.clone(),
         };
         let speed = if num(s, "speed") > 0 { format!("{}/s", size(num(s, "speed"))) } else { "-".into() };

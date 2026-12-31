@@ -27,7 +27,7 @@ everything else is only listed. The rest is up to you, in `VEIN LOG`.
   chosen line. `TAB` goes to the next part.
 - **HARDWARE:** what ACCELERATE may use: threads, memory, how fast files are read, how hot
   the processor may get. Above that it takes readers away until it is cooler.
-- **During a scan:** `B` switches ACCELERATE on and off, `SPACE` pauses, `S` stops, `X`
+- **During a scan:** `B` switches ACCELERATE on and off, `SPACE` pauses, `S` stops within seconds, `X`
   closes the window while the scan goes on. `VEIN` shows it again.
 - **At the end:** a sound, a notification, and the result comes to the front.
 - **LOG:** `K` locks or unlocks, `D` deletes (asks first), `E` excludes and unlocks, `U` shows
@@ -35,8 +35,8 @@ everything else is only listed. The rest is up to you, in `VEIN LOG`.
 
 ## Speed
 
-- Without ACCELERATE a third of the threads read, and your programs come first. With it all
-  threads you allow, and the scanners get as much of the processor as your programs.
+- Without ACCELERATE a third of the threads read, with it all you allow. Your programs always
+  come first: the scan takes what they leave.
 - Files above 64 MB are read in pieces by several scanners at the same time.
 - What was clean and has not changed is not read again: 7 days, above 64 MB 30 days. `R`
   reads it again anyway. SPINE's list of clean files counts as well.

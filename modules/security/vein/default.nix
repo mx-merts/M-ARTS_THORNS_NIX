@@ -4,7 +4,6 @@ let
   spine = config.programs.spine;
   clam = config.services.clamav.daemon;
   vein = pkgs.callPackage ./package.nix { nix = config.nix.package.out; };
-  systemctl = "${config.systemd.package}/bin/systemctl";
   socket = "/run/vein-yara.sock";
 
   # A window cannot bring itself to the front in KDE, a script of KWin can.
@@ -41,7 +40,7 @@ in
     systemd.services.vein-scan = {
       description = "VEIN scan";
       after = [ "clamav-daemon.socket" "vein-yara.socket" ];
-      path = [ config.nix.package.out config.systemd.package ];
+      path = [ config.nix.package.out ];
       environment.NIX_REMOTE = "daemon";
       restartIfChanged = false;
       startLimitIntervalSec = 0;
@@ -50,8 +49,8 @@ in
           [ "${vein}/bin/vein" "scan" "--clamd" clam.settings.LocalSocket "--mounts" spine.mounts "--urls" spine.urlList ]
           ++ lib.optionals spine.yara.enable [ "--yara" socket "--yara-info" spine.yara.info ]
         );
-        # ACCELERATE raises it (scan.rs); also after a crash it has to go down again.
-        ExecStopPost = "${systemctl} set-property --runtime scanners.slice CPUWeight=${toString config.systemd.slices.scanners.sliceConfig.CPUWeight}";
+        # A small part of the processor if the programs of the user want it as well, all
+        # that is left if they do not. ACCELERATE only brings more readers.
         Slice = "scanners.slice";
         LimitNOFILE = 65536;
         MemoryHigh = "6G";
