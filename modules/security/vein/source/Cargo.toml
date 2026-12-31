@@ -1,0 +1,20 @@
+[package]
+name = "vein"
+version = "0.1.0"
+edition = "2021"
+authors = ["M-ARTS"]
+description = "VEIN - fast virus scanner with a screen, started by hand"
+license = "CC-BY-NC-SA-4.0"
+repository = "https://github.com/mx-merts/M-ARTS_THORNS_NIX"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+# The witnesses (ClamAV, YARA-X, URLhaus) and the reading of big files.
+spine = { path = "../../spine/source" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"

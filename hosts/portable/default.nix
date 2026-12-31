@@ -35,6 +35,7 @@
     ../../modules/security/auditing.nix
     ../../modules/security/nocer
     ../../modules/security/spine
+    ../../modules/security/vein
     ../../modules/security/aide
     ../../modules/security/lkrg.nix
     ../../modules/security/firefox.nix
@@ -81,6 +82,8 @@
 
   programs.nocer.enable = true;
   programs.spine.enable = true;
+  # VEIN: elle baslatilan hizli virus taramasi (bkz. VEIN README)
+  programs.vein.enable = true;
   programs.nerv.enable = true;
   # CELL: izole hucreler (rootless podman, BARE/WALL), bkz. CELL README
   programs.cell.enable = true;
