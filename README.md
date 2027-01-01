@@ -61,7 +61,7 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 | `modules/security/` | Güvenlik katmanları (aşağıdaki "Güvenlik" bölümüne bakın) |
 | `modules/desktop/` | Masaüstü (KDE, Hyprland + Serpantinum), canlı duvar kağıdı, SDDM (Wayland) ve teması, GRUB teması, terminal |
 | `modules/services/` | Arka plan servisleri (yazıcı, Flatpak) |
-| `modules/programs/` | Amaca göre ayrılmış kullanıcı paketleri (`base`, `shell`, `cli-tools`, `neovim`, `jrun`, `lrun`, `run-shield`, `cscan`) |
+| `modules/programs/` | Amaca göre ayrılmış kullanıcı paketleri (`base`, `shell`, `cli-tools`, `neovim`, `jrun`, `lrun`, `run-shield`) |
 | `modules/apps/` | Geliştirme, oyun, ofis, tasarım ve günlük kullanım uygulamaları |
 | `modules/users/` | Kullanıcı tanımları |
 | `modules/virtualisation/` | Sanal makineler (`vm.nix`: libvirt / virt-manager) ve CELL hücreleri |
@@ -79,7 +79,6 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 - **ZAP - DPI ile engelleyen ağı aşma aracı (Rust).** `modules/network/zap/` altındadır. Trafiğe bakarak (DPI) engelleyen ağı iki yoldan aşar, işi zapret2 yapar. **WARP:** `sudo ZAP FIND WARP` WARP'ı TCP (MASQUE h2) üzerinden açacak stratejiyi bulur; `sudo ZAP ON` tüneli bu stratejiyle kurar, SKIN **SEAL**'da kalır, yani her şey her zamanki gibi gizli ve Firefox çalışır. **Siteler:** `sudo ZAP FIND <link>` tek siteye uyan 3-7 strateji bulur; `sudo ZAP ON` için SKIN kendiliğinden **SEVER**'a geçer (gerçek IP görünür), `sudo ZAP OFF` SEAL'a döndürür. Her açılışta kapalıdır. `sudo ZAP REPORT` ağın neyi nasıl engellediğini söyler (IP mi, isim mi). Ayrıntılar için [kendi README dosyasına](modules/network/zap/README.md) bakın.
 - **thorns-aide - dosya bütünlüğü denetimi.** `modules/security/aide/` altındadır. AIDE'yi sadece `/nix/store` ve git'in kapsamadığı yerlerde çalıştırır: `/boot` ve oturum açılışında çalışan "kalıcılık noktaları".
 - **VEIN - hızlı virüs taraması (Rust).** `modules/security/vein/` altındadır. `VEIN` yazınca ekranı açılır: hedef seçilir, Enter başlatır, `B` taramanın ortasında donanımı sonuna kadar kullandırır (ACCELERATE). Her dosyaya ClamAV, YARA-X ve URLhaus listesi birlikte bakar. Kesin virüsü olduğu yerde kilitler, hiçbir şeyi silmez ya da taşımaz; kararı `VEIN LOG` ekranında sen verirsin. Ayrıntılar için [kendi README dosyasına](modules/security/vein/README.md) bakın.
-- **CSCAN - elle virüs tarama.** `modules/programs/cscan.nix` dosyasındadır. ClamAV ile `/`, `/home`, `/boot` ya da verilen yolu paralel olarak tarar. `--SKIP <yol>` ile istediğin klasör (ve altındakiler) taranmaz, birden fazla kez verilebilir; `--FAST` ise `/nix/store` ile Flatpak kurulum klasörlerini atlayan kısayoldur. Bayrak verilmezse hiçbir şey atlanmaz. Atlanan yollar ve dosya sayısı taramanın başında ve özetinde yazılır; ilerleme çubuğunun altındaki `su an` satırı taramanın yaklaşık hangi dosyada olduğunu gösterir.
 - **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir. Varsayılan olarak kalkanlı: ev dizinini görmez (`modules/programs/run-shield.nix`).
 - **LRUN - yerel Linux uygulama çalıştırıcı.** `modules/programs/lrun.nix` dosyasındadır. Yerel (native) Linux uygulamalarını ve AppImage'ları sorunsuz çalıştırmak için geliştirilmiştir. JRUN gibi kalkanlı; sadece ELF ve `#!` betiklerini çalıştırır.
 - **CELL - izole Linux hücreleri (Rust).** `modules/virtualisation/cell/` altındadır. Rootless podman ile Arch / BlackArch gibi dağıtımları hücre olarak açar: `BARE` (crun) ya da `WALL` (krun mikro-VM). Ses, mikrofon, pencere (Wayland / X11 / Java), port ve ağ izinleri hücre başına ayrı açılır; anlık görüntü (SNAP), sıfırlama (RESET) ve uygulamayı menüye ekleme (EXPORT) vardır. Ayrıntılar için [kendi README dosyasına](modules/virtualisation/cell/README.md) bakın.
@@ -130,9 +129,6 @@ sudo thorns-aide accept persist  # Kalıcılık noktalarındaki BİLİNEN bir de
 VEIN                           # Tarama ekranı: hedef, hariç tutulanlar, donanım
 VEIN SPOT dosya                # Tek dosya ya da klasörü hemen tara (FULL, ROOT, HOME, BOOT da olur)
 VEIN LOG                       # Ne bulundu: kilitle, aç, sil, hariç tut
-sudo CSCAN -HOME               # /home'u elle tara
-sudo CSCAN -RAW --FAST         # her yeri tara, /nix/store ve Flatpak kurulum klasörleri hariç (çok daha hızlı)
-sudo CSCAN -HOME --SKIP /home/m-arts/Games  # istediğin klasörü atla (birden fazla --SKIP verilebilir)
 SKIN                           # Ağ zarı: beş katmanın durumu (SKIN <KATMAN>: ayrıntı)
 sudo SKIN SEVER                # Başka VPN ve araçlar: WARP kapanır, Firefox yalnız tünelden çıkar
 sudo SKIN LOGIN                # SEVER'dayken: kafe/otel giriş sayfası (sonra: sudo SKIN SEAL)

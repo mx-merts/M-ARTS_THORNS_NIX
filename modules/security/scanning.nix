@@ -28,7 +28,7 @@ in
     daemon.enable = true;
     daemon.settings = {
       # Only an upper limit, also for bigger computers. How many are really used is up
-      # to whoever asks: CSCAN 6, SPINE between a sixth and two thirds of the processor
+      # to whoever asks: VEIN up to 14, SPINE between a sixth and two thirds of the processor
       # (spine/source/src/pace.rs). Until SPINE 0.6.2 it was 6.
       MaxThreads = 16;
       MaxQueue = 200;
@@ -46,7 +46,7 @@ in
       MaxHTMLNormalize = "65M";
       MaxHTMLNoTags = "65M";
       MaxScriptNormalize = "65M";
-      # "I could not look inside" is an answer too. SPINE and CSCAN know that these
+      # "I could not look inside" is an answer too. SPINE and VEIN know that these
       # names (Heuristics.Encrypted, Heuristics.Limits.Exceeded) are no viruses.
       AlertEncrypted = true;
       AlertExceedsMax = true;

@@ -50,11 +50,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1798271609,
-        "narHash": "sha256-RyqXT19cGiIB62mtaHsO+FqelbvC+LbF0q211xQyCxY=",
+        "lastModified": 1798585937,
+        "narHash": "sha256-cFFBlN1oB3vUYCTO5xXnLITRXejvLt/Nu7qx63hJFRs=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "08188e72276848880a783b2a36619fe3766f3173",
+        "rev": "0a961f2ba865a8881a7689536f72d7a37a9b0c9b",
         "type": "github"
       },
       "original": {
@@ -82,11 +82,11 @@
         "ski": "ski"
       },
       "locked": {
-        "lastModified": 1798453672,
-        "narHash": "sha256-Vsy2Hnvu5P0ZXlFi3lEO2Zt5PoVGfpXVW1ktQ5Wf9kE=",
+        "lastModified": 1798803931,
+        "narHash": "sha256-+5oAwt53EF91a79J1Kslx84R/eAjdQKgNJP6hV4q3H8=",
         "owner": "ilyamiro",
         "repo": "serpantinum",
-        "rev": "c6d48c05e9675ae57315046ce3d9e990d23c28a7",
+        "rev": "790b6ea37faa65ae5cb457fbb5d1e3a17034390d",
         "type": "github"
       },
       "original": {
@@ -114,11 +114,11 @@
     "ski": {
       "flake": false,
       "locked": {
-        "lastModified": 1798228154,
-        "narHash": "sha256-3PkfRdG0jhw+8P66eZL2U8Hbe7r8oIdHBXMwdu8UejE=",
+        "lastModified": 1798453192,
+        "narHash": "sha256-8e8gbaTxEywA0cvfF/0CspQ3t4SfGpnRJEo1ZDsmbW0=",
         "owner": "ilyamiro",
         "repo": "Ski",
-        "rev": "b2e7e2537c542929e6df70350e44a5d614457187",
+        "rev": "fd7ae2b1bd73a649a72ffd2f85120d31e585c473",
         "type": "github"
       },
       "original": {
