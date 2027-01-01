@@ -811,7 +811,8 @@ fn compare(world: &World, known: &mut Known, scan: &Scan, only: Option<&str>) ->
         let but_content = |r: &Rec| r.iter().filter(|(k, _)| !matches!(k.as_str(), "content" | "odd")).map(|(k, v)| (k.clone(), v.clone())).collect::<Rec>();
         let vouched = f.vouched && old.is_none_or(|o| but_content(o) == but_content(&f.rec));
         let first = world.place_of(Path::new(file)).is_some_and(|p| !known.places.contains(&name_of(&p.path)));
-        if (vouched || first) && !f.stays {
+        // Not even at the first look: what Nix has built is known without any list.
+        if (vouched || (first && !f.rec.contains_key("odd"))) && !f.stays {
             known.files.insert(file.clone(), f.rec.clone());
             continue;
         }
@@ -1420,6 +1421,15 @@ mod tests {
         assert!(look(&p, &w, &hub).is_empty());
         fs::write(boot.join("kernels/dd-linux-6.18.57-bzImage"), "kernel Y").unwrap();
         assert_eq!(look(&p, &w, &hub).len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_kernel_is_told_at_the_first_look_too() {
+        let (p, w, hub, top) = small("firstlook");
+        fs::write(top.join("boot/kernels/aa-linux-6.18.56-bzImage"), "damaged").unwrap();
+        let now = look(&p, &w, &hub);
+        assert_eq!(now.len(), 1, "{now:?}");
+        assert!(now[0].contains("not the same as its original"));
     }
 
     #[test]

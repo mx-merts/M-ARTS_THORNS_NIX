@@ -1,4 +1,4 @@
-# SPINE-0.8.0 — Security Spine
+# SPINE-0.8.1 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -296,7 +296,7 @@ The whole list is in `modules/security/auditing.nix`, for two watchers at once: 
 - **A rebuild** takes over what it changed in `/boot` itself. What was different before it, and still is, stays on the list (`spine boot-check`, `spine boot-accept` in `rebuild.sh`).
 - **Files above 8 MB** outside of `/boot` are compared by size and time of the last change. Of one place not more than 10,000 files and 256 MB are read, for 10 seconds of work; a place that is fuller than that stays on the list for as long as it is.
 
-**What it cannot do:** the list (`/var/lib/spine/changes-known.json`) lies on the same disk, and whoever is root can rewrite it. If it disappears or is damaged, that is reported. What was there at the very first look counts as known. Two checks a day apart do not see a file that came and went in between; auditd does, where it watches.
+**What it cannot do:** the list (`/var/lib/spine/changes-known.json`) lies on the same disk, and whoever is root can rewrite it. If it disappears or is damaged, that is reported. What was there at the very first look counts as known (not a kernel that differs from its original: that is told at once, since 0.8.1). Two checks a day apart do not see a file that came and went in between; auditd does, where it watches.
 
 A reviewer who had not seen it being written attacked it before it was installed (1 Jan 2027) and got through in several ways, closed since and now unit tests: a link into `/proc` that never ends held up the check and the rebuild, any program could keep it waiting by holding the lock of `rebuild.sh`, and a link could lead out of the Nix store and back in without anybody noticing where.
 
