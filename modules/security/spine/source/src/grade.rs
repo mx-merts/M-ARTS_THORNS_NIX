@@ -6,7 +6,7 @@
 pub const GRADES: [&str; 5] = ["info", "low", "medium", "high", "critical"];
 
 /// Canonical grade name. The names used until 0.2 (notice, warn, crit) still
-/// appear in old log lines and in other tools (thorns-aide).
+/// appear in old log lines.
 pub fn normal(s: &str) -> Option<&'static str> {
     Some(match s.to_ascii_lowercase().as_str() {
         "info" => "info",

@@ -89,6 +89,8 @@ fn book_for(src: &str, sev: &str, title: &str) -> &'static str {
     match src {
         "clamav" | "decoy" => "threats",
         "lkrg" if serious => "threats",
+        "changes" if serious => "threats",
+        // thorns-aide, until 0.7 a tool of its own. Its old lines are still in the log.
         "aide" if title.starts_with("AIDE: ") => "threats",
         s if s.starts_with("audit:") && serious => "threats",
         "action" => "actions",
@@ -577,11 +579,13 @@ mod tests {
         hub.emit("warn", "aide", "AIDE: boot changed since baseline", "", None);
         hub.emit("info", "action", "Mode changed", "", None);
         hub.emit("warn", "aide", "AIDE has no boot baseline", "", None);
+        hub.emit("medium", "changes", "3 changes among what starts at login", "", None);
+        hub.emit("info", "changes", "CHANGES knows every file now", "", None);
         let ev = read_events(&p.events).unwrap();
         let books: Vec<&str> = ev.iter().map(book_of).collect();
-        assert_eq!(books, ["threats", "", "flaws", "", "threats", "threats", "actions", "flaws"]);
+        assert_eq!(books, ["threats", "", "flaws", "", "threats", "threats", "actions", "flaws", "threats", ""]);
         let ids: Vec<u64> = ev.iter().map(|e| u64_of(e, "id")).collect();
-        assert_eq!(ids, [0, 0, 1, 0, 2, 3, 0, 4]);
+        assert_eq!(ids, [0, 0, 1, 0, 2, 3, 0, 4, 5, 0]);
     }
 
     #[test]

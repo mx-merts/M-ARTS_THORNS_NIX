@@ -1,4 +1,4 @@
-//! ClamAV detections from the journal: CSCAN and everything else that asks
+//! ClamAV detections from the journal: VEIN and everything else that asks
 //! clamd ("<path>: <signature> FOUND").
 //!
 //! One infected file is mentioned several times: clamd and its client both log

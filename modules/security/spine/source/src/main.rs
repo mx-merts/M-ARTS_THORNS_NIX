@@ -24,10 +24,13 @@
 //!   spine scan-all   once a week: reads every file in the background
 //!   spine notify     user service: desktop notifications
 //!   spine decoys     user service: puts the decoy files in place
-//!   spine event      (sudo) write an event; used by other tools (thorns-aide)
+//!   spine changes-check  after every start and once a day: what changed in /boot and
+//!                    among the things that start by themselves?
+//!   spine boot-check, boot-accept  for rebuild.sh: the same for /boot, before and after
+//!   spine event      (sudo) write an event; for other tools
 
 use spine_core::mode::Mode;
-use spine_core::{cli, daemon, decide, decoy, engine, fix, gate, notify, panic, paste, sweep, catch, VERSION};
+use spine_core::{changes, cli, daemon, decide, decoy, engine, fix, gate, notify, panic, paste, sweep, catch, VERSION};
 
 
 const USAGE: &str = "\
@@ -43,6 +46,10 @@ usage: SPINE [command]        (upper or lower case)
   SHOW <number>   one entry in detail
   ASK <number>    what do 70 other scanners say? (VirusTotal; also ASK <file>)
                   only the SHA-256 is sent, never the file
+
+  CHANGES         (sudo) what is different in /boot, and among the things that start
+                  by themselves?
+  ACCEPT [number ...]   (sudo) that was me: takes exactly what CHANGES has shown
 
   modes           (sudo; a restart goes on with the same one)
   WATCH           report everything, stop nothing
@@ -89,7 +96,8 @@ usage: SPINE [command]        (upper or lower case)
   for other programs and services
   event <grade> <src> <title> [detail]      grade: info|low|medium|high|critical
   daemon, gate, yara, yara-build, yara-scan, fix-worker, panic-worker,
-  panic-catch, panic-scan, panic-decide, scan-all, notify, decoys, paste";
+  panic-catch, panic-scan, panic-decide, scan-all, notify, decoys, paste,
+  changes-check, boot-check, boot-accept";
 
 /// Rust ignores SIGPIPE, so `spine status | head -n 5` would panic when `head`
 /// closes the pipe (and with panic = "abort" that dumps core and triggers the
@@ -105,7 +113,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
     // The services keep Rust's default (write errors are handled, not fatal).
-    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-catch" | "panic-scan" | "panic-decide" | "scan-all" | "notify") {
+    if !matches!(word.as_str(), "daemon" | "gate" | "yara" | "fix-worker" | "panic-worker" | "panic-catch" | "panic-scan" | "panic-decide" | "scan-all" | "notify" | "changes-check" | "boot-check" | "boot-accept") {
         restore_sigpipe();
     }
     let rest = args.get(1..).unwrap_or_default();
@@ -131,6 +139,11 @@ fn main() {
         "delete" => cli::delete(rest),
         "thaw" => cli::thaw(rest),
         "end" => cli::end(rest),
+        "changes" => changes::command(rest),
+        "accept" => changes::accept_command(rest),
+        "changes-check" => changes::check(),
+        "boot-check" => changes::boot_check(),
+        "boot-accept" => changes::boot_accept(),
         "status" => cli::status(),
         "test" => cli::test(),
         "event" => cli::event(rest),

@@ -3,18 +3,141 @@ let
   home = "/home/m-arts";
   auditctl = "${pkgs.audit}/bin/auditctl";
 
-  # Idempotent watch: remove it if already loaded ("-" = ignore "not found"),
-  # then add it. Otherwise a restart while the old rules are still loaded
-  # fails with "Rule exists".
-  watch = path: key: [
-    "-${auditctl} -W ${path} -p wa -k ${key}"
-    "${auditctl} -w ${path} -p wa -k ${key}"
+  # Idempotent watch: remove it if already loaded ("not found" is fine), then
+  # add it. Otherwise a restart while the old rules are still loaded fails with
+  # "Rule exists".
+  watch = path: key: "watch ${lib.escapeShellArgs [ path key ]}";
+
+  # Where something has to lie that wants to be there again after a restart.
+  # ONE list for two watchers:
+  #   SPINE CHANGES  compares all of it with what it was, at every start and daily
+  #   auditd         says at once who touched it, where `live` has a key. Not where
+  #                  NixOS or an installer writes a lot, and only where the folder
+  #                  above always exists (see the NOTE below)
+  # /nix/store is not here: read-only, and verified monthly (scanning.nix). What
+  # NixOS itself puts into /etc is recognised and no change.
+  at = kind: live: path: { inherit path kind live; };
+  inHome = live: path: at "session" live "${home}/${path}";
+
+  places = [
+    # Boot chain. auditd watches two folders in it (see audit-rules-late).
+    (at "boot" null "/boot" // { without = [ "/boot/grub/grubenv" ]; })
+  ]
+  # Read as root, and not made by NixOS: nobody has a reason to create them.
+  ++ map (at "system" "system-start") [
+    "/etc/ld-nix.so.preload" # loaded into every program
+    "/etc/ld.so.preload"
+    "/etc/profile.local"
+    "/etc/bashrc.local"
+    "/etc/zshenv.local"
+    "/etc/zprofile.local"
+    "/etc/zshrc.local"
+    "/root/.profile"
+    "/root/.bashrc"
+    "/root/.bash_profile"
+    "/root/.bash_login"
+    "/root/.zshenv"
+    "/root/.zprofile"
+    "/root/.zshrc"
+    "/root/.zlogin"
+  ]
+  ++ map (at "system" null) [
+    "/root/.ssh" # its live watch is in security.audit.rules below
+    "/root/.config/systemd"
+    "/root/.gitconfig"
+    # Made by NixOS. Something else in there is a surprise.
+    "/etc/NetworkManager/dispatcher.d"
+    "/etc/binfmt.d"
+    "/etc/dbus-1"
+    "/etc/modprobe.d"
+    "/etc/modules-load.d"
+    "/etc/pam.d"
+    "/etc/polkit-1"
+    "/etc/security"
+    "/etc/sudoers"
+    "/etc/sudoers.d"
+    "/etc/sysctl.d"
+    "/etc/systemd"
+    "/etc/tmpfiles.d"
+    "/etc/udev"
+    "/etc/xdg"
+    "/etc/profile"
+    "/etc/set-environment"
+    "/etc/bashrc"
+    "/etc/zshenv"
+    "/etc/zprofile"
+    "/etc/zshrc"
+    # rebuild.sh runs git as root: a hook in here would be root as well.
+    "/etc/nixos/.git/hooks"
+    "/etc/nixos/.git/config"
+  ]
+  # Things that run at login, or when a shell or a program is opened
+  ++ map (inHome "autostart") [
+    ".config/autostart"
+    ".config/autostart-scripts" # KDE, old
+    ".local/share/autostart"
+    ".config/hypr" # Hyprland runs every exec-once line
+    ".config/environment.d"
+    ".config/plasma-workspace/env"
+    ".config/plasma-workspace/shutdown"
+    ".local/share/dbus-1/services" # started when somebody asks for the name
+    ".profile"
+    ".bashrc"
+    ".bash_profile"
+    ".bash_login"
+    ".bash_logout"
+    ".zshenv"
+    ".zprofile"
+    ".zshrc"
+    ".zlogin"
+    ".zlogout"
+    ".xprofile"
+    ".xsession"
+  ]
+  ++ [
+    # .desktop files here shadow the system ones (a fake firefox.desktop runs
+    # something else from the menu). CELL EXPORT and Steam write here too: those
+    # changes are expected, accept them.
+    (inHome "autostart" ".local/share/applications"
+      // { without = [ "${home}/.local/share/applications/mimeinfo.cache" ]; })
+    # user units and the settings of systemd --user. Units can also live in
+    # XDG_DATA_HOME; beside them is nothing but the stamps of user timers.
+    (inHome null ".config/systemd")
+    (inHome "user-systemd" ".config/systemd/user")
+    (inHome "user-systemd" ".local/share/systemd/user")
+    # Every new server adds a line to known_hosts, and that starts nothing.
+    (inHome "user-ssh" ".ssh"
+      // { without = map (f: "${home}/.ssh/${f}") [ "known_hosts" "known_hosts.old" ]; })
+  ]
+  ++ map (inHome null) [
+    ".config/user-tmpfiles.d"
+    ".config/fish/config.fish"
+    ".config/fish/conf.d"
+    ".config/fish/functions"
+    ".config/zsh"
+    ".xinitrc"
+    ".pam_environment"
+    # Code that runs inside the desktop or the terminal
+    ".local/share/plasma"
+    ".local/share/kwin"
+    ".config/kitty"
+    # Programs installed for this user alone come first when a name is looked up
+    ".nix-profile"
+    ".local/state/nix/profile"
+    # git can be told to run something
+    ".gitconfig"
+    ".config/git/config"
   ];
 in
 {
   # PURPOSE: Kernel-level audit trail. Records "who touched what, and when"
   # for a few high-signal targets. Blocks nothing, changes no behavior.
   # The log (/var/log/audit/audit.log) is read by SPINE.
+
+  programs.spine.changes = {
+    places = map (p: removeAttrs p [ "live" ]) places;
+    busy = "/run/thorns-rebuild.lock"; # held by rebuild.sh
+  };
 
   # journald (sistem gunlugu) en fazla 500 MB yer kaplasin; eskiler silinir.
   # SPINE ve SKIN canli olaylari okur, aylarca geriye gerek yok.
@@ -47,7 +170,7 @@ in
   # Runs after sysinit (tmpfiles done). PartOf makes it reload whenever the
   # main rules service restarts (that one flushes all rules first with -D).
   systemd.services.audit-rules-late = {
-    description = "Load audit watches for /boot and the user's persistence points";
+    description = "Load audit watches for /boot and everything that starts by itself";
     wantedBy = [ "multi-user.target" ];
     after = [ "audit-rules-nixos.service" ];
     partOf = [ "audit-rules-nixos.service" ];
@@ -55,20 +178,23 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
-      ExecStart =
+      # One that cannot be loaded (somebody put a file where its folder should be)
+      # does not keep the others out; the unit fails at the end, and SPINE tells it.
+      ExecStart = pkgs.writeShellScript "audit-watches" (lib.concatStringsSep "\n" ([
+        ''
+          bad=0
+          watch() {
+            ${auditctl} -W "$1" -p wa -k "$2" 2>/dev/null || true
+            ${auditctl} -w "$1" -p wa -k "$2" || { echo "not watched: $1"; bad=1; }
+          }
+        ''
         # Boot chain: ESP fallback EFI binary and GRUB files
-        watch "/boot/EFI/BOOT" "boot"
-        ++ watch "/boot/grub" "boot"
-        # Things that run at login
-        ++ watch "${home}/.config/autostart" "autostart"
-        ++ watch "${home}/.config/hypr" "autostart"
-        ++ watch "${home}/.config/environment.d" "autostart"
-        ++ watch "${home}/.config/plasma-workspace/env" "autostart"
-        ++ watch "${home}/.config/plasma-workspace/shutdown" "autostart"
-        ++ watch "${home}/.local/share/applications" "autostart"
-        ++ watch "${home}/.config/systemd/user" "user-systemd"
-        ++ watch "${home}/.local/share/systemd/user" "user-systemd"
-        ++ watch "${home}/.ssh" "user-ssh";
+        (watch "/boot/EFI/BOOT" "boot")
+        (watch "/boot/grub" "boot")
+      ]
+      # Everything else from the list at the top
+      ++ map (p: watch p.path p.live) (lib.filter (p: p.live != null) places)
+      ++ [ "exit $bad" "" ]));
     };
   };
 
@@ -87,6 +213,8 @@ in
     "d ${home}/.local                   0755 m-arts users -"
     "d ${home}/.local/share             0755 m-arts users -"
     "d ${home}/.local/share/applications 0755 m-arts users -"
+    "d ${home}/.local/share/dbus-1      0755 m-arts users -"
+    "d ${home}/.local/share/dbus-1/services 0755 m-arts users -"
     "d ${home}/.local/share/systemd     0755 m-arts users -"
     "d ${home}/.local/share/systemd/user 0755 m-arts users -"
   ];

@@ -68,7 +68,7 @@ let
   };
 in
 {
-  imports = [ ./yara.nix ./decoys.nix ./panic.nix ./paste.nix ];
+  imports = [ ./yara.nix ./decoys.nix ./panic.nix ./paste.nix ./changes.nix ];
 
   options.programs.spine = {
     enable = lib.mkEnableOption "SPINE, a local security event hub and notifier";

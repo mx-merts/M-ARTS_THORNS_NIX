@@ -45,6 +45,10 @@ pub struct Paths {
     /// What each PANIC saw when it began.
     pub reports: PathBuf,
     pub gate: PathBuf,
+    /// Every file that was there and what it was (changes.rs); root only.
+    pub changes_known: PathBuf,
+    /// How many changes wait, for the report.
+    pub changes: PathBuf,
     pub audit_log: PathBuf,
     pub booted_kernel: PathBuf,
     pub latest_kernel: PathBuf,
@@ -78,6 +82,8 @@ impl Paths {
             panic: run.join("panic"),
             reports: dir.join("panic"),
             gate: run.join("gate.json"),
+            changes_known: dir.join("changes-known.json"),
+            changes: dir.join("changes.json"),
             audit_log: PathBuf::from("/var/log/audit/audit.log"),
             booted_kernel: PathBuf::from("/run/booted-system/kernel"),
             // Newest generation: what the next boot will run. Comparing with
@@ -115,6 +121,8 @@ impl Paths {
             panic: dir.join("panic"),
             reports: dir.join("reports"),
             gate: dir.join("gate.json"),
+            changes_known: dir.join("changes-known.json"),
+            changes: dir.join("changes.json"),
             audit_log: dir.join("audit.log"),
             booted_kernel: dir.join("booted"),
             latest_kernel: dir.join("latest"),

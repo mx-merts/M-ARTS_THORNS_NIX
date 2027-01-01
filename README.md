@@ -72,12 +72,11 @@ Flake tabanlı, modüler ve deklaratif bir NixOS yapılandırması. **Taşınabi
 
 nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 
-- **SPINE - güvenlik omurgası (Rust).** `modules/security/spine/` altındadır. LKRG, AIDE, auditd ve ClamAV'dan gelen olayları toplar, derecelendirir, dört deftere yazar ve bildirir. `HOLD` modunda (varsayılan; bilgisayar hep son kullanılan modla açılır) İndirilenler, Masaüstü ve USB'deki virüslü dosyanın **açılmasını engeller**; hiçbir şeyi silmez, taşımaz, kapatmaz. `SPINE` yazınca rapor verir. Ayrıntılar için [kendi README dosyasına](modules/security/spine/README.md) bakın.
+- **SPINE - güvenlik omurgası (Rust).** `modules/security/spine/` altındadır. LKRG, auditd ve ClamAV'dan gelen olayları toplar, derecelendirir, dört deftere yazar ve bildirir. `HOLD` modunda (varsayılan; bilgisayar hep son kullanılan modla açılır) İndirilenler, Masaüstü ve USB'deki virüslü dosyanın **açılmasını engeller**; hiçbir şeyi silmez, taşımaz, kapatmaz. `SPINE` yazınca rapor verir. `/boot`'ta ve kendiliğinden başlayan şeylerde (otomatik başlatma, kabuk dosyaları, kullanıcı servisleri, `/etc`'nin NixOS'a ait olmayan kısmı) bir şey değişince söyler (`SPINE CHANGES`). Ayrıntılar için [kendi README dosyasına](modules/security/spine/README.md) bakın.
 - **NOCER - ağ sertifikası yöneticisi (Rust).** `modules/security/nocer/` altındadır. Okul (MEB) gibi kurumların ağ sertifikalarını rebuild yapmadan açıp kapatır. Kapalı olan her yerden silinir ve silindiği kontrol edilir; açık olan her girişte bildirilir. Ayrıntılar için [kendi README dosyasına](modules/security/nocer/README.md) bakın.
 - **NERV - donanım sinir sistemi (Rust).** `modules/hardware/nerv/` altındadır. Açılışta bütün donanımı tarar, sürücüsü eksik parçaları bağlar; girişte hangi GRUB girdisinin uygun olduğunu ve bağlanamayan parçaları bildirir. `NERV` komutu bağlı parçaları listeler, `NERV <PARÇA> <N> ENABLE | DISABLE | INFO | RESET` ile parçalar yönetilir. Ayrıntılar için [kendi README dosyasına](modules/hardware/nerv/README.md) bakın.
 - **SKIN - ağ zarı (Rust).** `modules/network/skin/` altındadır. Ağ güvenliğinin beş katmanını (DNS, TUNNEL, KILLSWITCH, LAN, IDENTITY) tek komutla `SEAL` (en güçlü, her açılışta), `SEVER` (başka VPN ve ağ araçları için: WARP kapalı, herkes serbest, korunan programlar olan Firefox ve qBittorrent yalnız tünelden çıkar) ya da `ROT` (son çare, 30 dk) durumuna getirir; `SKIN ROT KS` gibi tek katman da değiştirilebilir. `SKIN LIVE` aynı ekranı canlı gösterir. Kill switch nftables ile ağdan önce kurulur; tünel düşünce ya da DNS susunca bildirim gönderir. Ayrıntılar için [kendi README dosyasına](modules/network/skin/README.md) bakın.
 - **ZAP - DPI ile engelleyen ağı aşma aracı (Rust).** `modules/network/zap/` altındadır. Trafiğe bakarak (DPI) engelleyen ağı iki yoldan aşar, işi zapret2 yapar. **WARP:** `sudo ZAP FIND WARP` WARP'ı TCP (MASQUE h2) üzerinden açacak stratejiyi bulur; `sudo ZAP ON` tüneli bu stratejiyle kurar, SKIN **SEAL**'da kalır, yani her şey her zamanki gibi gizli ve Firefox çalışır. **Siteler:** `sudo ZAP FIND <link>` tek siteye uyan 3-7 strateji bulur; `sudo ZAP ON` için SKIN kendiliğinden **SEVER**'a geçer (gerçek IP görünür), `sudo ZAP OFF` SEAL'a döndürür. Her açılışta kapalıdır. `sudo ZAP REPORT` ağın neyi nasıl engellediğini söyler (IP mi, isim mi). Ayrıntılar için [kendi README dosyasına](modules/network/zap/README.md) bakın.
-- **thorns-aide - dosya bütünlüğü denetimi.** `modules/security/aide/` altındadır. AIDE'yi sadece `/nix/store` ve git'in kapsamadığı yerlerde çalıştırır: `/boot` ve oturum açılışında çalışan "kalıcılık noktaları".
 - **VEIN - hızlı virüs taraması (Rust).** `modules/security/vein/` altındadır. `VEIN` yazınca ekranı açılır: hedef seçilir, Enter başlatır, `B` taramanın ortasında donanımı sonuna kadar kullandırır (ACCELERATE). Her dosyaya ClamAV, YARA-X ve URLhaus listesi birlikte bakar. Kesin virüsü olduğu yerde kilitler, hiçbir şeyi silmez ya da taşımaz; kararı `VEIN LOG` ekranında sen verirsin. Ayrıntılar için [kendi README dosyasına](modules/security/vein/README.md) bakın.
 - **JRUN - `.jar` çalıştırıcı.** `modules/programs/jrun.nix` dosyasındadır. Java `.jar` dosyalarını sorunsuz çalıştırmak için geliştirilmiştir. Varsayılan olarak kalkanlı: ev dizinini görmez (`modules/programs/run-shield.nix`).
 - **LRUN - yerel Linux uygulama çalıştırıcı.** `modules/programs/lrun.nix` dosyasındadır. Yerel (native) Linux uygulamalarını ve AppImage'ları sorunsuz çalıştırmak için geliştirilmiştir. JRUN gibi kalkanlı; sadece ELF ve `#!` betiklerini çalıştırır.
@@ -91,7 +90,7 @@ nixpkgs'ta bulunmayan, bu depo için özel olarak geliştirilmiş modüller:
 | --- | --- | --- |
 | Kernel sertleştirme | Kernel adreslerini gizler; ptrace, BPF, userfaultfd ve perf'i kısıtlar; belleği kullanımda sıfırlar (`init_on_alloc`); eski ağ protokollerini, dosya sistemlerini ve FireWire'ı kapatır | `hardening.nix` |
 | LKRG | Çalışan kernel'in ve süreç yetkilerinin bütünlüğünü izler; yetki yükseltme girişimlerini yakalar. **Sadece log modunda** çalışır | `lkrg.nix` |
-| AIDE | `/boot` ve kalıcılık noktalarındaki değişiklikleri yakalar | `aide/` |
+| SPINE CHANGES | `/boot`'taki ve kendiliğinden başlayan şeylerdeki değişiklikleri yakalar | `spine/`, `auditing.nix` |
 | auditd | Kritik dosyalara ve modül yüklemelerine kimin dokunduğunu kaydeder | `auditing.nix` |
 | ClamAV | SPINE kapısının ve haftalık taramanın tanığıdır. fangfrisch ile Sanesecurity imzalarını da ekler | `scanning.nix` |
 | SPINE kapısı | İndirilenler, Masaüstü ve USB'de bir dosya açılırken tanıklarına bir kez sorar: ClamAV, URLhaus (virüs dağıtan adreslerin listesi, ~66 MB) ve YARA (virüs ailelerini tarif eden kurallar, ~2 MB); ikisi de sadece elle, `rebuild.sh` güncellemesiyle iner. Virüsse ya da içinde böyle bir adres varsa açtırmaz (`Operation not permitted`). Yalnızca şüpheliyse (`fatura.pdf.exe`, indirdiğini çalıştıran betik) açar ama haber verir. Belgeler ve Resimler'deki beş tuzak dosyadan biri değişirse (fidye yazılımı) CRITICAL uyarı verir. `sudo SPINE QUARANTINE <no>` virüsü kilitli bir yere taşır, yanlış alarmsa `RESTORE` geri koyar. `sudo SPINE FIX` açıkken kesin virüs oraya kendiliğinden gider (USB'deki hariç); tuzak dosyayı bozan program da dondurulur (devam: `sudo SPINE THAW <no>`, bitir: `sudo SPINE END <no>`). `sudo SPINE PANIC` içeride bir şey olduğundan şüphelenince her şeyi olduğu yerde tutar (internet kesilir, programlar donar, yeni USB reddedilir; hiçbir şey silinmez); sonra bütün dosyaları okur ve her programı, ona ait her şey temizse açar; bulunan ya da içi görülemeyen (şifreli) dosya varsa kapalı tutar ve sorar. PANIC'i yalnızca `sudo SPINE HOLD` bitirir, yeniden başlatmak ya da SPINE'ı çökertmek bitirmez. zsh'e yapıştırılan bir komut internetten indirip hemen çalıştırıyorsa ya da gizli kod açıyorsa önce sorar. Şüphede ya da arızada dosya açılır, bilgisayar kilitlenmez. 25 MB üstü dosyalar indikten sonra arka planda, parça parça okunur | `spine/` |
@@ -124,8 +123,8 @@ sudo SPINE ALLOW 12            # Yanlış alarm: bu dosya açılabilsin (geri: D
 sudo SPINE LOCK dosya          # Tek dosyayı yerinde kilitle, hiçbir program açamaz (geri: UNLOCK dosya; liste: LOCK)
 sudo SPINE PANIC               # Her şeyi olduğu yerde dondur (geri: sudo SPINE HOLD; önce dene: SPINE PANIC TEST)
 sudo SPINE WATCH               # Engellemeyi bırak, sadece haber ver (geri: sudo SPINE HOLD)
-sudo thorns-aide check all     # AIDE kontrolünü elle çalıştır
-sudo thorns-aide accept persist  # Kalıcılık noktalarındaki BİLİNEN bir değişikliği onayla
+sudo SPINE CHANGES             # /boot'ta ve kendiliğinden başlayanlarda ne değişti?
+sudo SPINE ACCEPT              # Gösterilen değişiklikleri ben yaptım (bir kısmı: ACCEPT 1 2)
 VEIN                           # Tarama ekranı: hedef, hariç tutulanlar, donanım
 VEIN SPOT dosya                # Tek dosya ya da klasörü hemen tara (FULL, ROOT, HOME, BOOT da olur)
 VEIN LOG                       # Ne bulundu: kilitle, aç, sil, hariç tut
@@ -193,7 +192,7 @@ sudo nix eval --impure --raw /etc/nixos#nixosConfigurations.portable.pkgs.proton
 
 > **Not:** Bu depo GitHub'a, sadece bu repoya erişimi olan bir **deploy key** ile (`/root/.ssh/`) bağlanır. Bu yüzden git komutları `sudo` ile çalıştırılmalıdır. Anahtarın sadece yorumunu değiştirmek için `ssh-keygen -c -C "yeni yorum" -f <dosya>` kullanın; anahtarı yeniden üretirseniz yeni anahtarı GitHub'a da eklemeniz gerekir.
 
-> **Not:** Sistem her zaman `rebuild.sh` ile güncellenir. `nh` kurulu (paket arama, eski nesilleri temizleme gibi işler için), ama **`nh os switch` / `nh os boot` kullanmayın:** sayacı, `flake.lock` yedeğini, 3. parti girdi incelemesini, WARP duraklatmayı ve AIDE'nin `/boot` kaydını atlar. GRUB'da `DEV` adlı bir girdi çıkar, AIDE ertesi gün `/boot` için yanlış alarm verir.
+> **Not:** Sistem her zaman `rebuild.sh` ile güncellenir. `nh` kurulu (paket arama, eski nesilleri temizleme gibi işler için), ama **`nh os switch` / `nh os boot` kullanmayın:** sayacı, `flake.lock` yedeğini, 3. parti girdi incelemesini, WARP duraklatmayı ve SPINE'ın `/boot` kaydını atlar. GRUB'da `DEV` adlı bir girdi çıkar, SPINE bir sonraki bakışında `/boot` için yanlış alarm verir.
 
 > **Not:** Neovim ayarları (`~/.config/nvim`, LazyVim) için rebuild gerekmez; `sudo /etc/nixos/push.sh` onları `dotfiles/nvim` altına yedekler. Rebuild yalnızca sistem paketleri (`neovim.nix`) için gerekir.
 
@@ -210,11 +209,11 @@ Başta tek bir ekran çıkar, orada seçilir; sonra başında beklemek gerekmez.
  Y START    1-4 CHANGE    ENTER QUIT
 ```
 
-1. **Ekrandan önce:** Rebuild kilidi alınır (aynı anda iki rebuild çalışmasın diye). Tüm değişiklikler (yeni dosyalar dahil) `git add -A` ile eklenir; flake'ler yalnızca git'in bildiği dosyaları görür. AIDE `/boot`'u kontrol eder; rebuild dışında değişmişse sorar.
+1. **Ekrandan önce:** Rebuild kilidi alınır (aynı anda iki rebuild çalışmasın diye). Tüm değişiklikler (yeni dosyalar dahil) `git add -A` ile eklenir; flake'ler yalnızca git'in bildiği dosyaları görür. SPINE `/boot`'u kontrol eder; rebuild dışında değişmişse sorar.
 2. **`UPDATE`:** Bütün flake girdileri, Flatpak uygulamaları ve SPINE'ın listeleri (URLhaus 1 günden eskiyse, YARA yeni sürüm varsa) güncellenir. nixpkgs dışındaki girdiler (Serpantinum, nix-flatpak, Excalibur sürücüsü, GRUB teması; kodları root olarak ya da çekirdekte çalışır) değiştiyse eski → yeni commit ve GitHub karşılaştırma bağlantısıyla listelenir ve sorulur; Enter derseniz onlar eski sürümde kalır, nixpkgs yine güncellenir. Güncelleme kurulmazsa (derleme başarısız olursa, iptal ederseniz, Ctrl+C'ye basarsanız ya da terminal kapanırsa) `flake.lock` kendiliğinden eski haline döner.
 3. **`WARP`:** Güncelleme boyunca WARP ile kill switch kapatılsın mı. WARP üzerinden büyük indirmeler yavaş; Nix her dosyanın hash'ini doğruladığı için güvenlik kaybı yok, sadece hangi sunuculara (cache.nixos.org, GitHub, crates.io) bağlanıldığı görünür. Betik nasıl biterse bitsin ikisi sonunda geri açılır (`SKIN SEAL TUN KS`).
 4. **Derleme (`dry-activate`):** Yapılandırma tamamen derlenir, **hiçbir şey uygulanmaz**. Yeni sürümler derlenmezse bozuk paketlerin adı yazılır (`BROKEN`), `flake.lock` eski haline döner ve kendi değişiklikleriniz aynı çalıştırmada eski sürümlerle derlenir. O da başarısız olursa hatanın son satırları gösterilir, hiçbir şey kurulmaz ve gönderilmez.
-5. **`INSTALL ?`:** `y` derseniz GRUB her zaman ana yapılandırmadan kurulur ve hemen ardından AIDE `/boot` için yeni bir referans kaydı alır; sonra `INSTALL TO` satırındaki hedef (DESK, NVIDIA, NVIDIA-L, PRIME; başta şu an açık olan seçilidir) çalışan oturuma uygulanır. `GRUB ONLY` seçiliyse bir sonraki açılışta uygulanır.
+5. **`INSTALL ?`:** `y` derseniz GRUB her zaman ana yapılandırmadan kurulur ve SPINE `/boot`'ta rebuild'in yaptığını kabul eder (çekirdekler Nix'teki asıllarıyla karşılaştırılır; önceden değişmiş ve hâlâ öyle olan dosya listede kalır); sonra `INSTALL TO` satırındaki hedef (DESK, NVIDIA, NVIDIA-L, PRIME; başta şu an açık olan seçilidir) çalışan oturuma uygulanır. `GRUB ONLY` seçiliyse bir sonraki açılışta uygulanır.
 6. **`PUSH`:** Değişiklikler GitHub'a gönderilir (mesaj: tarih ve saat; kendi mesajınız için `sudo /etc/nixos/rebuild.sh -m "mesaj"`).
 
 Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyasındadır (bir önceki çalıştırma: `.1`).
@@ -222,7 +221,7 @@ Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyas
 ### Önemli notlar
 
 - Sayaç (`.rebuild-count`) yalnızca yeni nesil GRUB'a kurulduğunda artar. Başarısız veya yarıda bırakılan denemeler numara harcamaz.
-- Yeni nesil GRUB'a kurulduktan sonra canlı geçiş yarıda kalsa bile (Ctrl+C ya da terminal kapanması) sayaç, `flake.lock` ve AIDE'nin `/boot` kaydı o nesle göre kalır: GRUB'daki nesil, repodaki `flake.lock`'tan derlenmiş olandır. Yeniden başlatınca yeni nesil açılır.
+- Yeni nesil GRUB'a kurulduktan sonra canlı geçiş yarıda kalsa bile (Ctrl+C ya da terminal kapanması) sayaç, `flake.lock` ve SPINE'ın `/boot` kaydı o nesle göre kalır: GRUB'daki nesil, repodaki `flake.lock`'tan derlenmiş olandır. Yeniden başlatınca yeni nesil açılır.
 - GRUB girdileri, `NIXOS_LABEL_VERSION` sayesinde `T-113` gibi sade adlar alır. `nixos-rebuild`'in varsayılan tarih yer tutucusu (`1970-01-01`) görünmez.
 - Rebuild başarısız olursa `push` atlanır; böylece bozuk bir yapılandırma GitHub'a yedeklenmez.
 - `push` sırasında GitHub tarafında geçici bir hata olursa (örneğin `fatal error in commit_refs`) commit'ler yerelde güvende kalır. `push.sh` bir sonraki çalıştırmada bekleyen commit'leri kendiliğinden gönderir.
@@ -236,7 +235,7 @@ Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyas
 | fangfrisch (ek ClamAV imzaları) | Saatlik | |
 | URLhaus listesi (SPINE) | Sadece elle | `rebuild.sh` güncellemesiyle (liste 1 günden eskiyse) ya da `sudo systemctl start thorns-urlhaus`. Anahtar `/var/lib/secrets/urlhaus.key` (repoda değil) |
 | YARA kuralları (SPINE) | Sadece elle | `rebuild.sh` güncellemesiyle ya da `sudo systemctl start thorns-yara` |
-| AIDE kontrolü | Günlük | Hafif: sadece `/boot` ve birkaç kalıcılık noktası |
+| SPINE CHANGES | Her açılışta ve günlük | Hafif: sadece `/boot` ve kendiliğinden başlayan şeyler |
 | SPINE bütün dosyaları okur (`spine-scan-all`) | Pazar 14:00 | Hiçbir klasör ya da boyut atlanmaz; yalnızca haber verir. İlk sefer saatler sürer |
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
 | Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler |

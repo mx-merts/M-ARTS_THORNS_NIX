@@ -220,6 +220,14 @@ fn mode_bar(c: &Paint, mode: Mode, right: &str) -> String {
     screen::bar(c, code, mode.name(), text, right, screen::size().0)
 }
 
+/// What the last look at /boot and at the things that start by themselves has found.
+fn changes_now(paths: &Paths, now: u64) -> Option<(u64, String)> {
+    let v = load_json(&paths.changes);
+    let (at, waiting) = (u64_of(&v, "checked"), u64_of(&v, "waiting"));
+    let ago = format!("{} files, looked at {} ago", u64_of(&v, "watched"), span(now.saturating_sub(at)));
+    (at > 0).then(|| (waiting, if waiting > 0 { format!("sudo SPINE CHANGES   {ago}") } else { ago }))
+}
+
 pub fn report() -> i32 {
     let paths = Paths::system();
     let c = Paint::new();
@@ -252,6 +260,10 @@ pub fn report() -> i32 {
     match t0.saturating_sub(u64_of(&st, "heartbeat")) {
         age if age < 180 => row("WATCHING", good, "ON", &format!("for {}", span(t0.saturating_sub(u64_of(&st, "started"))))),
         _ => row("WATCHING", bad, "NO", "the collector is not running. Check: systemctl status spined"),
+    }
+
+    if let Some((waiting, text)) = changes_now(&paths, t0) {
+        row("CHANGES", if waiting > 0 { odd } else { good }, &if waiting > 0 { waiting.to_string() } else { "NONE".into() }, &text);
     }
 
     let all: Vec<(ThreatView, &str)> = threats_now(&paths, &events)
@@ -440,6 +452,9 @@ pub fn show(args: &[String]) -> i32 {
             "  Was this you? Then: sudo SPINE CLEAR {id}\n  \
              If not: disconnect USB drives, freeze the program if it is named above, and do not restart the computer."
         ),
+        "SEEN" if str_of(e, "src") == "changes" => {
+            println!("  What exactly:       sudo SPINE CHANGES\n  All of it was you:  sudo SPINE ACCEPT")
+        }
         "SEEN" => println!("  Was this you (an update, a new program)? Then: sudo SPINE CLEAR {id}"),
         "ALLOWED" => println!("  You allowed this file. Take it back: sudo SPINE DENY {id}"),
         _ => println!("  You marked this as dealt with."),
@@ -996,6 +1011,10 @@ pub fn status() -> i32 {
     }
     if let n @ 1.. = u64_of(&g, "locked") {
         println!("locks      : {n} files that no program can open (sudo SPINE LOCK)");
+    }
+    match changes_now(&paths, now()) {
+        Some((n, text)) => println!("changes    : {n} wait ({text})"),
+        None => println!("changes    : not looked yet (systemctl status spine-changes)"),
     }
     let audit_ok = st.get("audit_log").and_then(Value::as_bool).unwrap_or(false);
     println!("audit log  : {}", if audit_ok { "readable by daemon" } else { "not found" });

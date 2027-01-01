@@ -310,7 +310,7 @@ impl Gate {
         a.1.contains(sum)
     }
 
-    /// Would HOLD refuse this program? Root may read (scanners, CSCAN, cleanup)
+    /// Would HOLD refuse this program? Root may read (scanners, VEIN, cleanup)
     /// but nobody may run it.
     fn refuses(&self, bad: &BadFile, uid: u32, exec: bool) -> bool {
         if !self.hold.load(Relaxed) || self.is_allowed(bad) {

@@ -1,4 +1,4 @@
-# SPINE-0.7.0 — Security Spine
+# SPINE-0.8.0 — Security Spine
 
 > The backbone of THORNS: it sees everything that concerns security, grades it, writes it down and reports it. In `HOLD` it also keeps malware from being opened, in `FIX` it locks it away as well, and in `PANIC` it holds the whole computer. SKIN watches the network, NERV the hardware.
 
@@ -13,6 +13,8 @@ SPINE LOG              # all of it, unfiltered
 SPINE SHOW 12          # one entry
 SPINE ASK 12           # what do 70 other scanners say? (also: ASK <file>)
 SPINE STATUS           # is every part running?
+sudo SPINE CHANGES     # what changed in /boot and among the things that start by themselves?
+sudo SPINE ACCEPT      # that was me (only some: ACCEPT 1 2)
 sudo SPINE WATCH       # report everything, stop nothing
 sudo SPINE HOLD        # malware cannot be opened (the default)
 sudo SPINE FIX         # and what is surely malware goes into quarantine
@@ -274,6 +276,32 @@ For 0.6.8 it was tried again, also by a reviewer who had not seen it being writt
 | On normal days, a big file in Downloads that some program opened every few seconds was never read, and never blocked | 0.6.2, closed in 0.6.8 |
 | Readers for programs were busy with huge files, or stood in a row for something nobody waited for | 0.6.3, closed in 0.6.8 |
 
+## Changes
+
+Malware wants to be there again after a restart. For that it has to leave something behind. `sudo SPINE CHANGES` (`changes.rs`) compares the places where that is possible with what they were, two minutes after every start and once a day.
+
+| Where | Grade | For example |
+| --- | --- | --- |
+| `/boot` | CRITICAL | The boot loader, its menu, the kernels |
+| What runs as root | HIGH | Files in `/etc` that NixOS did not make, `/root/.ssh`, the git hooks of `/etc/nixos` |
+| What runs at login | MEDIUM | Autostart, user services, shell files, the menu, widgets, `~/.ssh` |
+
+The whole list is in `modules/security/auditing.nix`, for two watchers at once: CHANGES says **what** is different, auditd says at once **who** did it (only where that does not mean a flood of lines).
+
+- **Told once.** A change is one notification, and then a line on the list until you accept it, or until it is as it was. If it changes again it is told again.
+- **`ACCEPT` takes only what `CHANGES` has shown**, exactly like that. If somebody puts a file there while you read, it is not accepted but shown.
+- **It sees** new and missing files, content, owner, rights, where a link points to and what lies there, special rights of a program (`setcap`, ACLs), and files nobody can delete (`chattr +i`).
+- **NixOS's own work is no change.** Links and copies in `/etc` that are exactly what the running system says do not count, and neither does what an update does to a link into the system, as long as every step of it lies there. A file of NixOS that is **missing** in `/etc` is no change either: the next start brings it back.
+- **Kernels** in `/boot/kernels` are compared with their originals in the Nix store, at every check. That matters after a rebuild too: GRUB's installer skips a file that is there already, also a damaged one.
+- **A rebuild** takes over what it changed in `/boot` itself. What was different before it, and still is, stays on the list (`spine boot-check`, `spine boot-accept` in `rebuild.sh`).
+- **Files above 8 MB** outside of `/boot` are compared by size and time of the last change. Of one place not more than 10,000 files and 256 MB are read, for 10 seconds of work; a place that is fuller than that stays on the list for as long as it is.
+
+**What it cannot do:** the list (`/var/lib/spine/changes-known.json`) lies on the same disk, and whoever is root can rewrite it. If it disappears or is damaged, that is reported. What was there at the very first look counts as known. Two checks a day apart do not see a file that came and went in between; auditd does, where it watches.
+
+A reviewer who had not seen it being written attacked it before it was installed (1 Jan 2027) and got through in several ways, closed since and now unit tests: a link into `/proc` that never ends held up the check and the rebuild, any program could keep it waiting by holding the lock of `rebuild.sh`, and a link could lead out of the Nix store and back in without anybody noticing where.
+
+Until 0.7 this was AIDE with a script around it (`thorns-aide`). Tried on 1 Jan 2027, that did not notice a link that pointed somewhere else if both names had the same length, a changed file behind a link, rights given with `setcap`, or `chattr +i`; its `accept` took over files it had never shown, and after a rebuild it took over whatever was in `/boot`.
+
 ## Decoys
 
 Ransomware takes every document and picture it finds. Five ordinary looking files wait for it, and nobody else has a reason to change them:
@@ -362,6 +390,7 @@ One file, `/var/lib/spine/events.jsonl`; the books are views of it. Every line i
 | `source/src/catch.rs`, `who.rs`, `skin.rs` | PANIC: every program before its first step, who may go on unread, and whether the tunnel stands |
 | `source/src/panic.rs`, `screen.rs`, `decide.rs`, `panic.nix` | PANIC, what it shows, what it asks, the script that opens everything again |
 | `source/src/event.rs` | Log and books |
+| `source/src/changes.rs`, `changes.nix` | Changes in `/boot` and among the things that start by themselves |
 | `source/src/audit.rs`, `clam.rs`, `lkrg.rs`, `kernel.rs`, `flaws.rs` | Sources of events |
 | `source/src/cli.rs`, `notify.rs` | Report and commands, notifications |
 | `source/src/lib.rs`, `main.rs` | All parts as a library (`spine_core`, for VEIN), the program |

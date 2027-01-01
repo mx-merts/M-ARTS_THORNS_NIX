@@ -74,6 +74,7 @@ fn classify(key: &str, from_store: bool, failed: bool) -> (String, &'static str)
         "boot" => ("Boot partition changed".to_string(), if from_store { "low" } else { "critical" }),
         "nocer" => ("NOCER state changed".to_string(), if from_store { "low" } else { "medium" }),
         "autostart" => ("Autostart entry changed".to_string(), "medium"),
+        "system-start" => ("File that runs as root changed".to_string(), if from_store { "medium" } else { "critical" }),
         "user-systemd" => ("User systemd unit changed".to_string(), "medium"),
         other => (format!("Audit event: {other}"), "low"),
     };

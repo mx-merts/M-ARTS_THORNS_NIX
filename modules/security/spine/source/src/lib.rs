@@ -9,6 +9,7 @@ pub mod allow;
 pub mod ask;
 pub mod audit;
 pub mod catch;
+pub mod changes;
 pub mod clam;
 pub mod cli;
 pub mod daemon;

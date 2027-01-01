@@ -36,7 +36,6 @@
     ../../modules/security/nocer
     ../../modules/security/spine
     ../../modules/security/vein
-    ../../modules/security/aide
     ../../modules/security/lkrg.nix
     ../../modules/security/firefox.nix
 

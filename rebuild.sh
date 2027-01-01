@@ -208,8 +208,8 @@ RESULT="NOTHING CHANGED"
 UPDATE_RESULT=""
 WARP_RESULT=""
 PUSH_RESULT=""
-AIDE_CHECK="-"
-AIDE_RESULT="-"
+BOOT_BEFORE="-"
+BOOT_RESULT="-"
 RESTART=""
 WARP_PAUSED=0
 DONE=0
@@ -267,7 +267,7 @@ end() {
   [ -n "$RESTART" ] && value RESTART "$RESTART"
   value LOG "$REBUILD_LOG"
   say ""
-  echo "=== END: $RESULT | update: $UPDATE_RESULT | push: $PUSH_RESULT | AIDE: $AIDE_RESULT"
+  echo "=== END: $RESULT | update: $UPDATE_RESULT | push: $PUSH_RESULT | /boot: $BOOT_RESULT"
 }
 
 # What went wrong, on the screen: from the first error of this step on, else its end.
@@ -321,13 +321,28 @@ detect_specialisation() {
   done
 }
 
+# SPINE knows how /boot was left (modules/security/spine, changes.rs).
+#   before: 0 = as it was left, 1 = it was changed since, 3 = it has no list yet
+#   after:  takes over what the rebuild did; 1 = something is not fine
+# A generation from before SPINE 0.8 (1 Jan 2027) has thorns-aide instead: the rebuild that
+# brings 0.8 still runs on it, and so does one after going back to such a generation.
+boot_watch() {
+  if [ -e /etc/spine/places.json ]; then
+    if [ "$1" = before ]; then spine boot-check; else spine boot-accept; fi
+  elif command -v thorns-aide >/dev/null 2>&1; then
+    if [ "$1" = before ]; then thorns-aide pre-rebuild --alert; else thorns-aide post-rebuild; fi
+  else
+    return 3
+  fi
+}
+
 # Runs once, right after "nixos-rebuild boot" put T-N into GRUB (do_rebuild),
 # BEFORE the live activation: if that is interrupted (Ctrl+C, or the
 # terminal dying while the session restarts) the new generation is still
 # in GRUB, so flake.lock must stay (GRUB boots what was built from it), the
 # counter must be consumed (else the next rebuild reuses T-N for another
-# generation) and AIDE must take /boot as its new baseline (else the next
-# pre-check reports /boot as changed outside a rebuild).
+# generation) and SPINE must take over what changed in /boot (else the next
+# check reports /boot as changed outside a rebuild).
 boot_installed() {
   [ "$BOOT_INSTALLED" = 1 ] && return 0
   BOOT_INSTALLED=1
@@ -337,16 +352,21 @@ boot_installed() {
   RESTART="$(paint $YELLOW NEEDED)"
   # The updated flake.lock is now what GRUB boots: keep it (it gets pushed).
   UPDATE_KEPT=1
-  if command -v thorns-aide >/dev/null 2>&1; then
-    if thorns-aide post-rebuild; then
-      AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refreshed"
-    else
-      AIDE_RESULT="pre-check ${AIDE_CHECK}, baseline refresh FAILED"
+  local said rc
+  said="$(boot_watch after 2>&1)"
+  rc=$?
+  echo "$said"
+  case "$rc" in
+    0) BOOT_RESULT="before: ${BOOT_BEFORE}, after: accepted" ;;
+    3) BOOT_RESULT="nobody watches it" ;;
+    *)
+      BOOT_RESULT="before: ${BOOT_BEFORE}, after: NOT FINE ($rc)"
       stop_ticker
-      say " $(paint $RED "AIDE: BASELINE OF /boot NOT REFRESHED")"
+      say " $(paint $RED "/BOOT IS NOT FINE")   $([ -e /etc/spine/places.json ] && echo "sudo SPINE CHANGES" || echo "sudo thorns-aide check boot")"
+      tail -n 15 <<<"$said" | sed 's/^/   /' >&3
       DRAWN=0
-    fi
-  fi
+      ;;
+  esac
 }
 
 # The real rebuild.
@@ -355,7 +375,10 @@ boot_installed() {
 #   return 2: GRUB installed (new generation exists) but live activation
 #             failed -> a reboot applies it
 do_rebuild() {
-  # 1) Build + set the profile + install GRUB from the BASE config.
+  # 1) Build + set the profile + install GRUB from the BASE config. /boot is looked at once
+  # more first: an update can take an hour, and what somebody changes in that time is not
+  # the work of this rebuild. It is told, and stays on SPINE's list.
+  [ -e /etc/spine/places.json ] && boot_watch before
   NIXOS_LABEL_VERSION=":-:-:T-${N}:-:-:" nixos-rebuild boot --flake $REPO#portable --impure "$@" </dev/null || return 1
   boot_installed
 
@@ -710,9 +733,12 @@ do_build() {
 
 # ── Before the screen ────────────────────────────────────────────────────────
 # Guarantees that no second rebuild mutates /boot or flake.lock between the
-# AIDE pre-check and the post-rebuild re-baseline (the 2026-10-25 race, back
+# look at /boot before and after it (the 2026-10-25 race, back
 # when an automatic weekly upgrade existed; removed 29 Nov 2026: updates are
 # only done here, by hand). /run is tmpfs: no stale locks.
+# For root alone: whoever can open the file can hold the lock, and SPINE waits for it too.
+(umask 077 && : >>"$LOCK_FILE")
+chmod 600 "$LOCK_FILE"
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   say " $(paint $YELLOW "ANOTHER REBUILD IS RUNNING")"
@@ -730,26 +756,32 @@ git -C $REPO status
 git -C $REPO diff --cached --stat
 mapfile -t CHANGED < <(git -C $REPO diff --cached --name-only HEAD)
 
-# AIDE: compare /boot with its baseline BEFORE touching it. A rebuild changes
+# Is /boot as it was left? Looked at BEFORE touching it. A rebuild changes
 # /boot legitimately, so anything that differs now happened outside a rebuild.
-AIDE_SHOWN="-"
-if command -v thorns-aide >/dev/null 2>&1; then
-  if AIDE_SAID="$(thorns-aide pre-rebuild --alert 2>&1)"; then
-    AIDE_CHECK=clean
-    AIDE_SHOWN="$(paint $GREEN CLEAN)"
-    echo "$AIDE_SAID"
-  else
-    AIDE_CHECK=DIFFERS
-    AIDE_SHOWN="$(paint $RED "CHANGED OUTSIDE A REBUILD")"
-    echo "$AIDE_SAID"
-    tail -n 15 <<<"$AIDE_SAID" | sed 's/^/   /' >&3
-    if ! ask "/BOOT CHANGED OUTSIDE A REBUILD, GO ON"; then
-      AIDE_RESULT="DIFFERS - aborted"
+BOOT_SAID="$(boot_watch before 2>&1)"
+BOOT_RC=$?
+echo "$BOOT_SAID"
+case "$BOOT_RC" in
+  0)
+    BOOT_BEFORE=clean
+    BOOT_SHOWN="$(paint $GREEN CLEAN)"
+    ;;
+  3)
+    BOOT_BEFORE="no list"
+    BOOT_SHOWN="$(paint $YELLOW "NOT KNOWN YET")"
+    ;;
+  *)
+    BOOT_BEFORE=DIFFERS
+    BOOT_SHOWN="$(paint $RED "CHANGED OUTSIDE A REBUILD")"
+    [ "$BOOT_RC" = 1 ] || BOOT_SHOWN="$(paint $RED "COULD NOT BE CHECKED")"
+    tail -n 15 <<<"$BOOT_SAID" | sed 's/^/   /' >&3
+    if ! ask "/BOOT: $([ "$BOOT_RC" = 1 ] && echo "CHANGED OUTSIDE A REBUILD" || echo "COULD NOT BE CHECKED"), GO ON"; then
+      BOOT_RESULT="$BOOT_BEFORE - aborted"
       end
       exit 0
     fi
-  fi
-fi
+    ;;
+esac
 
 SPEC="$(detect_specialisation)"
 N=$(($(cat "$COUNT_FILE" 2>/dev/null || echo 0) + 1))
@@ -792,7 +824,7 @@ else
   value CHANGES "${#CHANGED[@]} $files   $(paint $DIM "$(basename -a "${CHANGED[@]}" | head -n 6 | paste -sd ' ')")"
 fi
 value BOOTED "$(target_name "$SPEC")"
-value /BOOT "$AIDE_SHOWN"
+value /BOOT "$BOOT_SHOWN"
 say ""
 
 HIGH=0
@@ -889,7 +921,7 @@ if [ "$RC" -eq 1 ]; then
   exit 1
 fi
 # RC 0 or 2: a new generation with label T-N is in GRUB. The counter,
-# flake.lock and the AIDE baseline were already handled by boot_installed.
+# flake.lock and the list of /boot were already handled by boot_installed.
 if [ "$RC" -eq 2 ]; then
   MARK[PUSH]=off # the change is not pushed before it ran
   finish INSTALL bad "IN GRUB, BUT NOT ACTIVE"
