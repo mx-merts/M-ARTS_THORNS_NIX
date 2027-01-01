@@ -12,31 +12,10 @@ let
     inherit (config.programs.firefox) policies;
   };
 
-  rebuildBundle = pkgs.writeShellApplication {
-    name = "nocer-rebuild-bundle";
-    runtimeInputs = [ pkgs.coreutils ];
-    text = ''
-      set -euo pipefail
-
-      OUT="${cfg.bundlePath}"
-      STATE="${cfg.stateDir}"
-
-      tmp="$(mktemp)"
-      trap 'rm -f "$tmp"' EXIT
-
-      cat /etc/ssl/certs/ca-certificates.crt > "$tmp"
-
-      if [ -d "$STATE/enabled" ]; then
-        shopt -s nullglob
-        for f in "$STATE"/enabled/*; do
-          [ -f "$f" ] || continue
-          printf '\n' >> "$tmp"
-          cat "$f" >> "$tmp"
-        done
-      fi
-
-      install -m 0644 "$tmp" "$OUT"
-    '';
+  # Yollar tek yerden: hem servisler hem kullanicinin oturumu ayni yerlere bakar.
+  paths = {
+    NOCER_STATE_DIR = cfg.stateDir;
+    NOCER_BUNDLE_PATH = cfg.bundlePath;
   };
 in
 {
@@ -58,7 +37,7 @@ in
     setGlobalEnv = mkOption {
       type = types.bool;
       default = true;
-      description = "SSL_CERT_FILE ve benzeri env değişkenlerini global ayarla.";
+      description = "SSL_CERT_FILE ve benzeri env değişkenlerini ve nix-daemon'u NOCER listesine bağla.";
     };
 
     manageFirefoxPolicy = mkOption {
@@ -79,7 +58,7 @@ in
     # Onceden 0775 root:wheel idi -- kullanici yetkisiyle calisan HERHANGI bir
     # program sudo'suz sahte CA ekleyebiliyor veya Firefox politikalarini
     # (zorunlu eklenti, proxy vb.) degistirebiliyordu. Artik degisiklik icin
-    # "sudo nocer" gerekir; okuma (nocer list) herkese acik.
+    # root gerekir (nocer sifreyi kendisi sorar); okuma (nocer list) herkese acik.
     # "Z" satiri: daha once kullanici tarafindan olusturulmus dosyalarin
     # sahipligini de geriye donuk olarak root'a cevirir.
     systemd.tmpfiles.rules = [
@@ -101,45 +80,32 @@ in
       "firefox/policies/policies.json".source = lib.mkForce "${cfg.stateDir}/firefox-policies.json";
     };
 
-    # Birlesik dosyayi acilista ve Nix politikalari her degistiginde yeniden
-    # uretir (nocer her calismada politikayi yazar; "list" hicbir seyi degistirmez).
-    systemd.services.nocer-firefox-policy = lib.mkIf cfg.manageFirefoxPolicy {
-      description = "Merge Nix Firefox policies with NOCER certificates";
+    # Acilista, Nix politikalari ya da sistemin CA listesi degisince: butun
+    # dosyalari (bundle, Firefox politikasi, Nix ayari) iki klasorden yeniden
+    # uretir. switch sadece AKTIF birimleri yeniden baslatir, bu yuzden
+    # RemainAfterExit + restartTriggers.
+    systemd.services.nocer-sync = {
+      description = "NOCER: trust what is on (boot / system change)";
       wantedBy = [ "multi-user.target" ];
+      before = [ "multi-user.target" "nix-daemon.service" ];
       after = [ "systemd-tmpfiles-setup.service" ];
-      restartTriggers = [ firefoxBasePolicy ];
+      environment = paths;
+      restartTriggers = [ firefoxBasePolicy config.environment.etc."ssl/certs/ca-certificates.crt".source ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${nocer}/bin/nocer list";
+        ExecStart = "${nocer}/bin/nocer sync";
       };
     };
 
-    # Calisma aninda (sertifika ac/kapa): nocer ve asagidaki .path birimi
-    # bunu baslatir. RemainAfterExit YOK: aktif kalsaydi .path birimi onu
-    # bir daha baslatamazdi.
+    # enabled/ klasoru NOCER disinda degisirse (elle ya da geri yuklemeyle).
+    # RemainAfterExit YOK: aktif kalsaydi .path birimi onu bir daha baslatamazdi.
     systemd.services.nocer-rebuild = {
-      description = "Rebuild NOCER CA bundle";
+      description = "NOCER: trust what is on (folder changed)";
+      environment = paths;
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${rebuildBundle}/bin/nocer-rebuild-bundle";
-      };
-    };
-
-    # Acilista ve sistemin CA listesi degisince (nixpkgs guncellemesi):
-    # bundle /etc/ssl/certs/ca-certificates.crt'nin bir kopyasini iceriyor;
-    # eskiden yeni kok sertifikalar ancak yeniden baslatinca geliyordu.
-    # switch sadece AKTIF birimleri yeniden baslatir, bu yuzden
-    # RemainAfterExit + restartTriggers ayri bir birimde.
-    systemd.services.nocer-bundle-sync = {
-      description = "Rebuild NOCER CA bundle (boot / system CA change)";
-      wantedBy = [ "multi-user.target" ];
-      before = [ "multi-user.target" ];
-      restartTriggers = [ config.environment.etc."ssl/certs/ca-certificates.crt".source ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "${rebuildBundle}/bin/nocer-rebuild-bundle";
+        ExecStart = "${nocer}/bin/nocer sync";
       };
     };
 
@@ -152,10 +118,30 @@ in
       };
     };
 
+    # Her giriste: acik sertifika varsa bildirim; kapali olan Firefox'ta ya da
+    # baska bir depoda kalmissa (o sirada acikti) temizler.
+    systemd.user.services.nocer-login = {
+      description = "NOCER: what is on, and nothing left of what is off";
+      wantedBy = [ "graphical-session.target" ];
+      partOf = [ "graphical-session.target" ];
+      after = [ "graphical-session.target" ];
+      environment = paths;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${nocer}/bin/nocer login";
+      };
+    };
+
+    # Hazir paketleri nix-daemon indirir ve o, oturumun ortam degiskenlerini
+    # gormez. "!include": dosya yoksa (NOCER hic calismadiysa) Nix sessizce
+    # kendi listesiyle devam eder, indirmeler durmaz.
+    nix.extraOptions = lib.mkIf cfg.setGlobalEnv ''
+      !include /run/nocer-nix.conf
+    '';
+
     # PAM üzerinden TÜM shell'lere dağıt (login olsun olmasın)
     environment.sessionVariables = lib.mkMerge [
-      { NOCER_STATE_DIR   = cfg.stateDir;
-        NOCER_BUNDLE_PATH = cfg.bundlePath; }
+      paths
       (lib.mkIf cfg.setGlobalEnv {
         SSL_CERT_FILE       = cfg.bundlePath;
         NIX_SSL_CERT_FILE   = cfg.bundlePath;

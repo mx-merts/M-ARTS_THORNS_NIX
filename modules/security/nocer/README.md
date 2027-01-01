@@ -1,76 +1,72 @@
-# NOCER-0.0.4 — NixOS Runtime Certificate Manager
+# NOCER
 
-> **NO**S + **CER**tificate. Okul/kurumsal ağ sertifikalarını (MEB gibi) terminal üzerinden anlık aç/kapa yapmak için yazılmış hafif bir Rust aracıdır.
+Okul ya da kurum ağının sertifikasını (MEB gibi) rebuild yapmadan açıp kapatır.
 
-## Neden?
+Açık bir sertifikanın sahibi, o ağdaki şifreli trafiğini okuyabilir. Bu yüzden kural tek:
+**listede OFF olan sertifika hiçbir yerde kalmaz.** NOCER siler, sonra silinip silinmediğine
+bakar; bir yerde kaldıysa yerini söyler.
 
-NixOS'ta sistem CA deposu **read-only**'dir (`/etc/ssl/certs/ca-certificates.crt` → nix store). Yani bir sertifikayı `security.pki.certificateFiles` ile eklemek `nixos-rebuild switch` gerektirir. Okul ağına girip çıkarken her seferinde rebuild yapmak istemiyorsan, NOCER tam sana göre.
+    nocer                  ekran (sifreyi kendisi sorar)
+    nocer list             ne acik, ne kapali
+    nocer add <dosya>      ekler, kapali baslar
+    nocer enable <ad>      acar
+    nocer disable <ad>     her yerden kapatir
+    nocer remove <ad>      kapatir ve siler
 
-## Ne yapar?
+Ekranda: `↑ ↓` seç, `ENTER` aç/kapat, `A` ekle, `D` sil, `X` kapat. Listenin altında yalnızca
+yapılması gereken bir şey varsa yazı çıkar (`RESTART FIREFOX` gibi).
 
-- İndirdiğin `.crt` / `.pem` / `.cer` / `.der` dosyasını **otomatik algılar ve `openssl x509` ile yeniden yazar** (0.0.3): depoya sadece sertifikanın kendisi girer. Tek dosyada birden fazla sertifika (bir isimle iki CA'ya güvenme), sembolik bağlantı ve geçersiz dosya reddedilir; CA olmayan (`CA:TRUE` yok) sertifika eklenir ama bu belirtilir
-- Sertifikayı **runtime'da açar/kapatır** (rebuild yok, boot yok)
-- Listeleme (`nocer list`) herkese açık; ekleme/açma/kapama/silme `sudo nocer` ister (state yalnızca root'a yazılabilir)
+## Açık sertifikaya kim güvenir?
 
-Açık bir sertifikayı kullananlar:
-
-| Nerede | Kimler | Nasıl |
+| Nerede | Kim | Ne zaman |
 | --- | --- | --- |
-| `/run/nocer-ca-bundle.crt` | curl, git, python, node, nix ve `SSL_CERT_FILE` okuyan her şey | Ortam değişkenleri (anında) |
-| Firefox | Firefox | Politika (`Certificates.Install`); Firefox'u yeniden başlatınca |
-| `~/.pki/nssdb` | Electron/Chromium uygulamaları: Discord, VS Code, Spotify, Obsidian | `certutil` ile eklenir (depo varsa) |
-| Flatpak uygulamaları | Hepsi (Lutris ve Heroic dahil) | Bundle salt okunur bağlanır (`flatpak.nix`: genel izin; Heroic'in izinleri sıfırlandığı için orada ayrıca) |
+| `/run/nocer-ca-bundle.crt` | `curl`, `git`, `python`, `node`, `nix` ve `SSL_CERT_FILE` okuyan her şey | Yeni açılan programda |
+| `/run/nocer-nix.conf` | `nix-daemon` (rebuild'in indirdiği hazır paketler) | Sonraki indirmede |
+| Firefox politikası | Firefox | Yeniden başlayınca |
+| `~/.pki/nssdb`, `~/.local/share/pki/nssdb` | Discord, VS Code, Spotify, Obsidian, Chromium | Yeniden başlayınca |
+| Flatpak | Dosya onlara açıktır (`flatpak.nix`); kendi deposunu kullanan uygulama okumayabilir | Yeniden başlayınca |
 
-### Kapatınca gerçekten kapanır
+**Güvenmeyenler (bilerek):** Java, ClamAV ve diğer arka plan servisleri. Nix'in derleme
+sırasında kendi korumalı alanında indirdiği kaynaklar da (git, cargo) bu listeyi görmez.
 
-Firefox, politikayla eklenen sertifikayı profilinin kendi deposuna **kalıcı olarak kopyalar** ve listeden çıkınca silmez. Bu yüzden NOCER bir sertifikayı kapatırken ya da silerken onu **parmak iziyle** şu depolardan da temizler:
+## Kapatınca
 
-- Firefox profilleri (`~/.mozilla/firefox/*` ve `~/.config/mozilla/firefox/*`)
-- `~/.pki/nssdb` ve `~/.local/share/pki/nssdb`
+- Yukarıdaki dosyalardan çıkar.
+- Bütün kullanıcıların Firefox, Thunderbird ve LibreWolf profillerinden, ortak depolarından ve
+  Flatpak uygulamalarının depolarından **içeriğine bakılarak** silinir. Firefox, politikayla
+  gelen sertifikayı profiline kopyalar ve kendisi silmez.
+- Aynı sertifikayı elle de eklediysen o kopya da silinir.
+- Sonra hepsine yeniden bakılır. Bir yerde kaldıysa `IS OFF BUT STILL IN …` yazar ve `D` onu
+  listeden silmez, unutulmasın diye.
+- O sırada açık olan program eskisini bilir: `RESTART …` satırında adı yazar. NOCER yalnızca
+  sertifika deposunu açık tutan programları görebilir; emin olmak için oturumu kapatıp aç.
 
-İşlem `sudo` altında bile **senin kullanıcı kimliğinle** yapılır, dosya sahipliği bozulmaz. Firefox açıksa NOCER yeniden başlatmanı söyler.
+Her oturum açılışında aynı temizlik yeniden yapılır, açık sertifika varsa bildirim gelir.
 
-## Kullanım
+## Dosyalar
 
-```bash
-nocer                         # TUI (okuma); değişiklik için: sudo nocer
-nocer list                    # sertifikaları listele
-nocer --version               # NOCER-0.0.4
+`/var/lib/nocer/certs/` içindeki her dosya bir sertifikadır, `enabled/` içindeki bağlantı onu
+açar. Bozulabilecek ayrı bir liste yoktur; gerisi bu ikisinden üretilir. `index.json` yalnızca
+0.0.4 içindir: eski bir nesilden açılırsa kapalı olanı yeniden açmasın. Yalnızca root yazabilir.
 
-sudo nocer add ~/Downloads/MEB_SERTIFIKASI.cer
-sudo nocer enable MEB_SERTIFIKASI.cer
-sudo nocer disable MEB_SERTIFIKASI.cer
-sudo nocer remove MEB_SERTIFIKASI.cer
-```
+Eklerken bağlantı (symlink), birden fazla sertifika taşıyan dosya ve zaten listede olan
+sertifika reddedilir; depoya dosyanın kendisi değil, yalnızca içindeki sertifika yazılır.
 
-TUI tuşları: `↑/↓` gezin, `Enter` aç/kapa, `A` ekle (fzf ile seç), `D` sil, `Q` çık.
+| Birim | İş |
+| --- | --- |
+| `nocer-sync` | Açılışta ve sistem listesi değişince dosyaları üretir |
+| `nocer-rebuild` (`.path`) | `enabled/` NOCER dışında değişirse aynısını yapar |
+| `nocer-login` (kullanıcı) | Bildirim ve girişte temizlik |
 
-## Kurulum
+## Seçenekler
 
-```nix
-# hosts/portable/default.nix içine
-imports = [
-  ../../modules/security/nocer
-];
-
-programs.nocer.enable = true;
-```
-
-Seçenekler (`modules/security/nocer/default.nix`):
+`programs.nocer.enable = true;`
 
 | Seçenek | Varsayılan | Açıklama |
 | --- | --- | --- |
-| `stateDir` | `/var/lib/nocer` | Sertifikalar ve `index.json` |
-| `bundlePath` | `/run/nocer-ca-bundle.crt` | Birleşik CA dosyası |
-| `setGlobalEnv` | `true` | `SSL_CERT_FILE` ve benzerlerini global ayarlar |
+| `stateDir` | `/var/lib/nocer` | Sertifikalar |
+| `bundlePath` | `/run/nocer-ca-bundle.crt` | Birleşik liste |
+| `setGlobalEnv` | `true` | `SSL_CERT_FILE` ve benzerleri, ayrıca `nix-daemon` |
 | `manageFirefoxPolicy` | `true` | Firefox politikasını Nix politikaları + sertifikalarla birleştirir |
 
-## Sınırlar
-
-- Ortam değişkenleri yeni açılan programlarda geçerlidir; açık bir program bundle dosyasını her bağlantıda yeniden okumuyorsa yeniden başlatılmalıdır.
-- Firefox değişikliği ancak yeniden başlatınca görür.
-- `~/.pki/nssdb` hiç oluşmamışsa (Electron uygulaması hiç açılmamışsa) oraya eklenmez.
-
-## Lisans
-
-0.0.4'ten beri THORNS'un geri kalanı gibi **CC BY-NC-SA 4.0** (0.0.3'e kadar paket bilgilerinde yanlışlıkla MIT yazıyordu). Ayrıntılar: [ana README](../../../README.md#lisans).
+Lisans: THORNS'un geri kalanı gibi **CC BY-NC-SA 4.0**.
