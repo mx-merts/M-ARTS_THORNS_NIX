@@ -87,6 +87,9 @@
   programs.cell.enable = true;
   # Ev agi git'e yazilmaz: evde bir kez "sudo SKIN TRUST" (bkz. SKIN README)
   programs.skin.enable = true;
+  # SEVER'da kimse tutulmaz: Firefox ve qBittorrent de tunelsiz calisir (gercek IP ile).
+  # Bu satir silinirse ikisi yine yalniz tunelden cikar.
+  programs.skin.guarded = { };
   # ZAP: WARP'i ve engellenen siteleri acar (zapret2); hep kapali acilir (bkz. ZAP README)
   programs.zap.enable = true;
 

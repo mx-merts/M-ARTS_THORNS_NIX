@@ -228,6 +228,42 @@ pub fn dns_ok() -> bool {
     sys::run("resolvectl", &["query", "--cache=no", "--legend=no", "nixos.org"], 8).is_ok()
 }
 
+/// Ends what dnscrypt-proxy still has open on a way that is gone.
+///
+/// It keeps its connections to the servers. When a tunnel takes the internet or gives it back,
+/// they go on with the old address, nobody answers them any more, and every question waits for
+/// its time limit: SEAL waited for WARP, WARP for a name (36 times on 2 Jan 2027, "Tunnel trace
+/// failed ... TimedOut"), and after SEVER nothing opened. Cut off, it makes new ones at once; it
+/// is not started again, so it keeps the names it knows. What stands on the right way stays.
+///
+/// `before`: the ways of the last time, for IPv4 and IPv6. Without a change nothing is done.
+pub fn renew_dns(before: &mut Ways, conf: &crate::conf::Conf) {
+    for (v6, old) in [false, true].into_iter().zip(before) {
+        let servers: Vec<String> = conf.dns.iter().filter(|c| c.v6 == v6).map(|c| c.to_string()).collect();
+        let now = servers.first().and_then(|ip| route::leaves(ip));
+        if let Some(filter) = stale(&servers, old.as_ref(), now.as_ref()) {
+            let _ = sys::run("ss", &["-K", "-H", "-n", "-t", "-u", &filter], 3);
+        }
+        // Without any way the last one counts on: a tunnel that is made anew has such a moment.
+        *old = now.or(old.take());
+    }
+}
+
+/// Address and interface that the questions to the DNS servers leave with.
+pub type Ways = [Option<(String, String)>; 2];
+
+/// What ss has to cut when the way changes: everything to the servers that does not have the
+/// address of now. A new tunnel with the address of the old one: all of it.
+fn stale(servers: &[String], old: Option<&(String, String)>, now: Option<&(String, String)>) -> Option<String> {
+    let now = now.filter(|n| old != Some(*n))?;
+    let host = |ip: &str| if ip.contains(':') { format!("[{ip}]") } else { ip.to_string() };
+    let to = servers.iter().map(|s| format!("dst {}", host(s))).collect::<Vec<_>>().join(" or ");
+    Some(match old {
+        Some(o) if o.0 == now.0 => format!("( {to} )"),
+        _ => format!("( {to} ) and not src {}", host(&now.0)),
+    })
+}
+
 /// Milliseconds to the first encrypted DNS server and back (a TCP handshake). It hears from
 /// us anyway, so nobody new learns that this computer is on.
 pub fn ping() -> Option<u32> {
@@ -290,6 +326,21 @@ mod tests {
         assert_eq!(parse_default_route("Link 3 (wlo1): yes\n"), Some(true));
         assert_eq!(parse_default_route("Link 2 (enp4s0): no"), Some(false));
         assert_eq!(parse_default_route(""), None);
+    }
+
+    #[test]
+    fn only_connections_on_the_old_way_are_cut() {
+        let all = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let way = |src: &str, index: &str| (src.to_string(), index.to_string());
+        let (two, card, warp) = (all(&["1.1.1.2", "9.9.9.9"]), way("10.0.0.5", "2"), way("172.16.0.2", "7"));
+        let cut = Some("( dst 1.1.1.2 or dst 9.9.9.9 ) and not src 172.16.0.2".to_string());
+        assert_eq!(stale(&two, Some(&card), Some(&warp)), cut);
+        assert_eq!(stale(&two, None, Some(&warp)), cut, "the first look");
+        assert_eq!(stale(&two, Some(&warp), Some(&warp)), None, "nothing has changed");
+        assert_eq!(stale(&two, Some(&warp), None), None, "no way at all: nothing to hurry");
+        // Proton from one server to the next: the same address in a new interface.
+        assert_eq!(stale(&two, Some(&warp), Some(&way("172.16.0.2", "8"))).as_deref(), Some("( dst 1.1.1.2 or dst 9.9.9.9 )"));
+        assert_eq!(stale(&all(&["2606:4700:4700::1112"]), None, Some(&way("fd00::2", "7"))).as_deref(), Some("( dst [2606:4700:4700::1112] ) and not src [fd00::2]"));
     }
 
     #[test]

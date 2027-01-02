@@ -16,15 +16,22 @@ use std::time::Instant;
 
 pub type Outcome = (Layer, Result<String, String>);
 
-/// The order layers change in. Closing: DNS first (WARP may need it), the
-/// firewall after the tunnel is asked to come up, identity last (it
-/// reconnects). Opening: the firewall first, so nothing is held meanwhile.
+/// The order layers change in. Closing: identity first, because it reconnects the network.
+/// Until 0.4.0 it came last and cut the tunnel that had just come up (SEAL after ROT, 2 Jan
+/// 2027). Then DNS (WARP needs it), the tunnel, the firewall: that one was closed before all of
+/// them (`transition`). Opening: the firewall first, so nothing is held meanwhile.
 pub fn order(mode: Mode) -> [Layer; 5] {
     match mode {
-        Mode::Seal | Mode::Sever => [Layer::Dns, Layer::Tun, Layer::Ks, Layer::Lan, Layer::Id],
+        Mode::Seal | Mode::Sever => [Layer::Id, Layer::Dns, Layer::Tun, Layer::Ks, Layer::Lan],
         Mode::Rot => [Layer::Ks, Layer::Lan, Layer::Id, Layer::Tun, Layer::Dns],
     }
 }
+
+/// So long SEAL waits for WARP. Its first try may fail after 13 seconds, and then it begins anew
+/// by itself: 20 seconds are nothing unusual (2 Jan 2027).
+const WAIT_S: u64 = 30;
+/// Ends the error of a tunnel that is only late.
+const TRYING: &str = "SKIN goes on trying, just wait";
 
 fn need_iface(net: &Net) -> Result<String, String> {
     net.iface.clone().ok_or_else(|| "no connected network".to_string())
@@ -68,8 +75,11 @@ fn rivals(net: &Net) -> Vec<String> {
 /// anybody. WARP's own firewall holds every other tool until it is really gone.
 fn warp_off(mode: Mode) -> Result<String, String> {
     sys::run("warp-cli", &["--accept-tos", "disconnect"], 10)?;
+    let (conf, mut ways) = (conf::load(), net::Ways::default());
     for _ in 0..20 {
-        if mode == Mode::Rot || net::warp() == Warp::Disconnected {
+        let gone = mode == Mode::Rot || net::warp() == Warp::Disconnected;
+        net::renew_dns(&mut ways, &conf);
+        if gone {
             return Ok(String::new());
         }
         sys::sleep_ms(250);
@@ -103,7 +113,10 @@ fn tun(mode: Mode) -> Result<String, String> {
     if net::warp() != Warp::Connected {
         sys::run("warp-cli", &["--accept-tos", "connect"], 10)?;
     }
-    for _ in 0..30 {
+    let (conf, mut ways) = (conf::load(), net::Ways::default());
+    while start.elapsed().as_secs() < WAIT_S {
+        // WARP asks for a name before it says that it stands.
+        net::renew_dns(&mut ways, &conf);
         if net::warp() == Warp::Connected {
             return Ok(format!("connected in {}s", start.elapsed().as_secs()));
         }
@@ -113,7 +126,12 @@ fn tun(mode: Mode) -> Result<String, String> {
         Warp::Connecting => "still connecting",
         _ => "not connected",
     };
-    Err(format!("WARP {now} after 15s"))
+    Err(format!("WARP {now} after {WAIT_S}s · {TRYING}"))
+}
+
+/// "TUNNEL FAILED", or what it is called while the watcher goes on.
+fn trouble(l: Layer, why: &str) -> String {
+    format!("{} {}", l.name(), if why.ends_with(TRYING) { "NOT UP YET" } else { "FAILED" })
 }
 
 /// Whom the rules treat differently now. `runs`: browsers of SKIN LOGIN.
@@ -244,7 +262,29 @@ pub fn event_for(layers: &[Layer], mode: Mode, outcomes: &[Outcome], whole: bool
     }
     for (l, r) in failed {
         let why = r.as_ref().err().map(String::as_str).unwrap_or("");
-        state::log(&format!("{} FAILED: {why}", l.name()));
-        state::event(&format!("{} FAILED", l.name()), why, true);
+        state::log(&format!("{}: {why}", trouble(*l, why)));
+        state::event(&trouble(*l, why), why, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_cuts_the_tunnel_after_it_has_come_up() {
+        for mode in [Mode::Seal, Mode::Sever] {
+            let at = |l: Layer| order(mode).iter().position(|x| *x == l).unwrap();
+            assert!(at(Layer::Id) < at(Layer::Dns) && at(Layer::Dns) < at(Layer::Tun), "a new MAC address reconnects the network");
+        }
+        for mode in Mode::ALL {
+            assert!(Layer::ALL.iter().all(|l| order(mode).contains(l)));
+        }
+    }
+
+    #[test]
+    fn a_tunnel_that_is_late_has_not_failed() {
+        assert_eq!(trouble(Layer::Tun, &format!("WARP still connecting after {WAIT_S}s · {TRYING}")), "TUNNEL NOT UP YET");
+        assert_eq!(trouble(Layer::Tun, "warp-cli does not answer"), "TUNNEL FAILED");
     }
 }

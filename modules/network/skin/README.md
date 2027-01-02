@@ -6,7 +6,7 @@ each in one of three modes. Written in Rust, no dependencies except `libc`.
 | Mode | What passes |
 | --- | --- |
 | **SEAL** | only the tunnel (WARP). Every boot starts here |
-| **SEVER** | for other VPNs and tools: WARP is off and everything may use the network, except the guarded programs (Firefox, qBittorrent): these only through a tunnel |
+| **SEVER** | for other VPNs and tools: WARP is off and everything may use the network, except the guarded programs, if there are any: these only through a tunnel |
 | **ROT** | everything. All layers together ask first and seal themselves after 30 minutes |
 
 | Layer | Short | SEAL | SEVER | ROT |
@@ -55,7 +55,7 @@ sudo SKIN TRUST           # this Wi-Fi is home: LAN stays open (DISTRUST: not an
 - NOW is what the watcher saw, not what was asked for. HELD: packets refused.
 - `OPEN, REAL ADDRESS`: no tunnel carries the internet, and what is not guarded goes out as
   it is. GUARDED (only while KILLSWITCH is in SEVER): `OPEN`, `CLOSED, NO TUNNEL`, or
-  `NOT GUARDED`: a program was started past SKIN.
+  `NOT GUARDED`: a program was started past SKIN. `NOBODY GUARDED`: the list is empty.
 - `NOT SEALED`: a layer is in SEAL and does not work. `NOT WATCHED`: `skin-watch` is down;
   the rules stay in the kernel.
 
@@ -79,7 +79,16 @@ A tunnel may connect, change its server, fall and come back as often as it likes
 **What does not**: everything else goes out with the real address as long as no tunnel stands,
 and again when it falls. That is the difference to SEAL, and the price for tools that work.
 
+**DNS keeps up.** `dnscrypt-proxy` holds its connections open, and when a tunnel begins or ends
+they stay on the way that is gone: names got no answer for up to minutes, and WARP could not
+connect, because it asks for a name first. SKIN cuts exactly these (`ss -K`) as soon as the way
+changes. Nothing is started again and the cache stays.
+
 ### Guarded programs
+
+The laptop of this repository guards nobody (`programs.skin.guarded = { }` in `hosts/portable`):
+in SEVER Firefox and qBittorrent go out with the real address too, until a tunnel stands. Without
+that line the module guards these two:
 
 | | no tunnel | a tunnel stands |
 | --- | --- | --- |
@@ -163,6 +172,7 @@ in SEAL. It
 - keeps the way of WARP in SEAL, and follows the network with it;
 - in SEVER says which tunnel begins and ends to carry the internet, and which guarded program is
   out of reach;
+- cuts the connections of `dnscrypt-proxy` that a tunnel has left behind;
 - tries DNS every 30 seconds;
 - tells SPINE PANIC whether the tunnel stands (`/run/skin/tunnel`); during PANIC it reports
   no outage;
@@ -170,6 +180,7 @@ in SEAL. It
 
 Notifications: `TUNNEL LOST` (15 s without WARP), `TUNNEL STILL LOST` (5 min), `TUNNEL BACK`,
 `DNS LOST` / `DNS BACK`, `KILLSWITCH FAILED` / `KILLSWITCH BACK`, `UNKNOWN NETWORK`, `ROT EXPIRED`,
+`TUNNEL NOT UP YET` (`SKIN SEAL` waited 30 seconds for WARP; the watcher goes on, just wait),
 `HELD BY SPINE PANIC`, `SETTINGS NOT UNDERSTOOD`, `TUNNEL ...` / `... ENDED` (SEVER),
 `NOT GUARDED`, `... NOT STARTED`, and every change of a mode.
 

@@ -69,6 +69,8 @@ struct Watch {
     dns_fails: u32,
     dns_lost: bool,
     last_dns_check: Option<Instant>,
+    /// Where the questions to the DNS servers leave from (net::renew_dns).
+    dns_ways: net::Ways,
     ks_off_seen: Option<Instant>,
     ks_reminded: Option<Instant>,
     panic: bool,
@@ -386,7 +388,11 @@ fn tick(w: &mut Watch, why: Why) -> Duration {
         w.wake = false;
     }
 
-    // 8. DNS, every 30 s while connected.
+    // 8. DNS, every 30 s while connected. First of all: a tunnel that came or went leaves dead
+    //    connections behind.
+    if st.mode(Layer::Dns) != Mode::Rot && network {
+        net::renew_dns(&mut w.dns_ways, &conf);
+    }
     if st.mode(Layer::Dns) == Mode::Rot || !network {
         w.dns = None;
     } else if !w.panic && since(w.last_dns_check).is_none_or(|s| s >= 30) {

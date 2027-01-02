@@ -60,7 +60,7 @@ fn row(l: Layer, v: &View) -> Row {
         (Layer::Id, _) if f.real_mac => make(false, "REAL MAC", "HOSTNAME HIDDEN", 0),
         (Layer::Id, _) => make(true, "MASKED", "HOSTNAME HIDDEN", 0),
         (Layer::Lan, Mode::Rot) => make(true, "OPEN", "", f.held.lan),
-        (Layer::Lan, Mode::Sever) => make(true, "OPEN", "GUARDED: GATEWAY", f.held.lan),
+        (Layer::Lan, Mode::Sever) => make(true, "OPEN", if v.guarded.is_empty() { "" } else { "GUARDED: GATEWAY" }, f.held.lan),
         (Layer::Lan, _) if f.known => make(true, "OPEN", "KNOWN NETWORK", f.held.lan),
         (Layer::Lan, _) => make(true, "GATEWAY ONLY", &f.gateway, f.held.lan),
         (Layer::Dns, Mode::Rot) => make(true, "PLAIN", "NETWORK", f.held.dns),
@@ -70,6 +70,7 @@ fn row(l: Layer, v: &View) -> Row {
         (Layer::Ks, Mode::Rot) => make(true, "OFF", "", f.held.ks),
         (Layer::Ks, Mode::Seal) => make(true, "ARMED", "TUNNEL ONLY", f.held.ks),
         (Layer::Ks, Mode::Sever) if !f.unguarded.is_empty() => make(false, "NOT GUARDED", &f.unguarded.join(" ").to_uppercase(), f.held.ks),
+        (Layer::Ks, Mode::Sever) if v.guarded.is_empty() => make(true, "OPEN", "NOBODY GUARDED", f.held.ks),
         (Layer::Ks, Mode::Sever) => make(true, "GUARDED ONLY", &format!("{} PROGRAMS", v.guarded.len()), f.held.ks),
         (Layer::Tun, Mode::Rot) => make(true, "OFF", "", 0),
         (Layer::Tun, Mode::Sever) if !network => make(true, "NO NETWORK", "", 0),
@@ -420,6 +421,11 @@ mod tests {
         v.f.panic = true;
         assert_eq!(word(&v), "CUT BY SPINE PANIC");
         assert!(guarded(&at(&[])).is_none() && !text(&at(&[])).contains("GUARDED"), "SEAL holds everybody");
+        // programs.skin.guarded = { }
+        let mut v = at(&Layer::ALL.map(|l| (l, Mode::Sever)));
+        v.guarded.clear();
+        let t = text(&v);
+        assert!(t.contains("OPEN               NOBODY GUARDED") && !t.contains("GUARDED  :") && !t.contains("GATEWAY") && !t.contains("BROKEN"), "{t}");
     }
 
     #[test]

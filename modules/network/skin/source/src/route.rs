@@ -108,6 +108,20 @@ pub fn way() -> Option<String> {
     })
 }
 
+/// How a packet to `ip` leaves now: with which address, and through which interface (its
+/// number: a tunnel that is made anew has the same name and often the same address).
+pub fn leaves(ip: &str) -> Option<(String, String)> {
+    let out = sys::run("ip", &[if ip.contains(':') { "-6" } else { "-4" }, "route", "get", ip], 3).ok()?;
+    let (src, dev) = src_dev(&out)?;
+    Some((src, sys::read(&sys::p(&format!("/sys/class/net/{dev}/ifindex"))).unwrap_or(dev)))
+}
+
+/// "1.1.1.2 dev wg0 table 2 src 10.2.0.2 uid 0"
+fn src_dev(out: &str) -> Option<(String, String)> {
+    let w: Vec<&str> = out.split_whitespace().collect();
+    Some((after(&w, "src")?.into(), after(&w, "dev")?.into()))
+}
+
 /// The tables that WARP has filled.
 pub fn tables(routes: &[Route], tunnel: &str) -> Vec<String> {
     let mut out: Vec<String> = routes.iter().filter(|r| r.dev == tunnel).filter_map(|r| r.table.clone()).collect();
@@ -175,6 +189,14 @@ mod tests {
     use super::*;
 
     const ROUTES: &str = "default dev CloudflareWARP table 65743 scope link \nthrow 10.0.0.0/8 table 65743 \ndefault via 10.8.0.1 dev tun0 table 200 \nunreachable default table 51820 metric 100 \ndefault via 100.85.0.1 dev pvpnksintrf0 proto static metric 98 \ndefault via 192.168.0.1 dev enp4s0 proto dhcp metric 100 \n100.64.0.0/10 dev tailscale0 table 52 \n0.0.0.0/1 via 10.9.0.1 dev tun1 \nlocal 127.0.0.1 dev lo table local \ndefault via 192.168.0.1 dev enp4s0 table 7733 \n";
+
+    #[test]
+    fn reads_how_a_packet_leaves() {
+        let way = |s: &str, d: &str| Some((s.to_string(), d.to_string()));
+        assert_eq!(src_dev("1.1.1.2 via 10.0.0.1 dev wlan0 src 10.0.0.5 uid 0 \n    cache \n"), way("10.0.0.5", "wlan0"));
+        assert_eq!(src_dev("1.1.1.2 dev CloudflareWARP table 65743 src 172.16.0.2 uid 0 \n    cache \n"), way("172.16.0.2", "CloudflareWARP"));
+        assert_eq!(src_dev("RTNETLINK answers: Network is unreachable"), None);
+    }
 
     #[test]
     fn a_tunnel_is_known_by_what_it_carries() {
