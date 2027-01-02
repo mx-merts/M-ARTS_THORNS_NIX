@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Page {
     Main,
     Book,
+    Learned,
     Help,
 }
 
@@ -44,9 +45,10 @@ fn understand(line: &str) -> Do {
         [] | ["BACK"] => Do::Go(Page::Main),
         ["EXIT"] | ["QUIT"] | ["Q"] | ["X"] => Do::Exit,
         ["BOOK"] => Do::Go(Page::Book),
+        ["LEARNED"] => Do::Go(Page::Learned),
         ["HELP"] => Do::Go(Page::Help),
         // One word after the other, the way it was typed; "WARP" is no link.
-        ["ON"] | ["OFF"] | ["REPORT"] | ["ON", "SITES"] | ["FIND", "WARP"] | ["DROP", "WARP"] => Do::Change(up),
+        ["ON"] | ["OFF"] | ["REPORT"] | ["ON", "SITES"] | ["FIND", "WARP"] | ["DROP", "WARP"] | ["DROP", "LEARNED"] => Do::Change(up),
         ["FIND", _] => with("FIND", words[1], &[]),
         ["FIND", _, "DEEP"] => with("FIND", words[1], &["DEEP"]),
         ["DROP", _] => with("DROP", words[1], &[]),
@@ -152,6 +154,7 @@ pub fn run(pt: &Paint) -> i32 {
         let (name, mut lines) = match page {
             Page::Main => ("", screen::body(pt, &screen::view())),
             Page::Book => ("BOOK", screen::book(pt, None)),
+            Page::Learned => ("LEARNED", screen::learned(pt)),
             Page::Help => ("HELP", screen::help(pt)),
         };
         let space = rows.saturating_sub(5).max(1);
@@ -246,6 +249,7 @@ mod tests {
         assert_eq!(understand("find https://www.example.org/x deep"), change(&["FIND", "www.example.org", "DEEP"]));
         assert_eq!(understand("drop example.org"), change(&["DROP", "example.org"]));
         assert_eq!((understand("find warp"), understand("on sites"), understand("Drop Warp"), understand("report")), (change(&["FIND", "WARP"]), change(&["ON", "SITES"]), change(&["DROP", "WARP"]), change(&["REPORT"])));
+        assert_eq!((understand("learned"), understand("drop learned")), (Do::Go(Page::Learned), change(&["DROP", "LEARNED"])));
         assert_eq!((understand(""), understand("book"), understand("exit")), (Do::Go(Page::Main), Do::Go(Page::Book), Do::Exit));
         for bad in ["run", "clear", "on warp", "find warp deep", "on; id", "find", "find $(id).org", "find -x.org", "drop a b", "sh"] {
             assert!(matches!(understand(bad), Do::No(_)), "{bad}");

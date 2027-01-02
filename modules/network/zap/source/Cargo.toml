@@ -1,6 +1,6 @@
 [package]
 name = "zap"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 authors = ["M-ARTS"]
 description = "ZAP - finds and runs zapret2 strategies for THORNS"

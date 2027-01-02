@@ -1,0 +1,27 @@
+# Never learned, and below them nothing either: nobody blocks them here, and a bank or an office
+# is the wrong place to try something out. Where they do not answer, they are down. The first one
+# is WARP itself, which has a way of its own (warp.rs).
+cloudflareclient.com
+gov.tr
+edu.tr
+bel.tr
+k12.tr
+pol.tr
+tsk.tr
+akbank.com
+albarakaturk.com.tr
+denizbank.com
+enpara.com
+garantibbva.com.tr
+halkbank.com.tr
+ing.com.tr
+isbank.com.tr
+kuveytturk.com.tr
+papara.com
+qnb.com.tr
+sekerbank.com.tr
+teb.com.tr
+turkiyefinans.com.tr
+vakifbank.com.tr
+yapikredi.com.tr
+ziraatbank.com.tr

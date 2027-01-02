@@ -70,7 +70,7 @@ impl Strategy {
     }
 
     /// As number `n` under "circular".
-    fn numbered(&self, n: usize) -> impl Iterator<Item = String> + '_ {
+    pub fn numbered(&self, n: usize) -> impl Iterator<Item = String> + '_ {
         self.0.iter().map(move |s| format!("{STEP}{s}:strategy={n}"))
     }
 }
@@ -209,6 +209,11 @@ fn read_list(text: &str) -> Vec<Strategy> {
 /// The short list of ZAP FIND, in the form that blockcheck2 reads.
 pub fn short_list() -> Vec<Strategy> {
     read_list(include_str!("../strategies.txt"))
+}
+
+/// The few for names that stand in no book (learn.rs).
+pub fn general_list() -> Vec<Strategy> {
+    read_list(include_str!("../general.txt"))
 }
 
 /// The strategies that are there for WARP.

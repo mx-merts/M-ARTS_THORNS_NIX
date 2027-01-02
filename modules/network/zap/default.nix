@@ -1,8 +1,9 @@
 # ZAP: gets through a network that blocks by looking into the traffic. Two ways:
 #   WARP    the tunnel itself is brought through. SKIN stays in SEAL, everything is hidden like
 #           always, Firefox works
-#   sites   single sites without a tunnel, with the real address. ZAP takes SKIN to SEVER for
-#           that and back to SEAL afterwards
+#   sites   whatever is blocked, without a tunnel and with the real address: the sites of the
+#           book, and what ZAP finds blocked while it is on. ZAP takes SKIN to SEVER for that and
+#           back to SEAL afterwards
 # zapret2 does the work (nfqws2 changes the first packets of a connection so that the blocker
 # does not recognise it); ZAP finds out how and keeps it in a book.
 #
@@ -10,6 +11,7 @@
 #   zap.service  ZAP ON / OFF. Never starts by itself: off after every boot
 #   zap-back     at boot: if ZAP was on for WARP, WARP gets its own settings back
 #   the book     /var/lib/zap/book, not in git
+#   learned      /var/lib/zap/learned, the names it has found out by itself, not in git either
 #
 # See README.md.
 { config, lib, pkgs, ... }:
@@ -25,7 +27,14 @@ in
   config = lib.mkIf config.programs.zap.enable {
     environment.systemPackages = [ zap ];
 
-    systemd.tmpfiles.rules = [ "d /var/lib/zap 0755 root root -" ];
+    # The one file that the service may write into. It has a group of its own, because the
+    # service has no fixed user. The group must not be called "zap": that is the name systemd
+    # takes for the user of the service.
+    users.groups.zap-learned = { };
+    systemd.tmpfiles.rules = [
+      "d /var/lib/zap 0755 root root -"
+      "f /var/lib/zap/learned 0664 root zap-learned -"
+    ];
 
     # nfqws2 with the book. It runs without root: only the firewall and raw packets are open to
     # it (the same limits as services.zapret2 of nixpkgs, and a few more).
@@ -46,6 +55,9 @@ in
         Restart = "on-failure";
         RestartSec = 2;
         DynamicUser = true;
+        SupplementaryGroups = [ "zap-learned" ];
+        # "-": without the file it starts as well, and learns nothing.
+        ReadWritePaths = [ "-/var/lib/zap/learned" ];
         AmbientCapabilities = [ "CAP_NET_ADMIN" "CAP_NET_RAW" ];
         CapabilityBoundingSet = [ "CAP_NET_ADMIN" "CAP_NET_RAW" ];
         NoNewPrivileges = true;

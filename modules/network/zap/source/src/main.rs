@@ -1,13 +1,14 @@
 //! ZAP: gets WARP through a network that blocks it, or opens single sites without a tunnel,
 //! where the network blocks by looking into the traffic (DPI). zapret2 does the work; ZAP finds
-//! out how (FIND), keeps it in a book and switches it on and off.
+//! out how (FIND), keeps it in a book and switches it on and off. What is blocked beside that it
+//! learns while it is on for the sites (learn.rs).
 //!
 //!   ZAP                       state
-//!   ZAP LIVE | BOOK           live screen, the strategies
+//!   ZAP LIVE | BOOK | LEARNED live screen, the strategies, the names it has learned
 //!   ZAP FIND WARP             looks how WARP gets through (root)
 //!   ZAP FIND <link> [DEEP]    looks for strategies for one site (root)
 //!   ZAP ON [SITES] | OFF      (root)
-//!   ZAP DROP <site> | WARP    (root)
+//!   ZAP DROP <site> | WARP | LEARNED   (root)
 //!   ZAP REPORT                what does this network block, and how? (root)
 //!   ZAP RUN | CLEAR           zap.service
 //!   ZAP BACK                  zap-back.service
@@ -32,6 +33,7 @@ macro_rules! println {
 mod book;
 mod find;
 mod hunt;
+mod learn;
 mod paint;
 mod report;
 mod run;
@@ -76,27 +78,41 @@ fn is_warp(word: &str) -> bool {
 }
 
 fn drop_site(pt: &Paint, link: &str) -> Result<(), String> {
-    let name = if is_warp(link) { WARP.to_string() } else { site::parse(link)?.name };
+    let site = if is_warp(link) { None } else { Some(site::parse(link)?) };
+    let name = site.as_ref().map_or(WARP, |s| &s.name).to_string();
     need_root(&format!("DROP {name}"))?;
     let _lock = lock()?;
     let mut book = book::load();
     let before = book.len();
     book.retain(|e| e.name != name);
+    // nfqws2 sees by itself that the file has changed.
+    let learned = site.as_ref().map_or(Ok(0), |s| learn::forget(Some(s)))?;
+    if learned > 0 {
+        value(pt, "LEARNED", &format!("{learned} GONE"));
+    }
     if book.len() == before {
-        return Err(format!("NOT IN THE BOOK: {name}"));
+        return if learned > 0 { Ok(()) } else { Err(format!("NOT IN THE BOOK AND NOT LEARNED: {name}")) };
     }
     if name == WARP && warp::borrowed() {
         return Err("ZAP OPENS WARP WITH IT, FIRST: sudo ZAP OFF".into());
     }
     book::save(&book)?;
     if run::active().is_some() {
-        // SKIN goes back into SEAL when there is nothing left to open.
-        if book.iter().all(|e| e.name == WARP) && !warp::borrowed() {
+        // SKIN goes back into SEAL when there is nothing left to open. What it learns is always left.
+        if book.iter().all(|e| e.name == WARP) && !warp::borrowed() && learn::names().is_none() {
             return switch::off(pt);
         }
         run::service("restart")?;
     }
     println!("{}", screen::status(pt));
+    Ok(())
+}
+
+/// ZAP DROP LEARNED. The book stays.
+fn drop_learned(pt: &Paint) -> Result<(), String> {
+    need_root("DROP LEARNED")?;
+    let _lock = lock()?;
+    value(pt, "LEARNED", &format!("{} GONE", learn::forget(None)?));
     Ok(())
 }
 
@@ -316,6 +332,10 @@ fn main() {
             show(&pt, "BOOK", screen::book(&pt, Some(WARP)));
             0
         }
+        ["LEARNED"] => {
+            show(&pt, "LEARNED", screen::learned(&pt));
+            0
+        }
         ["BOOK", _] => done(site::parse(&args[1]).map(|s| show(&pt, "BOOK", screen::book(&pt, Some(&s.name))))),
         ["FIND", "WARP"] => done(look_warp(&pt)),
         ["FIND", _] => done(look(&pt, &args[1], false)),
@@ -324,6 +344,7 @@ fn main() {
         ["ON", "SITES"] => done(need_root("ON SITES").and_then(|_| lock()).and_then(|_lock| switch::on(&pt, true))),
         ["OFF"] => done(need_root("OFF").and_then(|_| lock()).and_then(|_lock| switch::off(&pt))),
         ["REPORT"] => done(need_root("REPORT").and_then(|_| lock()).and_then(|_lock| report::run(&pt))),
+        ["DROP", "LEARNED"] => done(drop_learned(&pt)),
         ["DROP", _] => done(drop_site(&pt, &args[1])),
         ["RUN"] => run::run(),
         ["CLEAR"] => run::clear(),

@@ -5,8 +5,9 @@ what is in the book:
 
 - **WARP.** The tunnel itself is brought through. SKIN stays in **SEAL**: everything is hidden
   as always, Firefox and qBittorrent work. This is the one to reach for first.
-- **Sites.** Single sites without a tunnel, with the **real address**. ZAP takes SKIN to
-  **SEVER** for it and back to SEAL afterwards.
+- **Sites.** Whatever is blocked, without a tunnel and with the **real address**: sites, the
+  other names that their pages need, programs. Nothing has to be searched first, ZAP learns while
+  the internet is used. It takes SKIN to **SEVER** for it and back to SEAL afterwards.
 
 The work is done by [zapret2](https://github.com/bol-van/zapret2); ZAP finds out how, keeps it
 in a book and switches it on and off. Written in Rust, no dependencies except `libc`.
@@ -20,14 +21,16 @@ sudo ZAP FIND WARP                   # how does WARP get through here? SKIN stay
 sudo ZAP ON                          # WARP if it is in the book (hidden), otherwise the sites
 sudo ZAP OFF                         # nothing is changed any more, back to SEAL
 
+sudo ZAP ON SITES                    # everything that is blocked, with the real address
 sudo ZAP FIND https://example.org    # 3 to 7 strategies for one site; SEVER only while it looks
-sudo ZAP ON SITES                    # the sites alone, with the real address
 sudo ZAP REPORT                      # what does this network block, and how?
 
 ZAP                                  # state
 ZAP LIVE                             # the same screen, live, with a line for commands
 ZAP BOOK [SITE]                      # the strategies
-sudo ZAP DROP example.org            # takes a site (or WARP) out of the book
+ZAP LEARNED                          # the blocked names it has found out by itself
+sudo ZAP DROP example.org            # takes a site (or WARP) out of the book and out of LEARNED
+sudo ZAP DROP LEARNED                # forgets all names it has learned
 sudo ZAP FIND example.org DEEP       # the whole catalogue of blockcheck2, can take hours
 ```
 
@@ -75,26 +78,54 @@ A blocker reads the name of the site in the first packet of a connection. A stra
 reorders or doubles this packet so that the blocker does not see the name and the site still
 understands it.
 
-`blockcheck2` knows about 9,300 strategies for one site; with 3 seconds each that is hours. ZAP
-gives it a short list of 48 far apart from one another (`source/strategies.txt`) and stops at
-seven that opened the site three times in a row. `ZAP FIND WARP` tries its own list first
-(`source/warp.txt`: decoys that are no TLS, which open WARP where every TLS trick fails), then
-the short one.
+`sudo ZAP ON SITES` is all it takes, with an empty book too. **If a page opens badly or not at
+all, load it again, two to four times.** What happens meanwhile:
 
-`sudo ZAP ON` with sites in the book takes SKIN from SEAL to SEVER and tries each site.
-`sudo ZAP OFF` goes back to SEAL. ZAP marks that it was the one who moved SKIN (`SEVER, BY ZAP`
-on the screen); it brings SKIN back only from where it took it, and leaves a mix of modes made
-by hand alone.
+1. Every name that is not in the book is only watched. What opens by itself is left as it is.
+2. A name whose connections are cut (RST) or get no answer, twice within five minutes, is learned
+   (`/var/lib/zap/learned`), with everything below it. So the server that the CSS comes from, and
+   the names a program uses, need not be known.
+3. A learned name goes through up to five strategies, one failure each, until it opens: first
+   those of the book that work for most sites, then `source/general.txt`. It stays with the one
+   that works until that fails twice within a minute. The next new name begins with what has
+   worked last, so it takes fewer tries.
+4. At the end stands a strategy that changes nothing. A name that got there by mistake (a server
+   that was down, a bad connection) opens again that way.
+
+It goes by name and not by program, so it works for everything that speaks TLS over TCP: browsers,
+Discord, game launchers. When the network changes, the strategies move on by themselves. Banks and
+offices (`source/never.txt`) are never learned.
+
+`sudo ZAP FIND` is for what stays closed after that. `blockcheck2` knows about 9,300 strategies for
+one site; with 3 seconds each that is hours. ZAP gives it a short list of 48 far apart from one
+another (`source/strategies.txt`) and stops at seven that opened the site three times in a row. `ZAP
+FIND WARP` tries its own list first (`source/warp.txt`: decoys that are no TLS, which open WARP
+where every TLS trick fails), then the short one.
+
+`sudo ZAP ON` with sites in the book takes SKIN from SEAL to SEVER and tries each site. With an
+empty book only `ZAP ON SITES` does that, never `ZAP ON`. If WARP does not get through, `ZAP ON`
+asks whether it shall be the sites. `sudo ZAP OFF` goes back to SEAL. ZAP marks that it was the one
+who moved SKIN (`SEVER, BY ZAP` on the screen); it brings SKIN back only from where it took it, and
+leaves a mix of modes made by hand alone.
 
 ## What it does to the network
 
 - One nftables table of its own, `ip zap`. The first 16 packets of a connection to port 443 go
-  to `nfqws2`; whatever belongs to no entry of the book passes unchanged. For WARP it goes by
-  the servers' addresses, for a site by its name.
+  to `nfqws2`; whatever is neither in the book nor learned passes unchanged. For WARP it goes by
+  the servers' addresses, for a site by its name. For the sites also ports 2053, 2083, 2087, 2096
+  and 8443, the other ones that Cloudflare has for TLS.
+- Only for the sites: QUIC (UDP 443) is dropped for the names of the book and the learned ones, so
+  that the program takes TCP, where the strategies are. Other names keep it.
+- Only for the sites, and only where the network has IPv4: a second table, `ip6 zap`, refuses
+  these ports over IPv6. Programs then take IPv4 at once. Without that a blocked site with an
+  IPv6 address would stay closed. It also counts for a device of the own network that has a
+  public IPv6 address, and a site without any IPv4 address is closed meanwhile.
 - It stands behind SKIN and SPINE PANIC: what they refuse never gets to it, and what it sends
   has to pass them as well. Tunnels and the local network are left alone.
 - If `nfqws2` crashes, the packets pass unchanged, and systemd starts it again.
-- `zap.service` runs without root, with the rights for the firewall and raw packets only.
+- `zap.service` runs without root, with the rights for the firewall and raw packets only. The one
+  file it may write into is `/var/lib/zap/learned`; what is no name in it is thrown out at every
+  start.
 - During SPINE PANIC `ZAP OFF` leaves SKIN and WARP as they are and says to run it once more
   later.
 
@@ -107,11 +138,13 @@ by hand alone.
  YOU
   │  SITE                           BOOK   NOW           CHECKED
   ●  WARP                           7      CONNECTED     16:41
+  ●  ALL OTHERS                     12     THROUGH WARP
   │
  INTERNET : THROUGH WARP
 ```
 
 - `ON, FOR WARP` / `THROUGH WARP`: the tunnel is up through ZAP, everything is hidden.
+- `ALL OTHERS`: how many names it has learned. `LEARNS`: it is at it (only for the sites).
 - `ON` with sites: SEVER, the real address; `ON, WITHOUT EFFECT`: another tunnel carries all.
 - `ENDED, NOW: sudo ZAP OFF`: it was killed, not switched off — WARP's settings are not back yet.
 - `GUARDED ... HELD BY SKIN`: in SEVER these go out only through a tunnel. For Firefox:
@@ -127,9 +160,15 @@ top. Only known functions with plain arguments get into the book, never Lua code
 
 ## Limits
 
-- A site is many names: `discord.com` alone is not enough for Discord (`discord.gg`, ...). What
-  is below a name belongs to it (`cdn.example.org`).
-- IPv4 only. HTTP/3 (QUIC, UDP) is not touched.
+- Only what speaks TLS over TCP. Not: games and calls over UDP, plain HTTP, other ports.
+- It sees that a connection is cut, not what a page looks like. A blocker that lets a connection
+  begin and freezes it after 16 KB, or that answers with a page of its own, teaches it nothing.
+- `learned` says which blocked names were used. It is not in git and only on this disk, like the
+  book. `sudo ZAP DROP LEARNED` empties it.
+- On a very bad connection (30% of the packets lost, in the lab) it learns a wrong name now and
+  then, and gives up a connection sooner than without ZAP: after three repeats.
+- Whether the network has IPv4 is looked at when ZAP goes on. If that changes, or IPv4 came later
+  than ZAP: `ZAP ON SITES` once more.
 - The book belongs to no network: what works at home may not work at school. Then search again.
 - Blocked by address (no server answers over TCP): only a tunnel helps, and ZAP cannot make one
   where WARP's whole network is shut. `ZAP REPORT` says which it is.
@@ -141,7 +180,7 @@ top. Only known functions with plain arguments get into the book, never Lua code
 ```bash
 sudo ZAP OFF                        # first; gives WARP its settings back and seals
 sudo systemctl stop zap             # the service alone
-sudo nft delete table ip zap        # the rules alone
+sudo nft delete table ip zap        # the rules alone (and: table ip6 zap)
 journalctl -u zap -b                # what nfqws2 said
 cat /var/lib/zap/find-warp.log      # the last ZAP FIND WARP, step by step
 cat /var/lib/zap/report             # the last ZAP REPORT
@@ -153,8 +192,11 @@ cat /var/lib/zap/report             # the last ZAP REPORT
 | --- | --- |
 | `default.nix`, `package.nix` | NixOS module (`programs.zap.enable`), package, `zap-back` |
 | `source/strategies.txt`, `warp.txt` | the short list for sites, and the one for WARP |
+| `source/general.txt`, `never.txt` | what is tried on a learned name; what is never learned |
 | `source/src/main.rs` | commands |
 | `source/src/site.rs`, `book.rs` | links; the book and the arguments of nfqws2 |
+| `source/src/learn.rs`, `zap.lua` | learning what is blocked, and which strategy comes next |
+| `source/lua_test.lua` | tries `zap.lua` with the real `circular`; part of `cargo test` |
 | `source/src/find.rs` | the search for a site |
 | `source/src/hunt.rs` | the search for WARP |
 | `source/src/warp.rs` | WARP over TCP: its settings, states, the TLS probe |
@@ -165,4 +207,5 @@ cat /var/lib/zap/report             # the last ZAP REPORT
 | `source/src/screen.rs`, `tui.rs`, `paint.rs` | screens, live screen, colors |
 | `source/src/sys.rs` | files, commands with a time limit, time |
 
-Tests: `cd source && cargo test` (41 tests).
+Tests: `cd source && cargo test` (52 tests, in every rebuild). The one of `zap.lua` needs `luajit`
+and `ZAP_ZAPRET2=<zapret2>/share/zapret2`; without the second it is skipped. A rebuild has both.

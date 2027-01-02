@@ -3,6 +3,7 @@
 
 use crate::book::{self, Entry, FEW, WARP};
 use crate::paint::{pad, Paint, Role, VERSION};
+use crate::learn;
 use crate::run;
 use crate::skin::{self, Skin};
 use crate::sys;
@@ -17,10 +18,12 @@ pub struct View {
     pub warp: bool,
     /// It was ZAP who took SKIN out of SEAL.
     pub severed: bool,
+    /// How many names it has learned. None: it cannot learn, the file is missing.
+    pub learned: Option<usize>,
 }
 
 pub fn view() -> View {
-    View { on: run::active(), book: book::load(), skin: skin::load(), warp: warp::borrowed(), severed: skin::severed() }
+    View { on: run::active(), book: book::load(), skin: skin::load(), warp: warp::borrowed(), severed: skin::severed(), learned: learn::names().map(|n| n.len()) }
 }
 
 fn when(t: u64) -> String {
@@ -63,6 +66,18 @@ fn site(pt: &Paint, e: &Entry, v: &View) -> String {
     )
 }
 
+/// The names that stand in no book. While WARP carries everything there is nothing to learn.
+fn others(pt: &Paint, v: &View) -> String {
+    let (mark, role, word) = match (v.on, v.warp) {
+        _ if v.learned.is_none() && !v.warp => ("✖", Role::Warn, "CANNOT LEARN"),
+        (Some(_), false) if v.skin.in_the_way().is_none() => ("●", Role::Good, "LEARNS"),
+        (Some(_), false) => ("○", Role::Dim, "WAITS"),
+        (Some(_), true) if v.skin.on_warp() => ("●", Role::Good, "THROUGH WARP"),
+        _ => ("○", Role::Dim, "OFF"),
+    };
+    format!("  {}  {} {} {}", pt.c(role, mark), pt.c(Role::Strong, &pad("ALL OTHERS", 30)), pad(&v.learned.map_or("-".into(), |n| n.to_string()), 6), pt.c(role, word))
+}
+
 /// The main screen without its title.
 pub fn body(pt: &Paint, v: &View) -> Vec<String> {
     let way = v.skin.in_the_way();
@@ -94,11 +109,12 @@ pub fn body(pt: &Paint, v: &View) -> Vec<String> {
         format!(" {}", pt.c(Role::Strong, "YOU")),
     ];
     let line = if works { Role::Good } else { Role::Dim };
-    if v.book.is_empty() {
-        out.push(format!("  {}  {}", pt.c(line, "│"), pt.c(Role::Dim, "NOTHING YET: sudo ZAP FIND WARP, OR sudo ZAP FIND <link>")));
+    if v.book.is_empty() && v.on.is_none() && v.learned.unwrap_or(0) == 0 {
+        out.push(format!("  {}  {}", pt.c(line, "│"), pt.c(Role::Dim, "NOTHING YET: sudo ZAP FIND WARP, OR sudo ZAP ON SITES")));
     } else {
         out.push(format!("  {}  {}", pt.c(line, "│"), pt.c(Role::Dim, &format!("{:<30} {:<6} {:<13} {}", "SITE", "BOOK", "NOW", "CHECKED"))));
         out.extend(v.book.iter().map(|e| site(pt, e, v)));
+        out.push(others(pt, v));
         out.push(format!("  {}", pt.c(line, "│")));
     }
     let end = |name: &str, role: Role, text: &str, more: &str| format!(" {} {} {}{}", pt.c(Role::Strong, name), pt.c(Role::Dim, ":"), pt.c(role, text), if more.is_empty() { String::new() } else { format!("  {more}") });
@@ -133,6 +149,13 @@ pub fn book(pt: &Paint, only: Option<&str>) -> Vec<String> {
     if out.is_empty() { vec![format!(" {}", pt.c(Role::Dim, "NOTHING IN THE BOOK"))] } else { out }
 }
 
+/// ZAP LEARNED: every name, by what is at its end, so that those of one site stand together.
+pub fn learned(pt: &Paint) -> Vec<String> {
+    let mut all = learn::names().unwrap_or_default();
+    all.sort_by_key(|n| n.split('.').rev().map(String::from).collect::<Vec<_>>());
+    if all.is_empty() { vec![format!(" {}", pt.c(Role::Dim, "NOTHING LEARNED YET"))] } else { all.iter().map(|n| format!("  {}  {n}", pt.c(Role::Good, "●"))).collect() }
+}
+
 pub fn list(pt: &Paint, all: &[book::Strategy]) -> Vec<String> {
     all.iter().enumerate().map(|(i, s)| format!("  {}  {}", pt.c(Role::Good, &(i + 1).to_string()), s.short())).collect()
 }
@@ -142,13 +165,15 @@ pub fn help(pt: &Paint) -> Vec<String> {
         ("ZAP", "state"),
         ("ZAP LIVE", "the same screen, live, with a line for commands"),
         ("ZAP BOOK [SITE]", "the strategies"),
+        ("ZAP LEARNED", "the blocked names it has found out by itself"),
         ("sudo ZAP FIND WARP", "looks how WARP gets through this network; SKIN stays in SEAL"),
         ("sudo ZAP FIND <LINK>", "3 to 7 strategies for one site; SEVER only while it looks"),
         ("sudo ZAP FIND <LINK> DEEP", "the whole catalogue of blockcheck2, can take hours"),
         ("sudo ZAP ON", "WARP if it is in the book, otherwise the sites (SEVER)"),
-        ("sudo ZAP ON SITES", "the sites alone, with the real address (SEVER)"),
+        ("sudo ZAP ON SITES", "everything that is blocked, with the real address (SEVER)"),
         ("sudo ZAP OFF", "nothing is changed any more, back to SEAL"),
-        ("sudo ZAP DROP <SITE>", "takes a site (or WARP) out of the book"),
+        ("sudo ZAP DROP <SITE>", "takes a site (or WARP) out of the book, and what was learned of it"),
+        ("sudo ZAP DROP LEARNED", "forgets everything it has learned; the book stays"),
         ("sudo ZAP REPORT", "what does this network block, and how?"),
     ];
     let mut out: Vec<String> = rows.iter().map(|(c, t)| format!(" {} {}", pt.c(Role::Strong, &pad(c, 28)), pt.c(Role::Dim, t))).collect();
@@ -165,7 +190,7 @@ mod tests {
     fn v(on: Option<u64>, ks: &str, opens: Option<bool>) -> View {
         let skin = Skin { there: true, fresh: true, iface: "enp4s0".into(), mode: ks.into(), ks: ks.into(), guarded: vec!["firefox".into()], ..Skin::default() };
         let s = Strategy::parse("--lua-desync=multisplit:pos=1").unwrap();
-        View { on, skin, warp: false, severed: false, book: vec![Entry { name: "example.org".into(), host: "example.org".into(), found: 1, checked: 0, opens, strategies: vec![s] }] }
+        View { on, skin, warp: false, severed: false, learned: Some(0), book: vec![Entry { name: "example.org".into(), host: "example.org".into(), found: 1, checked: 0, opens, strategies: vec![s] }] }
     }
 
     #[test]
@@ -178,7 +203,12 @@ mod tests {
         assert!(text(v(Some(5), "ROT", Some(false))).contains("✖  example.org"));
         let off = text(v(None, "SEVER", Some(true)));
         assert!(off.contains("STATE    : OFF") && off.contains("○  example.org") && !off.contains("OPENS"), "{off}");
-        assert!(text(View { book: vec![], ..v(None, "SEVER", None) }).contains("sudo ZAP FIND <link>"));
+        assert!(text(View { book: vec![], ..v(None, "SEVER", None) }).contains("sudo ZAP ON SITES"));
+        // With an empty book it is on for everything else.
+        let others = text(View { book: vec![], learned: Some(12), ..v(Some(5), "SEVER", None) });
+        assert!(others.contains("●  ALL OTHERS") && others.contains("12     LEARNS") && !others.contains("NOTHING YET"), "{others}");
+        assert!(text(View { learned: None, ..v(Some(5), "SEVER", None) }).contains("CANNOT LEARN"));
+        assert!(sealed.contains("○  ALL OTHERS") && sealed.contains("WAITS") && off.contains("○  ALL OTHERS"), "{sealed}{off}");
     }
 
     #[test]

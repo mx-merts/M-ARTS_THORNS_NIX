@@ -1,0 +1,13 @@
+# What ZAP tries on a name that it has learned (learn.rs), after the strategies of the book.
+# Few, and of different kinds: every one that does not work costs a connection.
+#
+# The first three are what Turkish providers needed in October 2026: the first one Turk Telekom,
+# Superonline, Turkcell and Kablonet, the second Vodafone, the third Turk Telekom Mobil
+# (https://github.com/KadirBerkpolat1/SplitDPI, internal/presets/data/isp/tr; they come from
+# SplitWire-Turkey, MIT, Cagri Taskin). The last two do not count steps (TTL), so they also work
+# where the blocker stands somewhere else.
+--lua-desync=multidisorder:pos=2:seqovl=1
+--lua-desync=multisplit:blob=fake_default_tls:ip_ttl=5:pos=2:nodrop:repeats=1
+--lua-desync=fake:blob=0x00000000:ip_ttl=5:repeats=1
+--lua-desync=multisplit:pos=1,midsld
+--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=1

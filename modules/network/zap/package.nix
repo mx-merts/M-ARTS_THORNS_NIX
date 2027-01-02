@@ -13,20 +13,27 @@
 , gnused
 , gawk
 , warp
+, luajit
 }:
 
 rustPlatform.buildRustPackage {
   pname = "zap";
-  version = "0.2.1";
+  version = "0.3.0";
 
   src = ./source;
   cargoLock.lockFile = ./source/Cargo.lock;
 
   nativeBuildInputs = [ makeWrapper ];
 
+  # zap.lua is tried with the "circular" of the zapret2 that will run it (source/lua_test.lua).
+  nativeCheckInputs = [ luajit ];
+  preCheck = ''
+    export ZAP_ZAPRET2=${zapret2}/share/zapret2
+  '';
+
   # Commands it calls:
   #   nfqws2, blockcheck2   the work itself, the search (zapret2)
-  #   nft                   the table "ip zap" (nftables)
+  #   nft                   the tables "ip zap" and "ip6 zap" (nftables)
   #   systemctl             zap.service (systemd)
   #   curl                  does the site open? does WARP carry something?
   #   warp-cli              WARP over TCP (the WARP package of the system, warp.nix)
@@ -43,7 +50,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "ZAP-0.2.1: gets WARP and single sites through a network that blocks them (zapret2)";
+    description = "ZAP-0.3.0: gets WARP and single sites through a network that blocks them (zapret2)";
     homepage = "https://github.com/mx-merts/M-ARTS_THORNS_NIX";
     license = licenses.cc-by-nc-sa-40;
     mainProgram = "ZAP";

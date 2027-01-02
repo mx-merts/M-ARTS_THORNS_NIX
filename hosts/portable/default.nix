@@ -87,7 +87,7 @@
   programs.cell.enable = true;
   # Ev agi git'e yazilmaz: evde bir kez "sudo SKIN TRUST" (bkz. SKIN README)
   programs.skin.enable = true;
-  # ZAP: WARP'i ve tek tek siteleri engelleyen agda acar (zapret2); hep kapali acilir (bkz. ZAP README)
+  # ZAP: WARP'i ve engellenen siteleri acar (zapret2); hep kapali acilir (bkz. ZAP README)
   programs.zap.enable = true;
 
   hardware.excaliburRgb = {

@@ -55,7 +55,7 @@ fn strategies(h: &mut Hunt, to: Ipv4Addr, start: Instant, log: &mut File, show: 
     let (own, once) = (book::own_list().len(), list.len());
     h.all = once;
     h.step = "STRATEGIES";
-    run::load()?;
+    run::load(run::For::Warp)?;
     // Each of them sends something of its own. If never anything leaves, the strategies are not
     // to blame.
     let mut left = false;

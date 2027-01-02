@@ -2,11 +2,13 @@
 //!
 //! There are two ways, and never both at once:
 //!   WARP    the book knows how WARP gets through: SKIN is in SEAL, everything goes through WARP
-//!   SITES   only the sites of the book, with the real address: SKIN is in SEVER
+//!   SITES   the sites of the book and whatever else is blocked (learn.rs), with the real
+//!           address: SKIN is in SEVER
 //! ON takes the first if it can. From the first to the second it goes only when the user says so.
 
 use crate::book::{self, Entry, WARP};
 use crate::find::{self, STOP};
+use crate::learn;
 use crate::paint::{pad, Paint, Role};
 use crate::skin;
 use crate::warp::{self, State};
@@ -173,14 +175,30 @@ fn through_warp(pt: &Paint, book: &mut [Entry]) -> Result<(), String> {
     Err(format!("WARP DOES NOT GET THROUGH: {why}. LOOK AGAIN: sudo ZAP FIND WARP"))
 }
 
+/// Never to the real address by surprise: with an empty book only for who says SITES.
+fn enough(book: &[Entry], only_sites: bool) -> Result<(), String> {
+    if book.is_empty() && !only_sites {
+        return Err("THE BOOK IS EMPTY. HIDDEN: sudo ZAP FIND WARP. WITH THE REAL ADDRESS: sudo ZAP ON SITES".into());
+    }
+    Ok(())
+}
+
+/// Nothing is opened for something that has nothing to do.
+fn of_use(book: &[Entry], learns: bool) -> Result<(), String> {
+    if !learns && book.iter().all(|e| e.name == WARP) {
+        return Err("NO SITE IN THE BOOK, AND NOTHING CAN BE LEARNED, THE FILE IS MISSING: sudo systemd-tmpfiles --create".into());
+    }
+    Ok(())
+}
+
 /// The way of the sites: with the real address.
 fn sites(pt: &Paint, book: &mut [Entry]) -> Result<(), String> {
-    if book.iter().all(|e| e.name == WARP) {
-        return Err("NO SITE IN THE BOOK: sudo ZAP FIND <link>".into());
-    }
+    of_use(book, learn::can())?;
     if warp::borrowed() {
         warp::give_back()?;
     }
+    // The service starts only if there is a book, and an empty one will do.
+    book::save(book)?;
     // First ZAP, then SKIN: nothing is opened for something that does not run.
     start()?;
     if skin::load().sealed() {
@@ -195,15 +213,14 @@ fn sites(pt: &Paint, book: &mut [Entry]) -> Result<(), String> {
         return Ok(());
     }
     check(pt, book);
+    note(pt, Role::Dim, "WHAT ELSE IS BLOCKED IT LEARNS. A SITE OPENS BADLY OR NOT AT ALL: LOAD IT AGAIN A FEW TIMES");
     book::save(book)
 }
 
 /// `only_sites`: ZAP ON SITES.
 pub fn on(pt: &Paint, only_sites: bool) -> Result<(), String> {
     let mut book = book::load();
-    if book.is_empty() {
-        return Err("NOTHING IN THE BOOK: sudo ZAP FIND WARP, OR sudo ZAP FIND <link>".into());
-    }
+    enough(&book, only_sites)?;
     if let Some(why) = skin::load().blocked() {
         return Err(why);
     }
@@ -223,7 +240,7 @@ pub fn on(pt: &Paint, only_sites: bool) -> Result<(), String> {
                 println!("\n{}", screen::status(pt));
                 return Ok(());
             }
-            Err(e) if book.len() == 1 || STOP.load(Ordering::Relaxed) => return Err(e),
+            Err(e) if STOP.load(Ordering::Relaxed) => return Err(e),
             Err(e) => {
                 note(pt, Role::Bad, &format!("✖ {e}"));
                 if !agreed(pt, "OPEN THE SITES WITHOUT IT, WITH THE REAL ADDRESS? y / ENTER NO:", "y") {
@@ -312,4 +329,17 @@ pub fn back() -> Result<(), String> {
         up
     });
     warp::give_back()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Strategy;
+
+    #[test]
+    fn nothing_goes_to_the_real_address_by_surprise_or_for_nothing() {
+        let e = |name: &str| Entry { name: name.into(), host: name.into(), found: 1, checked: 0, opens: None, strategies: vec![Strategy::plain()] };
+        assert!(enough(&[], false).is_err() && enough(&[], true).is_ok() && enough(&[e(WARP)], false).is_ok());
+        assert!(of_use(&[], false).is_err() && of_use(&[e(WARP)], false).is_err() && of_use(&[e("a.test")], false).is_ok() && of_use(&[], true).is_ok());
+    }
 }
