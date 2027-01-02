@@ -16,12 +16,26 @@ in
   nix.gc = {
     automatic = true;
     dates = "Sun 15:00";
-    options = "--delete-older-than 14d";
   };
-  systemd.services.nix-gc.serviceConfig = {
-    ExecCondition = sundayOnly;
-    Nice = 19;
-    IOSchedulingClass = "idle";
+  # 14 gunden yeni butun sistem nesilleri VE her durumda en yeni 10 tanesi kalir.
+  # nix-collect-garbage ("--delete-older-than 14d", 2 Ocak 2027'ye kadar) sayi
+  # bilmiyor: birkac hafta rebuild yapilmazsa geriye tek nesil kalirdi, GRUB'daki
+  # eski girdiler de acilmazdi (GRUB menusu ancak rebuild'de yenilenir). Sayi
+  # GRUB'un gosterdigi kadar: menude olan her nesil diskte de vardir.
+  # "clean profile": sadece sistem nesilleri ("clean all" kisisel nix profiline
+  # ve direnv / result baglantilarina da dokunur).
+  # Once bakmak icin: sudo nh clean profile /nix/var/nix/profiles/system --keep 10 --keep-since 14d --dry
+  systemd.services.nix-gc = {
+    path = [ config.nix.package ];
+    script = lib.mkForce ''
+      exec ${lib.getExe config.programs.nh.package} clean profile /nix/var/nix/profiles/system \
+        --keep ${toString config.boot.loader.grub.configurationLimit} --keep-since 14d
+    '';
+    serviceConfig = {
+      ExecCondition = sundayOnly;
+      Nice = 19;
+      IOSchedulingClass = "idle";
+    };
   };
 
   # Derleme ve indirmeler (nix-daemon): kullanici bir sey yaparken geri

@@ -238,7 +238,7 @@ Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyas
 | SPINE CHANGES | Her açılışta ve günlük | Hafif: sadece `/boot` ve kendiliğinden başlayan şeyler |
 | SPINE bütün dosyaları okur (`spine-scan-all`) | Pazar 14:00 | Hiçbir klasör ya da boyut atlanmaz; yalnızca haber verir. İlk sefer saatler sürer |
 | Lynis denetimi | Pazar 14:30 | Sadece log tutar |
-| Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler |
+| Nix çöp toplama (`nix-gc`) | Pazar 15:00 | 14 günden eski sistem sürümlerini siler, ama en yeni 10 tanesi (GRUB'un gösterdiği kadar) her zaman kalır |
 | Nix store bütünlük kontrolü | Ayın ilk Pazarı 15:30 | Bütün `/nix/store`'u okur |
 | SKIN bekçisi (`skin-watch`) | Sürekli (bir şey değişince uyanır, en geç 15 sn) | Kill switch kurallarını durumla eşit tutar, SEAL'da WARP'ı yeniden bağlar, SEVER'da hangi tünelin çalıştığını ve koruma dışında kalan programı bildirir, ROT zamanlayıcısını işletir, tüneli ve DNS'i izler, elle kapatılan kill switch'i hatırlatır |
 | NERV açılış taraması (`nerv-boot`) | Her açılış | Sürücüsü eksik parçaları bağlar, girişte uygun GRUB girdisini bildirir |
