@@ -2,7 +2,10 @@
   description = "Taşınabilir, donanım-agnostik NixOS sistemi";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Kararli dal (2 Ocak 2027'ye kadar nixos-unstable): arada sadece duzeltme ve
+    # guvenlik guncellemesi gelir. Destek 30 Haziran 2027'de biter; yenisine gecis:
+    # README, "Onemli notlar".
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nix-flatpak.url = "github:gmodena/nix-flatpak/?ref=latest";
     # follows: Serpantinum kendi nixpkgs'ini getirmesin (ikinci nixpkgs =
     # daha yavas degerlendirme ve diskte ikinci kopya kutuphaneler).

@@ -223,6 +223,7 @@ Nix'in ve diğerlerinin bütün çıktısı `/var/log/thorns-rebuild.log` dosyas
 - Sayaç (`.rebuild-count`) yalnızca yeni nesil GRUB'a kurulduğunda artar. Başarısız veya yarıda bırakılan denemeler numara harcamaz.
 - Yeni nesil GRUB'a kurulduktan sonra canlı geçiş yarıda kalsa bile (Ctrl+C ya da terminal kapanması) sayaç, `flake.lock` ve SPINE'ın `/boot` kaydı o nesle göre kalır: GRUB'daki nesil, repodaki `flake.lock`'tan derlenmiş olandır. Yeniden başlatınca yeni nesil açılır.
 - GRUB girdileri, `NIXOS_LABEL_VERSION` sayesinde `T-113` gibi sade adlar alır. `nixos-rebuild`'in varsayılan tarih yer tutucusu (`1970-01-01`) görünmez.
+- **Sistem kararlı dalda (`nixos-26.11`, 2 Ocak 2027'ye kadar `nixos-unstable`):** güncellemede çoğunlukla düzeltme ve güvenlik yaması gelir. **Destek 30 Haziran 2027'de biter**, sonrası güvenlik güncellemesi almaz. Yeni dal (`nixos-27.05`) Mayıs 2027 sonunda bekleniyor; geçiş için `flake.nix`'teki dal adı değiştirilir, `rebuild.sh` `UPDATE ON` ile çalıştırılır. `system.stateVersion` değiştirilmez.
 - Rebuild başarısız olursa `push` atlanır; böylece bozuk bir yapılandırma GitHub'a yedeklenmez.
 - `push` sırasında GitHub tarafında geçici bir hata olursa (örneğin `fatal error in commit_refs`) commit'ler yerelde güvende kalır. `push.sh` bir sonraki çalıştırmada bekleyen commit'leri kendiliğinden gönderir.
 - `.rebuild-count` git tarafından **takip edilmez**; her başarılı rebuild'de değiştiği için gereksiz commit'lere yol açardı. İlk kurulumda bu dosya yoksa `rebuild.sh` sayacı `0` kabul eder.

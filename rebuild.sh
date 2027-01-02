@@ -469,7 +469,7 @@ flake_update() {
 # would pull whatever their authors pushed last, unreviewed. So their changes
 # are listed (old -> new commit, commit date, compare link) and need a second
 # "y"; Enter keeps their old versions and updates only nixpkgs (reviewed
-# upstream, passes Hydra before nixos-unstable moves). New inputs added later
+# upstream, passes Hydra before the channel moves). New inputs added later
 # are reviewed automatically (the list is read from flake.lock).
 # One line per changed third-party input: name, owner/repo, old, new, date.
 third_party_changes() {
